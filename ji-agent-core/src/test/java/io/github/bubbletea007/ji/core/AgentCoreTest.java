@@ -1,0 +1,308 @@
+package io.github.bubbletea007.ji.core;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.junit.jupiter.api.Test;
+
+import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.FauxChatModel;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.ai.Usage;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class AgentCoreTest {
+
+    record Empty() {}
+
+    @Description("Invoice")
+    record Invoice(String vendor, double total, Optional<String> note) {}
+
+    interface MathApi {
+        @Tool("Add two integers")
+        int add(@Description("a") int a, @Description("b") int b, AgentTool.Context ctx);
+    }
+
+    // Package-private implementation verifies non-public @Tool interface binding
+    static final class MathService implements MathApi {
+        @Override
+        public int add(int a, int b, AgentTool.Context ctx) {
+            ctx.emitProgress("computing");
+            return a + b;
+        }
+    }
+
+    @Test
+    void atToolBindingStreamingFourStageOnionAndToolGuidelinesWorkEndToEnd() {
+        FauxChatModel model = new FauxChatModel()
+                .enqueueToolCall("c1", "add", Map.of("a", 1, "b", 2))
+                .enqueueText("Sum is 30.");
+
+        AgentTool<Empty> dynamicTool = AgentTool.of("dyn", "Dynamic", Empty.class, (in, ctx) -> ToolResult.text("d"))
+                .guidelines("Use dyn carefully.");
+        List<String> trace = new CopyOnWriteArrayList<>();
+
+        AgentInterceptor onion = AgentInterceptor.aroundRun((call, next) -> {
+                    trace.add("runStart");
+                    try {
+                        return next.proceed(call);
+                    } finally {
+                        trace.add("runEnd");
+                    }
+                })
+                .andThen(AgentInterceptor.aroundTurn((call, next) -> {
+                    trace.add("turnStart:" + call.turn());
+                    try {
+                        return next.proceed(call);
+                    } finally {
+                        trace.add("turnEnd:" + call.turn());
+                    }
+                }))
+                .andThen(AgentInterceptor.beforeModel(call -> call.withTool(dynamicTool)))
+                .andThen(AgentInterceptor.beforeTool(tc -> {
+                    trace.add("rewrite:" + tc.arguments().get("a"));
+                    return tc.withArguments(Map.of("a", 10, "b", 20));
+                }))
+                .andThen(AgentInterceptor.afterTool((tc, res) -> {
+                    trace.add("afterTool:" + res.text());
+                    return res;
+                }));
+
+        Agent agent = Agent.builder(model)
+                .systemPrompt("Base")
+                .toolsFrom(new MathService())
+                .interceptor(onion)
+                .onEvent(e -> {
+                    throw new IllegalStateException("faulty listener must be isolated");
+                })
+                .build();
+
+        StringBuilder streamed = new StringBuilder();
+        AgentResponse response = agent.stream("Add").onText(streamed::append).complete();
+
+        assertThat(response.text()).isEqualTo("Sum is 30.");
+        assertThat(streamed.toString()).isEqualTo("Sum is 30.");
+        assertThat(model.requests().getFirst().context().systemPrompt()).contains("Use dyn carefully.");
+        assertThat(trace)
+                .containsExactly(
+                        "runStart",
+                        "turnStart:1",
+                        "rewrite:1",
+                        "afterTool:30",
+                        "turnEnd:1",
+                        "turnStart:2",
+                        "turnEnd:2",
+                        "runEnd");
+    }
+
+    @Test
+    void parallelToolsEmitSeriallyCommitInOrderAndNestedToolsRollUpUsage() {
+        AgentTool<Empty> slow = AgentTool.of("slow", "Slow", Empty.class, (in, ctx) -> {
+            Thread.sleep(40);
+            return ToolResult.text("slow-res");
+        });
+        AgentTool<Empty> helper = AgentTool.of(
+                        "helper",
+                        "Helper",
+                        Empty.class,
+                        (in, ctx) -> ToolResult.text("nested").withUsage(new Usage(3, 2, 0, 0, 0, 5)))
+                .exposure(AgentTool.Exposure.DEFERRED);
+        AgentTool<Empty> fast = AgentTool.of("fast", "Fast", Empty.class, (in, ctx) -> {
+            ToolResult nested = ctx.callTool("helper", Map.of());
+            return ToolResult.text("fast:" + nested.text());
+        });
+
+        Message.Assistant calls = new Message.Assistant(
+                List.of(
+                        io.github.bubbletea007.ji.ai.Content.toolCall("c1", "slow", Map.of()),
+                        io.github.bubbletea007.ji.ai.Content.toolCall("c2", "fast", Map.of())),
+                "faux",
+                "faux-model",
+                new Usage(10, 5, 0, 0, 0, 15),
+                StopReason.TOOL_USE,
+                null);
+        Agent agent = Agent.builder(new FauxChatModel().enqueue(calls).enqueueText("done"))
+                .tool(slow)
+                .tool(helper)
+                .tool(fast)
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+
+        List<String> endOrder = new ArrayList<>();
+        List<String> commitOrder = new ArrayList<>();
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxConcurrent = new AtomicInteger();
+
+        AgentResponse res = agent.stream("run")
+                .onEvent(e -> {
+                    maxConcurrent.accumulateAndGet(active.incrementAndGet(), Math::max);
+                    try {
+                        if (e instanceof AgentEvent.ToolExecutionEnd end && end.parentToolCallId() == null) {
+                            endOrder.add(end.toolCall().name());
+                        }
+                        if (e instanceof AgentEvent.MessageEnd(Message.ToolResult tr)) commitOrder.add(tr.toolName());
+                    } finally {
+                        active.decrementAndGet();
+                    }
+                })
+                .complete();
+
+        assertThat(maxConcurrent.get()).isEqualTo(1);
+        assertThat(endOrder).containsExactly("fast", "slow");
+        assertThat(commitOrder).containsExactly("slow", "fast");
+        assertThat(res.usage().totalTokens()).isEqualTo(35); // 15 + 5 (nested) + 15
+    }
+
+    @Test
+    void approvalSignalBusPredicateCompositionAndDeniedAndTerminateInMixedBatch() {
+        AtomicBoolean wiped = new AtomicBoolean();
+        AgentTool<Empty> read = AgentTool.of("read", "Read", Empty.class, (in, ctx) -> ToolResult.text("ok"))
+                .readOnly();
+        AgentTool<Empty> wipe = AgentTool.of("wipe", "Wipe", Empty.class, (in, ctx) -> {
+                    wiped.set(true);
+                    return ToolResult.text("wiped");
+                })
+                .destructive();
+
+        SignalBus bus = new SignalBus();
+        AtomicReference<Approval.Request> seen = new AtomicReference<>();
+        Approval approval = Approval.builder(Approval.viaSignalBus(
+                        bus,
+                        req -> {
+                            seen.set(req);
+                            Thread.ofVirtual()
+                                    .start(() -> Approval.decide(
+                                            bus, req.requestId(), Approval.Decision.deniedAndTerminate("Blocked")));
+                        },
+                        Duration.ofSeconds(5)))
+                .skipReadOnly()
+                .forDestructive()
+                .build();
+
+        Message.Assistant mixed = new Message.Assistant(
+                List.of(
+                        io.github.bubbletea007.ji.ai.Content.toolCall("c1", "read", Map.of()),
+                        io.github.bubbletea007.ji.ai.Content.toolCall("c2", "wipe", Map.of())),
+                "faux",
+                "faux-model",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        Agent agent = Agent.builder(new FauxChatModel().enqueue(mixed).enqueueText("should not run"))
+                .tool(read)
+                .tool(wipe)
+                .interceptor(approval)
+                .build();
+
+        try (AgentSession session = agent.newSession("approve-1")) {
+            session.followUp("queued follow-up must not override deniedAndTerminate");
+            AgentResponse res = session.run("go");
+            assertThat(wiped.get()).isFalse();
+            assertThat(seen.get().annotations().destructive()).isTrue();
+            assertThat(res.turns()).isEqualTo(1);
+        }
+        bus.close();
+    }
+
+    @Test
+    void structuredOutputRetriesAndNeverMasksProviderOrTimeoutErrors() {
+        // 1. NATIVE retry
+        FauxChatModel retryModel =
+                new FauxChatModel().enqueueText("bad").enqueueText("{\"vendor\":\"Acme\",\"total\":19.5}");
+        AgentResponse.Structured<Invoice> nativeRes = Agent.of(retryModel).run("extract", Invoice.class);
+        assertThat(nativeRes.value()).isEqualTo(new Invoice("Acme", 19.5, Optional.empty()));
+        assertThat(nativeRes.response().turns()).isEqualTo(2);
+
+        // 2. FINAL_TOOL when tools active
+        FauxChatModel toolModel = new FauxChatModel()
+                .enqueueToolCall(
+                        "c1", StructuredOutput.TOOL_NAME, Map.of("vendor", "Beta", "total", 50.0, "note", "ok"));
+        Agent withTools = Agent.builder(toolModel)
+                .tool(AgentTool.of("noop", "Noop", Empty.class, (in, ctx) -> ToolResult.text("ok")))
+                .build();
+        assertThat(withTools.run("extract", Invoice.class).value())
+                .isEqualTo(new Invoice("Beta", 50.0, Optional.of("ok")));
+
+        // 3. Provider/TIMEOUT error must propagate as-is, never masked as INVALID_JSON
+        FauxChatModel timeoutModel = new FauxChatModel().onRequest((ctx, opts) -> {
+            throw new JiException(JiException.Code.TIMEOUT, "provider timeout");
+        });
+        assertThatThrownBy(() -> Agent.of(timeoutModel).run("extract", Invoice.class))
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.TIMEOUT);
+    }
+
+    @Test
+    void guardsAbortContractSteeringAndSubagentUsageRollUp() throws Exception {
+        // 1. Budget guardrails (maxTurns & runTimeout)
+        FauxChatModel loopModel = new FauxChatModel()
+                .onRequest((c, o) -> new FauxChatModel()
+                        .enqueueToolCall("c", "noop", Map.of())
+                        .complete(c, o));
+        Agent capped = Agent.builder(loopModel)
+                .tool(AgentTool.of("noop", "Noop", Empty.class, (in, ctx) -> ToolResult.text("ok")))
+                .maxTurns(2)
+                .build();
+        assertThatThrownBy(() -> capped.run("loop"))
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.BUDGET_EXCEEDED);
+
+        // 2. Abort during tool commits skipped ToolResult entries & emits paired AgentFailed
+        CountDownLatch started = new CountDownLatch(1);
+        AgentTool<Empty> slow = AgentTool.of("slow", "Wait", Empty.class, (in, ctx) -> {
+            started.countDown();
+            while (!ctx.cancellation().isCancelled()) Thread.sleep(10);
+            ctx.cancellation().throwIfCancelled();
+            return ToolResult.text("done");
+        });
+        Agent abortAgent = Agent.builder(new FauxChatModel().enqueueToolCall("c1", "slow", Map.of()))
+                .tool(slow)
+                .build();
+        List<AgentEvent> abortEvents = new CopyOnWriteArrayList<>();
+        try (AgentSession session = abortAgent.newSession("abort-1")) {
+            var future = session.stream("go").onEvent(abortEvents::add).completeAsync();
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            future.cancel(true);
+            session.waitForIdle();
+            assertThat(session.messages()).anyMatch(m -> m instanceof Message.ToolResult tr && tr.isError());
+            assertThat(abortEvents).anyMatch(AgentEvent.AgentFailed.class::isInstance);
+            assertThat(abortEvents).noneMatch(AgentEvent.AgentEnd.class::isInstance);
+        }
+
+        // 3. ONE_AT_A_TIME steering resume + subagent asTool usage roll-up
+        FauxChatModel steerModel =
+                new FauxChatModel().enqueueText("Init").enqueueText("S1").enqueueText("S2");
+        try (AgentSession session = Agent.of(steerModel).newSession("steer-1")) {
+            session.steeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
+            session.run("Hello");
+            session.steer("Steer 1");
+            session.steer("Steer 2");
+            AgentResponse resumed = session.resume();
+            assertThat(resumed.text()).isEqualTo("S2");
+            assertThat(resumed.turns()).isEqualTo(2);
+        }
+
+        Agent child = Agent.of(new FauxChatModel().enqueueText("Child 42"));
+        Agent parent = Agent.builder(new FauxChatModel()
+                        .enqueueToolCall("c1", "research", Map.of("task", "find"))
+                        .enqueueText("Parent 42"))
+                .tool(child.asTool("research", "Delegate"))
+                .build();
+        assertThat(parent.run("go").usage().totalTokens()).isEqualTo(45);
+    }
+}

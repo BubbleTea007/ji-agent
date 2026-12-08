@@ -1,0 +1,11 @@
+target/
+.mvn/wrapper/dists/
+.idea/
+*.iml
+.vscode/
+.DS_Store
+*.log
+.artifacts/
+
+# Upstream pi checkout used as a reference; not part of this repository.
+pi/

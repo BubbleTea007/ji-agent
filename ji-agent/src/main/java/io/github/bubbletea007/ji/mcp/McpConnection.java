@@ -1,0 +1,119 @@
+package io.github.bubbletea007.ji.mcp;
+
+import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
+
+import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.core.AgentTool;
+
+/**
+ * SDK-owned abstraction over one MCP server connection, completely hiding the underlying MCP client
+ * SDK and enabling custom transports or unit tests.
+ */
+public interface McpConnection extends AutoCloseable {
+
+    sealed interface ServerConfig permits ServerConfig.Stdio, ServerConfig.Http {
+        Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
+
+        String name();
+
+        Duration timeout();
+
+        record Stdio(String name, String command, List<String> args, Map<String, String> env, Duration timeout)
+                implements ServerConfig {
+            public Stdio {
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(command, "command");
+                args = args == null ? List.of() : List.copyOf(args);
+                env = env == null ? Map.of() : Map.copyOf(env);
+                timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+            }
+
+            public static Stdio of(String name, String command, String... args) {
+                return new Stdio(name, command, List.of(args), Map.of(), DEFAULT_TIMEOUT);
+            }
+        }
+
+        record Http(
+                String name,
+                String url,
+                Map<String, String> headers,
+                Supplier<Map<String, String>> headerSupplier,
+                Duration timeout)
+                implements ServerConfig {
+            public Http {
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(url, "url");
+                headers = headers == null ? Map.of() : Map.copyOf(headers);
+                timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+            }
+
+            public static Http of(String name, String url) {
+                return new Http(name, url, Map.of(), null, DEFAULT_TIMEOUT);
+            }
+
+            public static Http withBearerToken(String name, String url, Supplier<String> tokenSupplier) {
+                Objects.requireNonNull(tokenSupplier, "tokenSupplier");
+                return new Http(
+                        name,
+                        url,
+                        Map.of(),
+                        () -> {
+                            String t = tokenSupplier.get();
+                            return t == null || t.isBlank() ? Map.of() : Map.of("Authorization", "Bearer " + t);
+                        },
+                        DEFAULT_TIMEOUT);
+            }
+        }
+    }
+
+    record ToolDef(String name, String description, Schema inputSchema, AgentTool.Annotations annotations) {
+        public ToolDef {
+            Objects.requireNonNull(name, "name");
+            description = description == null ? "" : description;
+            inputSchema = inputSchema == null ? Schema.object().build() : inputSchema;
+            annotations = annotations == null ? AgentTool.Annotations.DEFAULT : annotations;
+        }
+
+        public ToolDef(String name, String description, Schema inputSchema) {
+            this(name, description, inputSchema, AgentTool.Annotations.DEFAULT);
+        }
+    }
+
+    record CallResult(List<Content> content, Map<String, Object> structuredContent, boolean isError) {
+        public CallResult {
+            content = content == null ? List.of() : List.copyOf(content);
+            structuredContent = structuredContent == null
+                    ? null
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(structuredContent));
+        }
+
+        public static CallResult text(String text) {
+            return new CallResult(List.of(Content.text(text == null ? "" : text)), null, false);
+        }
+
+        public static CallResult error(String message) {
+            return new CallResult(List.of(Content.text(message == null ? "MCP tool error" : message)), null, true);
+        }
+    }
+
+    static McpConnection connect(ServerConfig config) {
+        return SdkMcpConnection.connect(config);
+    }
+
+    String serverName();
+
+    List<ToolDef> listTools();
+
+    CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal);
+
+    @Override
+    default void close() {}
+}

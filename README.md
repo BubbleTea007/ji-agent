@@ -1,0 +1,194 @@
+<div align="center">
+
+# ji-agent
+
+**Ultra-lean, production-ready Java 21 AI Agent SDK**
+
+**English** | [简体中文](README.zh-CN.md) | [Integration Guide](docs/integration-guide.md) | [接入文档 (中文)](docs/integration-guide.zh-CN.md)
+
+</div>
+
+> **Inspiration & Credit**: The core runtime architecture, execution loop, append-only session tree, non-destructive compaction, and composable hook philosophy of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi), re-engineered from first principles in idiomatic **Java 21** and **Spring Boot 4**.
+
+---
+
+## Why `ji-agent`?
+
+* **Single runtime dependency in core**: `ji-agent-core` depends **only** on `tools.jackson.core:jackson-databind` (Jackson 3) — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, zero file/process I/O.
+* **Native Java 21**: built directly on `java.net.http.HttpClient` HTTP/2 SSE streaming, Virtual Threads, `sealed interface`s, and `record`s.
+* **Pi-inspired agent primitives**:
+  * **Unified `Agent` & `AgentSession`**: immutable thread-safe `Agent` blueprint, stateful `AgentSession` with `steer()` / `followUp()` queues, cancellation, token/turn/timeout guardrails, and composable subagents (`agent.asTool(...)`).
+  * **4-stage stack-scoped `AgentInterceptor`**: symmetric `Run → Turn → Model → Tool` around-interception for request/response mutation, guardrails, human-in-the-loop `Approval` + `SignalBus`, and lazy compaction.
+  * **Append-only session tree (`SessionManager`)**: crash-resilient JSONL journal with branch navigation (`navigateWithSummary`), `fork`, `ContextEdit`, `label`, `rename`, non-destructive `Compactor` (threshold + overflow auto-recovery), and `SessionHook`.
+* **Architecture purity enforced by ArchUnit**: 3 flat cycle-free core packages (`ji.ai`, `ji.core`, `ji.session`), zero `internal` package, zero Jackson/MCP type leakage in public APIs (including generic signatures).
+
+---
+
+## Modules
+
+| Module | Artifact | Description |
+|---|---|---|
+| **BOM** | `io.github.bubbletea007:ji-bom` | Standalone Bill of Materials aligning all `ji-*` versions |
+| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): OpenAI Chat/Responses & Anthropic HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
+| **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans, `ModelRegistry`, `Workspace`, `SessionManager`, event listeners, and proxy-safe `@Tool` discovery |
+
+---
+
+## Installation
+
+**Requirements**: Java 21+ (Spring Boot 4.x if using `ji-spring-boot-starter`).
+
+### Maven
+
+```xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-bom</artifactId>
+      <version>0.1.0-SNAPSHOT</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+
+<dependencies>
+  <!-- Pure core SDK (single dependency: Jackson 3) -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-agent-core</artifactId>
+  </dependency>
+
+  <!-- Optional: Workspace tools, AGENTS.md/SKILL.md, JsonlSessionStore & MCP -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- Optional: Spring Boot 4 auto-configuration -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-spring-boot-starter</artifactId>
+  </dependency>
+</dependencies>
+```
+
+---
+
+## Quick Start
+
+### 1. Two-Line Agent
+
+```java
+Agent agent = Agent.of(Models.openai("gpt-5-mini").build(), "You are a concise Java assistant.");
+System.out.println(agent.run("Explain Java 21 virtual threads in 2 sentences.").text());
+```
+
+### 2. Zero-Boilerplate `@Tool` Binding & Streaming
+
+```java
+public final class WeatherService {
+    @Tool(value = "Get forecast for a city", readOnly = true)
+    public String forecast(@Description("City name") String city, Optional<Integer> days) {
+        return city + ": sunny (" + days.orElse(1) + "d)";
+    }
+}
+
+Agent agent = Agent.builder(Models.openai("gpt-5-mini").build())
+        .systemPrompt("You are a helpful Java assistant.")
+        .toolsFrom(new WeatherService())
+        .build();
+
+AgentResponse response = agent.stream("What's the weather in Hangzhou?")
+        .onText(System.out::print)
+        .complete();
+```
+
+### 3. OpenAI-Compatible Provider (DeepSeek / OpenRouter), Retry & Fallback
+
+```java
+ChatModel resilient = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
+        .provider("deepseek")
+        .apiKey(System.getenv("DEEPSEEK_API_KEY"))
+        .reasoning(true)
+        .dialect(Models.Dialect.DEEPSEEK)
+        .hook(ProviderHook.mutateBody((body, req) -> body.put("custom_param", true)))
+        .build()
+        .withRetry(3)
+        .withFallback(backupModel);
+```
+
+### 4. Composable `Workspace`, Session Tree & Non-Destructive Compaction
+
+```java
+Workspace ws = Workspace.of(Path.of(".")).readOnly();
+
+Agent agent = Agent.builder(resilient)
+        .plugin(ws)
+        .interceptor(Compactor.of(fastModel))
+        .build();
+
+try (SessionManager sessions = ws.sessions(agent)
+                .modelRegistry(ModelRegistry.of(resilient, fastModel))
+                .build();
+        AgentSession session = sessions.open("session-1")) {
+    session.run("Design the auth module.");
+    String checkpointId = sessions.leafId("session-1");
+    session.run("Try OAuth2.");
+
+    // Navigate back to checkpoint with branch summary without deleting history
+    sessions.navigateWithSummary(session, checkpointId, "Explored OAuth2 approach.", null);
+    session.run("Now try passkeys instead.");
+}
+```
+
+### 5. Spring Boot 4 Declarative Configuration
+
+```yaml
+ji:
+  models:
+    reasoner:
+      provider: deepseek
+      base-url: https://api.deepseek.com/v1
+      api-key: ${DEEPSEEK_API_KEY}
+      model: deepseek-reasoner
+      dialect: deepseek
+      reasoning: true
+      max-retries: 2
+      primary: true
+    claude:
+      type: anthropic
+      api-key: ${ANTHROPIC_API_KEY}
+      model: claude-sonnet-4-6
+  agent:
+    system-prompt: "You are Ji."
+  workspace:
+    path: ./workspace
+    tools: read-only
+  session:
+    dir: ./sessions
+```
+
+---
+
+## Documentation
+
+* **[Complete Integration Guide (English)](docs/integration-guide.md)** — Models, tools, structured outputs, interceptors, HITL approvals, append-only session tree, compaction, workspace sandboxing, MCP, Spring Boot 4, and production checklist.
+* **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** — 从零到生产的完整中文接入指南。
+* **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `DeepSeekDialectExample`).
+
+---
+
+## Build & Verify
+
+```bash
+./mvnw clean verify
+```
+
+---
+
+## License & Acknowledgments
+
+Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for attribution — core design inspired by [earendil-works/pi](https://github.com/earendil-works/pi).

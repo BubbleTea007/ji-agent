@@ -1,0 +1,225 @@
+package io.github.bubbletea007.ji.spring;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+import org.aopalliance.intercept.MethodInterceptor;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.FilteredClassLoader;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Lazy;
+
+import io.github.bubbletea007.ji.agent.Workspace;
+import io.github.bubbletea007.ji.ai.AssistantEvent;
+import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.ModelRegistry;
+import io.github.bubbletea007.ji.ai.ProviderHook;
+import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentEvent;
+import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.Tool;
+import io.github.bubbletea007.ji.session.SessionEvent;
+import io.github.bubbletea007.ji.session.SessionManager;
+import io.github.bubbletea007.ji.session.SessionStore;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class JiAutoConfigurationTest {
+    private final ApplicationContextRunner runner =
+            new ApplicationContextRunner().withConfiguration(AutoConfigurations.of(JiAutoConfiguration.class));
+
+    interface WeatherApi {
+        @Tool("Get weather for a city")
+        String weather(@Description("City name") String city);
+    }
+
+    static class WeatherService implements WeatherApi {
+        @Override
+        public String weather(String city) {
+            return "Sunny in " + city;
+        }
+    }
+
+    @Configuration
+    static class LazyToolConfig {
+        static final AtomicBoolean LAZY_CREATED = new AtomicBoolean();
+
+        @Bean
+        @Lazy
+        WeatherService lazyToolBean() {
+            LAZY_CREATED.set(true);
+            return new WeatherService();
+        }
+    }
+
+    @Test
+    void configuresMultipleNamedModelsViaAotFactoryMethodAndFailsFastOnAmbiguity() {
+        ProviderHook hook = ProviderHook.mutateBody((body, req) -> body.put("x", 1));
+        runner.withPropertyValues(
+                        "ji.models.deepseek.provider=deepseek",
+                        "ji.models.deepseek.base-url=https://api.deepseek.com/v1",
+                        "ji.models.deepseek.dialect=deepseek",
+                        "ji.models.deepseek.model=deepseek-chat",
+                        "ji.models.deepseek.api-key=test-ds-key",
+                        "ji.models.claude.type=anthropic",
+                        "ji.models.claude.model=claude-sonnet-4-6",
+                        "ji.models.claude.api-key=test-ant-key",
+                        "ji.models.claude.primary=true",
+                        "ji.agent.system-prompt=You are Ji.",
+                        "ji.agent.max-turns=12")
+                .withBean(ProviderHook.class, () -> hook)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBeansOfType(ChatModel.class)).containsOnlyKeys("deepseek", "claude");
+                    Agent agent = ctx.getBean(Agent.class);
+                    assertThat(agent.model().info().provider()).isEqualTo("anthropic");
+                    assertThat(agent.options().thinkingLevel()).isNull();
+                    assertThat(agent.systemPrompt()).isEqualTo("You are Ji.");
+                    assertThat(agent.maxTurns()).isEqualTo(12);
+                    ModelRegistry registry = ctx.getBean(ModelRegistry.class);
+                    assertThat(registry.find("deepseek", "deepseek-chat")).isPresent();
+                    assertThat(registry.find("anthropic", "claude-sonnet-4-6")).isPresent();
+                });
+
+        // Multiple models without primary or ji.agent.model fails fast
+        runner.withPropertyValues(
+                        "ji.models.a.model=gpt-5-mini",
+                        "ji.models.b.type=anthropic",
+                        "ji.models.b.model=claude-sonnet-4-6")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.agent.model");
+                });
+    }
+
+    @Test
+    void discoversCglibProxiedToolInterfacesSkipsLazyBeansAndIsolatesFaultyEventListeners() {
+        AtomicInteger aopCalls = new AtomicInteger();
+        ProxyFactory pf = new ProxyFactory(new WeatherService());
+        pf.setProxyTargetClass(true);
+        pf.addAdvice((MethodInterceptor) inv -> {
+            aopCalls.incrementAndGet();
+            return inv.proceed();
+        });
+        WeatherService cglibProxy = (WeatherService) pf.getProxy();
+
+        var agentEvents = new ArrayList<AgentEvent>();
+        var sessionEvents = new ArrayList<SessionEvent>();
+        LazyToolConfig.LAZY_CREATED.set(false);
+
+        runner.withBean(
+                        ChatModel.class,
+                        () -> stubModel(
+                                new Message.Assistant(
+                                        List.of(new Content.ToolCall("c1", "weather", Map.of("city", "Tokyo"))),
+                                        "stub",
+                                        "stub-1",
+                                        Usage.ZERO,
+                                        StopReason.TOOL_USE,
+                                        null),
+                                textReply("Sunny in Tokyo!")))
+                .withBean(SessionStore.class, SessionStore::inMemory)
+                .withBean(WeatherService.class, () -> cglibProxy)
+                .withUserConfiguration(LazyToolConfig.class)
+                .withBean("recordingAgent", AgentEvent.Listener.class, () -> agentEvents::add)
+                .withBean("faultyAgent", AgentEvent.Listener.class, () -> ev -> {
+                    throw new RuntimeException("agent listener boom");
+                })
+                .withBean("recordingSession", SessionEvent.Listener.class, () -> sessionEvents::add)
+                .withBean("faultySession", SessionEvent.Listener.class, () -> ev -> {
+                    throw new RuntimeException("session listener boom");
+                })
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(LazyToolConfig.LAZY_CREATED.get()).isFalse();
+                    var manager = ctx.getBean(SessionManager.class);
+                    try (var session = manager.open("spring-1")) {
+                        assertThat(session.run("Weather?").text()).isEqualTo("Sunny in Tokyo!");
+                    }
+                    assertThat(aopCalls.get()).isEqualTo(1);
+                    assertThat(agentEvents).anyMatch(AgentEvent.AgentEnd.class::isInstance);
+                    assertThat(sessionEvents).anyMatch(SessionEvent.Started.class::isInstance);
+                    assertThat(sessionEvents).anyMatch(SessionEvent.Closed.class::isInstance);
+                });
+    }
+
+    @Test
+    void autoWiresWorkspaceAndSharedSessionStoreAndBacksOffWithoutJiAgent(@TempDir Path workspace) throws Exception {
+        Files.writeString(workspace.resolve("AGENTS.md"), "Spring workspace guidance.");
+
+        // Workspace alone (even without ji.session.dir) seamlessly wires Workspace + SessionStore + SessionManager
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("ready")))
+                .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=read-only")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).hasSingleBean(Workspace.class);
+                    assertThat(ctx).hasSingleBean(SessionStore.class);
+                    assertThat(ctx).hasSingleBean(SessionManager.class);
+                    assertThat(ctx.getBean(SessionStore.class))
+                            .isSameAs(ctx.getBean(Workspace.class).sessionStore());
+
+                    Agent agent = ctx.getBean(Agent.class);
+                    assertThat(agent.tools())
+                            .extracting(AgentTool::name)
+                            .containsExactlyInAnyOrder("read", "ls", "find", "grep");
+                    assertThat(agent.systemPrompt()).contains("Spring workspace guidance.");
+
+                    try (var session = ctx.getBean(SessionManager.class).open("boot-1")) {
+                        assertThat(session.run("ping").text()).isEqualTo("ready");
+                    }
+                    assertThat(workspace.resolve(".ji/sessions/boot-1.jsonl")).exists();
+                });
+
+        // Clean back-off when optional ji-agent module is absent from classpath
+        runner.withClassLoader(new FilteredClassLoader(Workspace.class))
+                .withBean(ChatModel.class, () -> stubModel(textReply("core-only")))
+                .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=all")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).hasSingleBean(Agent.class);
+                    assertThat(ctx).doesNotHaveBean(Workspace.class);
+                    assertThat(ctx).doesNotHaveBean(SessionStore.class);
+                });
+    }
+
+    private static Message.Assistant textReply(String text) {
+        return new Message.Assistant(List.of(Content.text(text)), "stub", "stub-1", Usage.ZERO, StopReason.STOP, null);
+    }
+
+    private static ChatModel stubModel(Message.Assistant... replies) {
+        Queue<Message.Assistant> queue = new ArrayDeque<>(List.of(replies));
+        ModelInfo info = new ModelInfo("stub", "stub-1", 128_000, false);
+        return new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return info;
+            }
+
+            @Override
+            public Message.Assistant chat(
+                    Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
+                return queue.remove();
+            }
+        };
+    }
+}

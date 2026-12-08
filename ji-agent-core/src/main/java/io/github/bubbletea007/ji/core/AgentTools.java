@@ -1,0 +1,171 @@
+package io.github.bubbletea007.ji.core;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
+import java.lang.reflect.Type;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
+import io.github.bubbletea007.ji.ai.Schema;
+
+/**
+ * Proxy-safe declarative {@link Tool} method scanner turning any plain Java object or Spring AOP
+ * proxy (JDK dynamic proxy or CGLIB subclass proxy) into {@link AgentTool}s.
+ */
+public final class AgentTools {
+    private AgentTools() {}
+
+    /** Returns true if {@code type}, any superclass, or any transitively implemented interface declares a {@link Tool} method. */
+    public static boolean hasAnnotatedMethod(Class<?> type) {
+        if (type == null) return false;
+        for (Method m : type.getMethods()) {
+            if (!m.isBridge() && !m.isSynthetic() && findAnnotated(type, m) != null) return true;
+        }
+        return false;
+    }
+
+    public static List<AgentTool<?>> from(Object target) {
+        List<AgentTool<?>> tools = discover(target);
+        if (tools.isEmpty()) {
+            throw new JiException(
+                    JiException.Code.INVALID_CONFIG,
+                    "No @Tool-annotated public methods found on "
+                            + target.getClass().getName());
+        }
+        return tools;
+    }
+
+    public static List<AgentTool<?>> discover(Object target) {
+        Objects.requireNonNull(target, "target");
+        Map<String, AgentTool<?>> byName = new LinkedHashMap<>();
+        Method[] methods = target.getClass().getMethods();
+        Arrays.sort(
+                methods,
+                Comparator.comparing(Method::getName).thenComparing(m -> Arrays.toString(m.getParameterTypes())));
+        for (Method m : methods) {
+            if (m.isBridge() || m.isSynthetic()) continue;
+            Method meta = findAnnotated(target.getClass(), m);
+            if (meta == null) continue;
+            AgentTool<Map<String, Object>> tool =
+                    bind(target, resolveInvocable(m, meta), meta, meta.getAnnotation(Tool.class));
+            if (byName.putIfAbsent(tool.name(), tool) != null) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "Duplicate @Tool name '" + tool.name() + "' on "
+                                + target.getClass().getName());
+            }
+        }
+        return List.copyOf(byName.values());
+    }
+
+    private static Method resolveInvocable(Method concrete, Method meta) {
+        if (Modifier.isPublic(concrete.getDeclaringClass().getModifiers())) return concrete;
+        if (Modifier.isPublic(meta.getDeclaringClass().getModifiers())) return meta;
+        concrete.setAccessible(true);
+        return concrete;
+    }
+
+    private static Method findAnnotated(Class<?> cls, Method m) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            Method found = findOnTypeOrInterfaces(cur, m.getName(), m.getParameterTypes());
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static Method findOnTypeOrInterfaces(Class<?> type, String name, Class<?>[] paramTypes) {
+        try {
+            Method candidate = type.getMethod(name, paramTypes);
+            if (candidate.isAnnotationPresent(Tool.class)) return candidate;
+        } catch (NoSuchMethodException ignored) {
+            // Also match erased generic interface/superclass signatures with the same name & arity
+            for (Method candidate : type.getDeclaredMethods()) {
+                if (candidate.isAnnotationPresent(Tool.class)
+                        && candidate.getName().equals(name)
+                        && candidate.getParameterCount() == paramTypes.length
+                        && isErasureMatch(candidate.getParameterTypes(), paramTypes)) {
+                    return candidate;
+                }
+            }
+        }
+        for (Class<?> iface : type.getInterfaces()) {
+            Method found = findOnTypeOrInterfaces(iface, name, paramTypes);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static boolean isErasureMatch(Class<?>[] declared, Class<?>[] actual) {
+        for (int i = 0; i < declared.length; i++) {
+            if (!declared[i].isAssignableFrom(actual[i])) return false;
+        }
+        return true;
+    }
+
+    private static AgentTool<Map<String, Object>> bind(Object target, Method invocable, Method meta, Tool ann) {
+        String name = ann.name().isBlank() ? meta.getName() : ann.name().trim();
+        Description dm = meta.getAnnotation(Description.class);
+        String desc = !ann.value().isBlank() ? ann.value() : (dm != null ? dm.value() : "");
+        Parameter[] params = invocable.getParameterCount() == meta.getParameterCount()
+                ? meta.getParameters()
+                : invocable.getParameters();
+        Parameter[] invocableParams = invocable.getParameters();
+        Schema.ObjectBuilder sb = Schema.object();
+        for (int i = 0; i < params.length; i++) {
+            Parameter metaParam = params[i];
+            Parameter implParam = invocableParams[i];
+            if (implParam.getType() != AgentTool.Context.class) {
+                Schema.addProperty(
+                        sb, metaParam.getName(), implParam.getType(), implParam.getParameterizedType(), metaParam);
+            }
+        }
+        AgentTool.Metadata metadata = new AgentTool.Metadata(
+                new AgentTool.Annotations(ann.readOnly(), ann.destructive(), ann.idempotent(), ann.openWorld()),
+                ann.exposure(),
+                List.of(ann.promptGuidelines()));
+        AgentTool<Map<String, Object>> tool = AgentTool.ofMap(name, desc, sb.build(), ann.strict(), (input, ctx) -> {
+                    Object[] args = new Object[params.length];
+                    for (int i = 0; i < params.length; i++) {
+                        Parameter metaParam = params[i];
+                        Parameter implParam = invocableParams[i];
+                        if (implParam.getType() == AgentTool.Context.class) {
+                            args[i] = ctx;
+                            continue;
+                        }
+                        Object raw = input.get(metaParam.getName());
+                        Type gt = implParam.getParameterizedType();
+                        if (implParam.getType() == Optional.class) {
+                            args[i] = raw == null
+                                    ? Optional.empty()
+                                    : Optional.ofNullable(JsonCodec.convert(raw, Schema.unwrapOptional(gt)));
+                        } else {
+                            args[i] = raw == null ? null : JsonCodec.convert(raw, gt);
+                        }
+                    }
+                    Object ret;
+                    try {
+                        ret = invocable.invoke(target, args);
+                    } catch (InvocationTargetException e) {
+                        if (e.getCause() instanceof Exception ex) throw ex;
+                        if (e.getCause() instanceof Error er) throw er;
+                        throw new RuntimeException(e.getCause());
+                    }
+                    if (ret instanceof ToolResult tr) return tr;
+                    if (ret == null) return ToolResult.text("OK");
+                    if (ret instanceof CharSequence cs) return ToolResult.text(cs.toString());
+                    return ToolResult.structured(ret);
+                })
+                .withMetadata(metadata);
+        return ann.sequential() ? tool.sequential() : tool;
+    }
+}

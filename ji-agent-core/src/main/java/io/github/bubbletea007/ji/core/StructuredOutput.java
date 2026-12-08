@@ -1,0 +1,98 @@
+package io.github.bubbletea007.ji.core;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
+import io.github.bubbletea007.ji.ai.TypeToken;
+import io.github.bubbletea007.ji.core.Agent.OutputMode;
+
+/**
+ * Pure composition layer for typed structured outputs on top of {@link AgentStream}: uses a
+ * terminating {@code ji_structured_output} tool when tools are active, or native
+ * {@code responseFormat} otherwise, with bounded corrective retries via {@code interceptTurn}.
+ */
+final class StructuredOutput {
+    static final String TOOL_NAME = "ji_structured_output";
+    private static final int MAX_RETRIES = 2;
+
+    private StructuredOutput() {}
+
+    static <T> AgentResponse.Structured<T> execute(
+            AgentStream stream, boolean hasAgentTools, TypeToken<T> outputType, OutputMode requestedMode) {
+        Run.Config base = stream.buildConfig();
+        boolean hasTools = hasAgentTools || !base.extraTools().isEmpty();
+        OutputMode mode = requestedMode == null || requestedMode == OutputMode.AUTO
+                ? (hasTools ? OutputMode.FINAL_TOOL : OutputMode.NATIVE)
+                : requestedMode;
+        ChatOptions.ResponseFormat.JsonSchema format = outputType.jsonSchema();
+        AtomicReference<T> captured = new AtomicReference<>();
+        AtomicInteger retries = new AtomicInteger();
+
+        ChatOptions options = base.options();
+        List<AgentTool<?>> tools = new ArrayList<>(base.extraTools());
+        if (mode == OutputMode.FINAL_TOOL) {
+            tools.add(AgentTool.ofMap(
+                    TOOL_NAME,
+                    "Submit final structured output matching the schema.",
+                    format.schema(),
+                    format.strict(),
+                    (in, ctx) -> {
+                        T parsed = outputType.parseMap(in);
+                        captured.set(parsed);
+                        return ToolResult.terminating(JsonCodec.write(parsed), parsed);
+                    }));
+        } else {
+            options = (options == null ? ChatOptions.defaults() : options)
+                    .toBuilder().responseFormat(format).build();
+        }
+
+        List<AgentInterceptor> interceptors = new ArrayList<>(base.extraInterceptors());
+        interceptors.add(AgentInterceptor.afterTurn(outcome -> {
+            if (captured.get() != null) return outcome.end();
+            if (outcome.assistant() != null && outcome.assistant().isError()) return outcome;
+            if (!outcome.toolResults().isEmpty()) {
+                if (mode == OutputMode.FINAL_TOOL) {
+                    var failed = outcome.toolResults().stream()
+                            .filter(tr -> TOOL_NAME.equals(tr.toolName()) && tr.isError())
+                            .findFirst();
+                    if (failed.isPresent() && retries.getAndIncrement() >= MAX_RETRIES) {
+                        throw new JiException(
+                                JiException.Code.INVALID_JSON,
+                                "Tool " + TOOL_NAME + " failed schema validation after retries: "
+                                        + failed.get().text());
+                    }
+                }
+                return outcome;
+            }
+            try {
+                captured.set(outputType.parse(outcome.assistant()));
+                return outcome.end();
+            } catch (JiException error) {
+                if (retries.getAndIncrement() >= MAX_RETRIES) {
+                    throw mode == OutputMode.FINAL_TOOL
+                            ? new JiException(
+                                    JiException.Code.INVALID_JSON, "Model finished without calling " + TOOL_NAME, error)
+                            : error;
+                }
+                String retry = mode == OutputMode.FINAL_TOOL
+                        ? "Deliver your final answer by calling `" + TOOL_NAME + "` with valid arguments."
+                        : "Previous output failed JSON schema validation ("
+                                + error.getMessage()
+                                + "). Return ONLY valid JSON.";
+                return outcome.continueWith(retry);
+            }
+        }));
+
+        Run.Config effective = new Run.Config(
+                options, tools, interceptors, base.events(), base.cancellation(), base.parentToolCallId());
+        AgentResponse response = stream.completeWith(effective);
+        T value = captured.get();
+        if (value == null) value = outputType.parse(response.finalMessage());
+        return new AgentResponse.Structured<>(value, response);
+    }
+}

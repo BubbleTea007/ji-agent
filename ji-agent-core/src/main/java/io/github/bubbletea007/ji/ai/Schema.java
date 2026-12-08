@@ -1,0 +1,467 @@
+package io.github.bubbletea007.ji.ai;
+
+import java.lang.reflect.AnnotatedElement;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.RecordComponent;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.URI;
+import java.time.temporal.TemporalAccessor;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonValue;
+
+/**
+ * Immutable JSON Schema value object with a canonical strict-first DSL, automatic Java 21
+ * {@code record} / {@link Type} derivation, and zero-AST pure-Map validation.
+ */
+public record Schema(@JsonValue Map<String, Object> toMap) {
+    private static final Set<Class<?>> INT_TYPES = Set.of(
+            int.class,
+            Integer.class,
+            long.class,
+            Long.class,
+            short.class,
+            Short.class,
+            byte.class,
+            Byte.class,
+            BigInteger.class);
+    private static final Map<String, Object> NULL_SCHEMA = Map.of("type", "null");
+    private static final Map<String, Object> EMPTY_OBJ =
+            Map.of("type", "object", "properties", Map.of(), "required", List.of(), "additionalProperties", false);
+    private static final Schema EMPTY = new Schema(Map.of());
+
+    public Schema {
+        toMap = toMap == null || toMap.isEmpty() ? EMPTY_OBJ : JsonCodec.deepCopyMap(toMap);
+    }
+
+    public boolean isObject() {
+        return "object".equals(toMap.get("type"));
+    }
+
+    /** Returns true when this schema satisfies provider strict-mode JSON Schema rules recursively. */
+    public boolean strictCompatible() {
+        return isStrictNode(toMap);
+    }
+
+    /** Validates an arbitrary parsed JSON value ({@code Map}, {@code List}, scalar, or {@code null}). */
+    public List<String> validate(Object value) {
+        List<String> errors = new ArrayList<>();
+        validateNode(toMap, value, "$", errors);
+        return errors;
+    }
+
+    /** Validates tool call arguments directly on the Java map without intermediate Jackson AST trees. */
+    public Map<String, Object> validateToolArguments(String toolName, Map<String, Object> arguments) {
+        Map<String, Object> input = arguments == null ? Map.of() : arguments;
+        List<String> errors = validate(input);
+        if (!errors.isEmpty()) {
+            throw new JiException(
+                    JiException.Code.TOOL,
+                    "Invalid arguments for tool '" + toolName + "': " + String.join("; ", errors));
+        }
+        return JsonCodec.immutableMap(input);
+    }
+
+    public static ObjectBuilder object() {
+        return new ObjectBuilder();
+    }
+
+    public static Schema emptyObject() {
+        return EMPTY;
+    }
+
+    public static Schema string() {
+        return primitive("string", null);
+    }
+
+    public static Schema string(String desc) {
+        return primitive("string", desc);
+    }
+
+    public static Schema integer() {
+        return primitive("integer", null);
+    }
+
+    public static Schema integer(String desc) {
+        return primitive("integer", desc);
+    }
+
+    public static Schema number() {
+        return primitive("number", null);
+    }
+
+    public static Schema number(String desc) {
+        return primitive("number", desc);
+    }
+
+    public static Schema bool() {
+        return primitive("boolean", null);
+    }
+
+    public static Schema bool(String desc) {
+        return primitive("boolean", desc);
+    }
+
+    public static Schema array(Schema items) {
+        return array(null, items);
+    }
+
+    public static Schema array(String desc, Schema items) {
+        return new Schema(JsonCodec.obj(
+                "type", "array", "description", blankNull(desc), "items", items == null ? null : items.toMap()));
+    }
+
+    public static Schema enumeration(String... values) {
+        return enumeration(null, List.of(values));
+    }
+
+    public static Schema enumeration(String desc, List<String> values) {
+        return new Schema(JsonCodec.obj("type", "string", "description", blankNull(desc), "enum", List.copyOf(values)));
+    }
+
+    public static Schema anyOf(Schema... variants) {
+        return new Schema(
+                Map.of("anyOf", Arrays.stream(variants).map(Schema::toMap).toList()));
+    }
+
+    @JsonCreator
+    public static Schema fromMap(Map<String, Object> raw) {
+        return raw == null || raw.isEmpty() ? EMPTY : new Schema(raw);
+    }
+
+    public static Schema fromType(Type type) {
+        return fromType(type, null);
+    }
+
+    public static Schema fromType(Type type, String desc) {
+        return type == null ? EMPTY : derive(type, desc, new HashSet<>());
+    }
+
+    /** Adds a reflected record component or method parameter onto {@code builder} handling {@code Optional}/{@code @Nullable}/{@code @Description}. */
+    public static void addProperty(
+            ObjectBuilder builder, String name, Class<?> rawType, Type genericType, AnnotatedElement element) {
+        addProperty(builder, name, rawType, genericType, element, new HashSet<>());
+    }
+
+    private static void addProperty(
+            ObjectBuilder builder,
+            String name,
+            Class<?> rawType,
+            Type genericType,
+            AnnotatedElement element,
+            Set<Class<?>> visiting) {
+        boolean optional = rawType == Optional.class || hasNullableAnnotation(element);
+        Description desc = element == null ? null : element.getAnnotation(Description.class);
+        Schema propSchema = derive(unwrapOptional(genericType), desc == null ? null : desc.value(), visiting);
+        if (optional) builder.optional(name, propSchema);
+        else builder.required(name, propSchema);
+    }
+
+    public static Type unwrapOptional(Type t) {
+        return (t instanceof ParameterizedType pt
+                        && Optional.class.equals(pt.getRawType())
+                        && pt.getActualTypeArguments().length == 1)
+                ? pt.getActualTypeArguments()[0]
+                : t;
+    }
+
+    public static final class ObjectBuilder {
+        private final Map<String, Object> props = new LinkedHashMap<>(), extra = new LinkedHashMap<>();
+        private final List<String> required = new ArrayList<>();
+        private String description;
+        private Boolean additionalProperties = Boolean.FALSE;
+
+        public ObjectBuilder description(String v) {
+            description = v;
+            return this;
+        }
+
+        public ObjectBuilder additionalProperties(Boolean v) {
+            additionalProperties = v;
+            return this;
+        }
+
+        public ObjectBuilder keyword(String k, Object v) {
+            if (v == null) extra.remove(k);
+            else extra.put(k, v);
+            return this;
+        }
+
+        public ObjectBuilder required(String name, Schema schema) {
+            props.put(
+                    Objects.requireNonNull(name, "name"),
+                    Objects.requireNonNull(schema, "schema").toMap());
+            if (!required.contains(name)) required.add(name);
+            return this;
+        }
+
+        /** Declares an optional property in canonical strict-first form: {@code anyOf: [schema, null]} and required. */
+        public ObjectBuilder optional(String name, Schema schema) {
+            props.put(
+                    Objects.requireNonNull(name, "name"),
+                    nullableMap(Objects.requireNonNull(schema, "schema").toMap()));
+            if (!required.contains(name)) required.add(name);
+            return this;
+        }
+
+        public Schema build() {
+            Map<String, Object> m = new LinkedHashMap<>(extra);
+            m.putAll(JsonCodec.obj(
+                    "type", "object",
+                    "description", blankNull(description),
+                    "properties", props,
+                    "required", required,
+                    "additionalProperties", additionalProperties));
+            return new Schema(m);
+        }
+    }
+
+    private static Map<String, Object> nullableMap(Map<String, Object> src) {
+        if (allowsNull(src)) return src;
+        if (src.get("anyOf") instanceof List<?> list) {
+            List<Object> variants = new ArrayList<>(list);
+            variants.add(NULL_SCHEMA);
+            Map<String, Object> copy = new LinkedHashMap<>(src);
+            copy.put("anyOf", List.copyOf(variants));
+            return copy;
+        }
+        Map<String, Object> inner = new LinkedHashMap<>(src);
+        Object desc = inner.remove("description");
+        Map<String, Object> wrap = new LinkedHashMap<>();
+        if (desc != null) wrap.put("description", desc);
+        wrap.put("anyOf", List.of(inner, NULL_SCHEMA));
+        return wrap;
+    }
+
+    private static boolean isStrictNode(Map<?, ?> node) {
+        String type = node.get("type") instanceof String s ? s : "";
+        if (type.isEmpty() && !node.containsKey("anyOf") && !node.containsKey("enum")) return false;
+        if ("object".equals(type)) {
+            if (!Boolean.FALSE.equals(node.get("additionalProperties"))) return false;
+            Map<?, ?> props = node.get("properties") instanceof Map<?, ?> m ? m : Map.of();
+            List<?> reqList = node.get("required") instanceof List<?> l ? l : List.of();
+            Set<Object> req = new HashSet<>(reqList);
+            if (req.size() != reqList.size() || req.size() != props.size() || !req.containsAll(props.keySet())) {
+                return false;
+            }
+            for (Object v : props.values()) {
+                if (!(v instanceof Map<?, ?> pm) || !isStrictNode(pm)) return false;
+            }
+        } else if ("array".equals(type)) {
+            if (!(node.get("items") instanceof Map<?, ?> items) || !isStrictNode(items)) return false;
+        }
+        if (node.get("anyOf") instanceof List<?> variants) {
+            if (variants.isEmpty()) return false;
+            for (Object item : variants) {
+                if (!(item instanceof Map<?, ?> vm) || !isStrictNode(vm)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static void validateNode(Map<?, ?> s, Object v, String p, List<String> err) {
+        if (s.get("anyOf") instanceof List<?> variants) {
+            for (Object variant : variants) {
+                if (variant instanceof Map<?, ?> vo) {
+                    List<String> trial = new ArrayList<>();
+                    validateNode(vo, v, p, trial);
+                    if (trial.isEmpty()) return;
+                }
+            }
+            err.add(p + ": does not match any schema variant");
+            return;
+        }
+        if (s.get("enum") instanceof List<?> allowed && allowed.stream().noneMatch(a -> jsonEquals(a, v))) {
+            err.add(p + ": " + v + " is not in enum");
+        }
+        switch (s.get("type") instanceof String t ? t : "") {
+            case "null" -> {
+                if (v != null) err.add(p + ": expected null");
+            }
+            case "boolean" -> {
+                if (!(v instanceof Boolean)) err.add(p + ": expected boolean");
+            }
+            case "string" -> {
+                if (!(v instanceof String str)) {
+                    err.add(p + ": expected string");
+                } else if (s.get("pattern") instanceof String pat) {
+                    try {
+                        if (!Pattern.compile(pat).matcher(str).find()) err.add(p + ": does not match pattern");
+                    } catch (PatternSyntaxException ignored) {
+                        err.add(p + ": invalid regex pattern");
+                    }
+                }
+            }
+            case "integer" -> {
+                if (!isIntegral(v)) err.add(p + ": expected integer");
+                else checkBounds(s, ((Number) v).doubleValue(), p, err);
+            }
+            case "number" -> {
+                if (!(v instanceof Number n) || !Double.isFinite(n.doubleValue())) err.add(p + ": expected number");
+                else checkBounds(s, n.doubleValue(), p, err);
+            }
+            case "array" -> {
+                if (!(v instanceof List<?> list)) err.add(p + ": expected array");
+                else if (s.get("items") instanceof Map<?, ?> is) {
+                    for (int i = 0; i < list.size(); i++) validateNode(is, list.get(i), p + "[" + i + "]", err);
+                }
+            }
+            case "object" -> {
+                if (!(v instanceof Map<?, ?> map)) {
+                    err.add(p + ": expected object");
+                    return;
+                }
+                Map<?, ?> props = s.get("properties") instanceof Map<?, ?> m ? m : Map.of();
+                Set<String> reportedMissing = Set.of();
+                if (s.get("required") instanceof List<?> reqList) {
+                    for (Object item : reqList) {
+                        String f = String.valueOf(item);
+                        boolean nullable = props.get(f) instanceof Map<?, ?> ps && allowsNull(ps);
+                        if ((!map.containsKey(f) || map.get(f) == null) && !nullable) {
+                            err.add(p + ": missing required '" + f + "'");
+                            if (reportedMissing.isEmpty()) reportedMissing = new HashSet<>();
+                            reportedMissing.add(f);
+                        }
+                    }
+                }
+                Object add = s.get("additionalProperties");
+                for (var e : map.entrySet()) {
+                    String key = String.valueOf(e.getKey());
+                    if (reportedMissing.contains(key)) continue;
+                    if (props.get(key) instanceof Map<?, ?> ps) {
+                        validateNode(ps, e.getValue(), p + "." + key, err);
+                    } else if (Boolean.FALSE.equals(add)) {
+                        err.add(p + ": unexpected property '" + key + "'");
+                    } else if (add instanceof Map<?, ?> as) {
+                        validateNode(as, e.getValue(), p + "." + key, err);
+                    }
+                }
+            }
+            default -> {}
+        }
+    }
+
+    private static boolean allowsNull(Map<?, ?> s) {
+        if ("null".equals(s.get("type"))) return true;
+        if (s.get("anyOf") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m && "null".equals(m.get("type"))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIntegral(Object v) {
+        if (v == null) return false;
+        if (INT_TYPES.contains(v.getClass())) return true;
+        if (v instanceof BigDecimal bd) return bd.stripTrailingZeros().scale() <= 0;
+        if (v instanceof Double d) return Double.isFinite(d) && Math.rint(d) == d;
+        if (v instanceof Float f) return Float.isFinite(f) && Math.rint(f) == f;
+        return false;
+    }
+
+    private static boolean jsonEquals(Object a, Object b) {
+        if (a instanceof Number na && b instanceof Number nb) {
+            return new BigDecimal(na.toString()).compareTo(new BigDecimal(nb.toString())) == 0;
+        }
+        return Objects.equals(a, b);
+    }
+
+    private static void checkBounds(Map<?, ?> s, double val, String p, List<String> err) {
+        if (s.get("minimum") instanceof Number min && val < min.doubleValue()) err.add(p + ": below minimum");
+        if (s.get("maximum") instanceof Number max && val > max.doubleValue()) err.add(p + ": above maximum");
+    }
+
+    private static Schema primitive(String type, String desc) {
+        return new Schema(JsonCodec.obj("type", type, "description", blankNull(desc)));
+    }
+
+    private static Schema recordSchema(Class<?> recordType, String overrideDesc, Set<Class<?>> visiting) {
+        Description ann = recordType.getAnnotation(Description.class);
+        String desc = overrideDesc != null && !overrideDesc.isBlank()
+                ? overrideDesc
+                : (ann != null && !ann.value().isBlank() ? ann.value() : null);
+        if (!visiting.add(recordType))
+            return object().description(desc).additionalProperties(null).build();
+        try {
+            ObjectBuilder b = object().description(desc);
+            for (RecordComponent c : recordType.getRecordComponents()) {
+                addProperty(b, c.getName(), c.getType(), c.getGenericType(), c, visiting);
+            }
+            return b.build();
+        } finally {
+            visiting.remove(recordType);
+        }
+    }
+
+    private static Schema derive(Type type, String desc, Set<Class<?>> visiting) {
+        if (type instanceof WildcardType wt && wt.getUpperBounds().length > 0) {
+            return derive(wt.getUpperBounds()[0], desc, visiting);
+        }
+        if (type instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> raw) {
+            Type[] args = pt.getActualTypeArguments();
+            if (Collection.class.isAssignableFrom(raw)) {
+                return array(desc, args.length == 1 ? derive(args[0], null, visiting) : null);
+            }
+            if (Map.class.isAssignableFrom(raw)) {
+                ObjectBuilder b = object().description(desc).additionalProperties(null);
+                if (args.length == 2)
+                    b.keyword(
+                            "additionalProperties",
+                            derive(args[1], null, visiting).toMap());
+                return b.build();
+            }
+            if (Optional.class.equals(raw) && args.length == 1) return derive(args[0], desc, visiting);
+            return deriveClass(raw, desc, visiting);
+        }
+        return type instanceof Class<?> c ? deriveClass(c, desc, visiting) : EMPTY;
+    }
+
+    private static Schema deriveClass(Class<?> c, String desc, Set<Class<?>> visiting) {
+        if (c == String.class
+                || CharSequence.class.isAssignableFrom(c)
+                || c == UUID.class
+                || c == URI.class
+                || TemporalAccessor.class.isAssignableFrom(c)) return string(desc);
+        if (INT_TYPES.contains(c)) return integer(desc);
+        if (c == double.class || c == float.class || Number.class.isAssignableFrom(c)) return number(desc);
+        if (c == boolean.class || c == Boolean.class) return bool(desc);
+        if (c.isEnum()) {
+            return enumeration(
+                    desc,
+                    Arrays.stream(c.getEnumConstants())
+                            .map(e -> ((Enum<?>) e).name())
+                            .toList());
+        }
+        if (c.isArray()) return array(desc, deriveClass(c.getComponentType(), null, visiting));
+        if (Collection.class.isAssignableFrom(c)) return array(desc, null);
+        if (c.isRecord()) return recordSchema(c, desc, visiting);
+        return object().description(desc).additionalProperties(null).build();
+    }
+
+    private static boolean hasNullableAnnotation(AnnotatedElement element) {
+        return element != null
+                && Arrays.stream(element.getAnnotations())
+                        .anyMatch(a -> "Nullable".equals(a.annotationType().getSimpleName()));
+    }
+
+    private static String blankNull(String s) {
+        return s == null || s.isBlank() ? null : s;
+    }
+}
