@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JsonCodec;
@@ -15,6 +16,7 @@ import io.github.bubbletea007.ji.core.ToolResult;
 /** {@link AgentPlugin} exposing tools from one or more MCP servers onto an {@link Agent}. */
 public final class McpPlugin implements AgentPlugin, AutoCloseable {
     public static final int DEFAULT_MAX_OUTPUT_CHARS = 20_000;
+    private static final Pattern DECLARABLE_PROP_NAME = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
 
     private final List<McpConnection> connections;
     private final boolean prefixToolNames;
@@ -94,7 +96,11 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
     private static AgentTool<Map<String, Object>> adapt(
             McpConnection connection, McpConnection.ToolDef definition, String exposedName, int maxOutputChars) {
         String name = (exposedName == null || exposedName.isBlank()) ? definition.name() : exposedName;
-        var metadata = new AgentTool.Metadata(definition.annotations(), AgentTool.Exposure.DIRECT, List.of());
+        AgentTool.Exposure exposure =
+                hasDeclarablePropertyNames(definition.inputSchema().toMap())
+                        ? AgentTool.Exposure.DIRECT
+                        : AgentTool.Exposure.DEFERRED;
+        var metadata = new AgentTool.Metadata(definition.annotations(), exposure, List.of());
         return AgentTool.ofMap(name, definition.description(), definition.inputSchema(), false, (input, context) -> {
                     Map<String, Object> args = input == null ? Map.of() : input;
                     McpConnection.CallResult result =
@@ -142,5 +148,30 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                 + omitted
                 + " chars] ...\n"
                 + text.substring(text.length() - (maxChars - head));
+    }
+
+    /**
+     * Checks recursively that every declared JSON Schema property name is accepted by strict LLM
+     * tool APIs (e.g. Anthropic rejects names such as {@code $vectorSearch} or {@code StartTime<}).
+     */
+    private static boolean hasDeclarablePropertyNames(Object node) {
+        if (node instanceof Map<?, ?> map) {
+            if (map.get("properties") instanceof Map<?, ?> props) {
+                for (var entry : props.entrySet()) {
+                    String key = String.valueOf(entry.getKey());
+                    if (!DECLARABLE_PROP_NAME.matcher(key).matches()) return false;
+                    if (!hasDeclarablePropertyNames(entry.getValue())) return false;
+                }
+            }
+            for (var entry : map.entrySet()) {
+                if ("properties".equals(entry.getKey())) continue;
+                if (!hasDeclarablePropertyNames(entry.getValue())) return false;
+            }
+        } else if (node instanceof List<?> list) {
+            for (Object item : list) {
+                if (!hasDeclarablePropertyNames(item)) return false;
+            }
+        }
+        return true;
     }
 }

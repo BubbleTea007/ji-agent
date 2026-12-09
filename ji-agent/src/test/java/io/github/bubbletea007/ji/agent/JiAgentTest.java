@@ -126,9 +126,16 @@ class JiAgentTest {
     void jsonlSessionStoreSelfHealsCrashTailPreservesUnknownEntriesAndValidatesIds() throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(workspace.resolve(".sessions"));
         Agent agent = Agent.of(stubModel(null, "ok", "after-heal"));
-        try (SessionManager sessions = SessionManager.of(agent, store);
-                AgentSession s = sessions.open("valid_1.0")) {
-            s.run("hi");
+        try (SessionManager sessions = SessionManager.of(agent, store)) {
+            // Opening and closing an unused session does not create an empty file on disk
+            try (AgentSession unused = sessions.open("unused_empty")) {
+                assertThat(store.directory().resolve("unused_empty.jsonl")).doesNotExist();
+            }
+            assertThat(store.directory().resolve("unused_empty.jsonl")).doesNotExist();
+
+            try (AgentSession s = sessions.open("valid_1.0")) {
+                s.run("hi");
+            }
         }
         Path file = store.directory().resolve("valid_1.0.jsonl");
         Files.writeString(

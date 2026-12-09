@@ -17,6 +17,7 @@ import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
+import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentSession;
@@ -70,6 +71,8 @@ class JiSessionTest {
                 assertThat(manager.sessionName("s1")).contains("Demo Session");
                 manager.appendLabel("s1", checkpoint, "cp-1");
                 assertThat(manager.label("s1", checkpoint)).contains("cp-1");
+                manager.appendUsage("s1", "classifier", "test", "model-a", new Usage(10, 5, 0, 0, 0, 15));
+                assertThat(manager.totalUsage("s1").totalTokens()).isGreaterThanOrEqualTo(15);
 
                 // Fork preserves State restoration, fork event ordering, and labels targeting branch entries
                 try (AgentSession forked = manager.fork(s, leaf, "s1-fork")) {
@@ -169,6 +172,13 @@ class JiSessionTest {
         assertThat(evs)
                 .filteredOn(e -> e instanceof AgentEvent.MessageStart(Message.Assistant ignored))
                 .hasSize(1);
+
+        // Overflow detection guards against false-positive prefixed codes while catching body-size limits
+        assertThat(Compactor.isContextOverflow(new JiException(JiException.Code.PROVIDER, "plugin_request_too_large")))
+                .isFalse();
+        assertThat(Compactor.isContextOverflow(
+                        new JiException(JiException.Code.PROVIDER, "decoded body exceeds 50331648 bytes")))
+                .isTrue();
     }
 
     @Test

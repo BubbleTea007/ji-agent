@@ -39,7 +39,8 @@ import io.github.bubbletea007.ji.core.SessionState;
     @JsonSubTypes.Type(value = SessionEntry.CustomMessage.class, name = "custom_message"),
     @JsonSubTypes.Type(value = SessionEntry.State.class, name = "state"),
     @JsonSubTypes.Type(value = SessionEntry.Label.class, name = "label"),
-    @JsonSubTypes.Type(value = SessionEntry.Info.class, name = "session_info")
+    @JsonSubTypes.Type(value = SessionEntry.Info.class, name = "session_info"),
+    @JsonSubTypes.Type(value = SessionEntry.UsageRecord.class, name = "usage")
 })
 public sealed interface SessionEntry
         permits SessionEntry.Message,
@@ -51,6 +52,7 @@ public sealed interface SessionEntry
                 SessionEntry.State,
                 SessionEntry.Label,
                 SessionEntry.Info,
+                SessionEntry.UsageRecord,
                 SessionEntry.Unknown {
 
     String id();
@@ -193,6 +195,21 @@ public sealed interface SessionEntry
     record Info(String id, String parentId, Instant timestamp, String name) implements SessionEntry {
         public Info {
             Objects.requireNonNull(id, "id");
+            timestamp = timestamp == null ? Instant.now() : timestamp;
+        }
+    }
+
+    /**
+     * Auxiliary model usage recorded outside main assistant messages (e.g. subagent tools,
+     * external classifiers, or custom extensions) so session-level totals stay accurate.
+     */
+    record UsageRecord(
+            String id, String parentId, Instant timestamp, String source, String provider, String modelId, Usage usage)
+            implements SessionEntry {
+        public UsageRecord {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(usage, "usage");
+            source = source == null ? "" : source;
             timestamp = timestamp == null ? Instant.now() : timestamp;
         }
     }

@@ -20,6 +20,7 @@ import java.util.function.UnaryOperator;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
+import io.github.bubbletea007.ji.ai.Usage;
 
 /**
  * Stateful multi-turn conversation session bound to an immutable {@link Agent}, backed by a unified
@@ -71,6 +72,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         /** Persists {@code state} under the session's state lock before in-memory publication. */
         default void persistState(SessionState state) {}
+
+        /** Records auxiliary model usage (e.g. subagent tool calls) outside main assistant messages. */
+        default void appendUsage(String source, String provider, String modelId, Usage usage) {}
 
         /** Resets history; returns {@code false} if vetoed by a {@code SessionHook}. */
         default boolean reset() {

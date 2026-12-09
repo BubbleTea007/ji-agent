@@ -326,9 +326,21 @@ final class Run {
                                     cancel,
                                     session.signals(),
                                     emit)
-                            .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), msg -> {
+                            .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
+                                Message.ToolResult msg = entry.msg();
                                 turnToolResults.add(msg);
                                 commitOne(msg, true);
+                                if (entry.usage() != null && entry.usage().totalTokens() > 0) {
+                                    String provider = null;
+                                    String modelId = null;
+                                    if (entry.result().details() instanceof AgentResponse sub
+                                            && sub.finalMessage() != null) {
+                                        provider = sub.finalMessage().provider();
+                                        modelId = sub.finalMessage().model();
+                                    }
+                                    session.history()
+                                            .appendUsage("tool:" + msg.toolName(), provider, modelId, entry.usage());
+                                }
                             });
                     totalUsage = totalUsage.plus(batch.usage());
                     tracker.batchTerminated = batch.terminated();

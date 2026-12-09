@@ -122,12 +122,10 @@ public final class SessionManager implements AutoCloseable {
             }
             List<SessionEntry> loaded = store.load(id);
             boolean hasHeader = store.loadHeader(id).isPresent();
-            if (loaded.isEmpty() && !hasHeader) {
-                store.writeHeader(id, SessionHeader.create(id, cwd, null));
-            }
+            SessionHeader pendingHeader = (loaded.isEmpty() && !hasHeader) ? SessionHeader.create(id, cwd, null) : null;
             SessionEvent.StartReason reason =
                     (!loaded.isEmpty() || hasHeader) ? SessionEvent.StartReason.RESUME : SessionEvent.StartReason.NEW;
-            Activated activated = activate(id, loaded, reason, onAgentEvent);
+            Activated activated = activate(id, pendingHeader, loaded, reason, onAgentEvent);
             lock.unlock();
             try {
                 emitActivated(activated);
@@ -189,7 +187,7 @@ public final class SessionManager implements AutoCloseable {
                                 SessionHeader.create(tid, cwd, call.source().id()));
                         store.appendAll(tid, toWrite);
 
-                        Activated activated = activate(tid, toWrite, SessionEvent.StartReason.FORK, null);
+                        Activated activated = activate(tid, null, toWrite, SessionEvent.StartReason.FORK, null);
                         lock.unlock();
                         emitActivated(activated);
                         eventListener.accept(
@@ -294,6 +292,24 @@ public final class SessionManager implements AutoCloseable {
         });
     }
 
+    /**
+     * Records auxiliary model usage (e.g. from subagents, classifiers, or custom extensions) into
+     * the session log so {@link #totalUsage(String)} accounts for it across reloads.
+     */
+    public String appendUsage(String sessionId, String source, String provider, String modelId, Usage usage) {
+        Objects.requireNonNull(usage, "usage");
+        return withLock(
+                sessionId,
+                () -> resolveLog(sessionId)
+                        .appendEntry((id, parent, ts) ->
+                                new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage)));
+    }
+
+    /** Returns the cumulative token usage across all messages, compactions, branch summaries, and usage entries. */
+    public Usage totalUsage(String sessionId) {
+        return resolveLog(sessionId).totalUsage();
+    }
+
     public String rename(AgentSession session, String name) {
         ensureOpen();
         Objects.requireNonNull(session, "session");
@@ -370,9 +386,13 @@ public final class SessionManager implements AutoCloseable {
             AgentSession session, SessionState defaultState, SessionState restored, SessionEvent.StartReason reason) {}
 
     private Activated activate(
-            String id, List<SessionEntry> entries, SessionEvent.StartReason reason, Consumer<AgentEvent> onAgentEvent) {
+            String id,
+            SessionHeader pendingHeader,
+            List<SessionEntry> entries,
+            SessionEvent.StartReason reason,
+            Consumer<AgentEvent> onAgentEvent) {
         SessionState defaultState = SessionState.fromAgent(agent);
-        SessionLog log = newLog(id, entries);
+        SessionLog log = newLog(id, pendingHeader, entries);
         SessionState restored = resolveState(log, defaultState);
         AgentSession session = agent.newSession(id, log, restored);
         session.onStateChange((prev, next) ->
@@ -422,10 +442,11 @@ public final class SessionManager implements AutoCloseable {
         return new SessionState(model, level, prompt, snap.activeTools());
     }
 
-    private SessionLog newLog(String sessionId, List<SessionEntry> initial) {
+    private SessionLog newLog(String sessionId, SessionHeader pendingHeader, List<SessionEntry> initial) {
         return new SessionLog(
                 sessionId,
                 store,
+                pendingHeader,
                 initial,
                 hooks,
                 eventListener,
@@ -441,7 +462,13 @@ public final class SessionManager implements AutoCloseable {
 
     private SessionLog resolveLog(String sessionId) {
         ActiveSession hit = active.get(sessionId);
-        return hit != null ? hit.log() : newLog(sessionId, store.load(sessionId));
+        if (hit != null) return hit.log();
+        List<SessionEntry> loaded = store.load(sessionId);
+        SessionHeader pendingHeader =
+                (loaded.isEmpty() && store.loadHeader(sessionId).isEmpty())
+                        ? SessionHeader.create(sessionId, cwd, null)
+                        : null;
+        return newLog(sessionId, pendingHeader, loaded);
     }
 
     public static final class Builder {

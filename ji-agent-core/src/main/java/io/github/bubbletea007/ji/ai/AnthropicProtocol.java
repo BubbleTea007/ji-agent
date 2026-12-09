@@ -157,7 +157,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 JsonNode err = ev.path("error");
                 String errType = err.path("type").asString("");
                 String msg = err.path("message").asString("Anthropic stream error");
-                boolean retryable = "overloaded_error".equals(errType) || "rate_limit_error".equals(errType);
+                boolean retryable = HttpChatModel.isRetryableStreamError(errType, null, msg);
                 throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
             }
             default -> {}

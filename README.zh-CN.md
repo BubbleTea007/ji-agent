@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logo.svg">
+  <img alt="ji-agent logo" src="docs/logo.svg" width="120" height="120">
+</picture>
+
 # ji-agent
 
 **极致精简、面向生产环境的 Java 21 AI Agent SDK**

@@ -34,11 +34,13 @@ final class SessionLog implements AgentSession.History {
     private final Supplier<SessionState> stateSupplier;
     private final Runnable onClose;
     private final LinkedHashMap<String, SessionEntry> entries = new LinkedHashMap<>();
+    private SessionHeader pendingHeader;
     private String leafId;
 
     SessionLog(
             String sessionId,
             SessionStore store,
+            SessionHeader pendingHeader,
             List<SessionEntry> initial,
             List<SessionHook> hooks,
             SessionEvent.Listener emit,
@@ -46,6 +48,7 @@ final class SessionLog implements AgentSession.History {
             Runnable onClose) {
         this.sessionId = sessionId;
         this.store = store;
+        this.pendingHeader = pendingHeader;
         this.hooks = hooks == null ? List.of() : hooks;
         this.emit = SessionEvent.Listener.safe(emit);
         this.stateSupplier = stateSupplier;
@@ -194,6 +197,28 @@ final class SessionLog implements AgentSession.History {
     }
 
     @Override
+    public void appendUsage(String source, String provider, String modelId, Usage usage) {
+        Objects.requireNonNull(usage, "usage");
+        appendEntry((id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage));
+    }
+
+    /** Aggregates all recorded token usage across messages, compactions, branch summaries, and auxiliary usage entries. */
+    synchronized Usage totalUsage() {
+        Usage total = Usage.ZERO;
+        for (SessionEntry e : entries.values()) {
+            Usage u = switch (e) {
+                case SessionEntry.Message m -> m.message() instanceof Message.Assistant a ? a.usage() : null;
+                case SessionEntry.Compaction c -> c.usage();
+                case SessionEntry.BranchSummary b -> b.usage();
+                case SessionEntry.UsageRecord ur -> ur.usage();
+                default -> null;
+            };
+            if (u != null) total = total.plus(u);
+        }
+        return total;
+    }
+
+    @Override
     public void onClose() {
         if (onClose != null) onClose.run();
     }
@@ -304,6 +329,10 @@ final class SessionLog implements AgentSession.History {
     }
 
     private void persistAtomic(SessionEntry entry) {
+        if (pendingHeader != null) {
+            store.writeHeader(sessionId, pendingHeader);
+            pendingHeader = null;
+        }
         store.append(sessionId, entry);
         entries.put(entry.id(), entry);
         leafId = entry.id();

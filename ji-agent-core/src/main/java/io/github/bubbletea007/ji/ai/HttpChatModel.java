@@ -252,8 +252,13 @@ final class HttpChatModel implements ChatModel {
             if (!raw.isEmpty()) {
                 JsonNode node = JsonCodec.parse(raw);
                 if (node.hasNonNull("error")) {
-                    String err = node.path("error").path("message").asString(raw);
-                    throw new JiException(JiException.Code.PROVIDER, "Provider error: " + err);
+                    JsonNode errNode = node.path("error");
+                    String err = errNode.path("message").asString(raw);
+                    boolean retryable = isRetryableStreamError(
+                            errNode.path("type").asString(""),
+                            errNode.path("code").asString(""),
+                            err);
+                    throw new JiException(JiException.Code.PROVIDER, "Provider error: " + err, null, retryable, null);
                 }
             }
             throw new JiException(
@@ -304,6 +309,31 @@ final class HttpChatModel implements ChatModel {
         if ("true".equalsIgnoreCase(hint)) return true;
         if ("false".equalsIgnoreCase(hint)) return false;
         return st == 408 || st == 409 || st == 429 || st >= 500;
+    }
+
+    /** Classifies transient inline SSE/gateway error frames eligible for pre-first-delta retry. */
+    static boolean isRetryableStreamError(String type, String code, String message) {
+        String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
+        String c = code == null ? "" : code.toLowerCase(Locale.ROOT);
+        if (t.equals("overloaded_error")
+                || t.equals("rate_limit_error")
+                || t.equals("api_error")
+                || t.equals("server_error")
+                || t.equals("upstream_error")
+                || c.equals("rate_limit_exceeded")
+                || c.equals("slow_down")
+                || c.equals("server_error")
+                || c.equals("upstream_error")
+                || c.equals("service_unavailable")
+                || c.equals("temporarily_unavailable")) {
+            return true;
+        }
+        String m = message == null ? "" : message.toLowerCase(Locale.ROOT);
+        return m.contains("temporarily unavailable")
+                || m.contains("upstream sse")
+                || m.contains("request rate increased too quickly")
+                || m.contains("overloaded")
+                || m.contains("too many requests");
     }
 
     private static Duration parseRetryAfter(HttpHeaders h) {

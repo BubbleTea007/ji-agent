@@ -1,8 +1,8 @@
 package io.github.bubbletea007.ji.session;
 
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
@@ -161,20 +161,14 @@ public final class Compactor implements AgentInterceptor {
         return new Compaction(summary, split, estimateTokens(messages), reply.usage(), null);
     }
 
-    private static boolean isContextOverflow(JiException error) {
+    private static final Pattern OVERFLOW_PATTERN =
+            Pattern.compile("(?i)(?:context[_ ]length|context[_ ]window|maximum context|prompt[_ ]is[_ ]too[_ ]long"
+                    + "|prompt_too_long|input is too long|too many tokens|token limit|maximum number of tokens"
+                    + "|decoded body exceeds|payload too large|(?<![a-z0-9_])request[_ ]too[_ ]large)");
+
+    static boolean isContextOverflow(JiException error) {
         if (!error.is(JiException.Code.PROVIDER) || error.getMessage() == null) return false;
-        String msg = error.getMessage().toLowerCase(Locale.ROOT);
-        return msg.contains("context_length")
-                || msg.contains("context length")
-                || msg.contains("context_window")
-                || msg.contains("context window")
-                || msg.contains("maximum context")
-                || msg.contains("prompt is too long")
-                || msg.contains("input is too long")
-                || msg.contains("too many tokens")
-                || msg.contains("token limit")
-                || msg.contains("maximum number of tokens")
-                || msg.contains("request too large");
+        return OVERFLOW_PATTERN.matcher(error.getMessage()).find();
     }
 
     private int findSafeSplitIndex(List<Message> messages, boolean forceProgress) {

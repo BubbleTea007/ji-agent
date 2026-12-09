@@ -57,8 +57,11 @@ final class OpenAiProtocols {
         public void onSseEvent(AssistantStream stream, String eventType, String data) {
             JsonNode c = JsonCodec.parse(data);
             if (c.hasNonNull("error")) {
-                String msg = c.path("error").path("message").asString("OpenAI stream error");
-                throw new JiException(JiException.Code.PROVIDER, msg);
+                JsonNode err = c.path("error");
+                String msg = err.path("message").asString("OpenAI stream error");
+                boolean retryable = HttpChatModel.isRetryableStreamError(
+                        err.path("type").asString(""), err.path("code").asString(""), msg);
+                throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
             }
             stream.model(c.path("model").asString(""));
             if (c.hasNonNull("usage")) {
@@ -155,13 +158,23 @@ final class OpenAiProtocols {
                 }
                 case "response.failed" -> {
                     captureResp(stream, ev.path("response"));
+                    JsonNode err = ev.path("response").path("error");
+                    String msg = err.path("message").asString("OpenAI response failed");
+                    if (HttpChatModel.isRetryableStreamError(
+                            err.path("type").asString(""), err.path("code").asString(""), msg)) {
+                        throw JiException.retryable(JiException.Code.PROVIDER, msg, null, null);
+                    }
                     stream.stopStatus("error");
-                    stream.error(
-                            ev.path("response").path("error").path("message").asString("OpenAI response failed"));
+                    stream.error(msg);
                 }
                 case "error" -> {
+                    String msg = ev.path("message").asString("OpenAI stream error");
+                    if (HttpChatModel.isRetryableStreamError(
+                            ev.path("type").asString(""), ev.path("code").asString(""), msg)) {
+                        throw JiException.retryable(JiException.Code.PROVIDER, msg, null, null);
+                    }
                     stream.stopStatus("error");
-                    stream.error(ev.path("message").asString("OpenAI stream error"));
+                    stream.error(msg);
                 }
                 default -> {}
             }
@@ -182,12 +195,15 @@ final class OpenAiProtocols {
 
     private static Map<String, Object> baseBody(
             ModelInfo info, Dialect dialect, Context ctx, ChatOptions opts, boolean responses) {
+        boolean suppressSampling = dialect.thinkingFormat() == Dialect.ThinkingFormat.OPENAI
+                && ((opts.thinkingLevel() != null && opts.thinkingLevel().isEnabled())
+                        || isSamplingRestrictedOpenAiModel(info));
         Map<String, Object> body = obj(
                 "model", info.id(),
                 "stream", true,
                 "store", dialect.supportsStore() ? false : null,
-                "temperature", opts.temperature(),
-                "top_p", opts.topP());
+                "temperature", suppressSampling ? null : opts.temperature(),
+                "top_p", suppressSampling ? null : opts.topP());
         if (!ctx.tools().isEmpty()) {
             body.put(
                     "tools",
@@ -213,6 +229,19 @@ final class OpenAiProtocols {
         }
         applyResponseFormat(body, dialect, opts.responseFormat(), responses);
         return body;
+    }
+
+    private static boolean isSamplingRestrictedOpenAiModel(ModelInfo info) {
+        if (!info.reasoning() || info.id() == null) return false;
+        String id = info.id().toLowerCase(java.util.Locale.ROOT);
+        int slash = id.lastIndexOf('/');
+        if (slash >= 0) id = id.substring(slash + 1);
+        return id.equals("o1")
+                || id.startsWith("o1-")
+                || id.equals("o3")
+                || id.startsWith("o3-")
+                || id.equals("o4")
+                || id.startsWith("o4-");
     }
 
     private static Map<String, Object> finalizeBody(Map<String, Object> body, Dialect dialect, ChatOptions opts) {

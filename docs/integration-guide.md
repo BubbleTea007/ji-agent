@@ -414,11 +414,13 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
         forked.run("Explore Option C in the forked session.");
     }
 
-    // 3) Labels, renaming, non-destructive context edits, custom entries, and tree inspection
+    // 3) Labels, renaming, non-destructive context edits, auxiliary usage accounting, and tree inspection
     sessions.appendLabel("session-1", checkpoint, "auth-checkpoint");
     sessions.rename(session, "Auth module design");
     sessions.appendContextEdit("session-1", checkpoint, null); // null hides target entry from model context
     sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5-mini", new Usage(120, 20, 0, 0, 0, 140));
+    Usage total = sessions.totalUsage("session-1"); // aggregates turns, compactions, branch summaries, subagents & appendUsage
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
 ```
@@ -475,7 +477,7 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
-Requires adding `io.modelcontextprotocol.sdk:mcp` to your application dependencies. Supports Stdio and Streamable HTTP transports, automatic `listTools` pagination, `ToolAnnotations` propagation, and cumulative output truncation (default 20,000 chars):
+Requires adding `io.modelcontextprotocol.sdk:mcp` to your application dependencies. Supports Stdio and Streamable HTTP transports, automatic `listTools` pagination, `ToolAnnotations` propagation, automatic demotion to `Exposure.DEFERRED` for tools with provider-hostile parameter names (e.g. `$vectorSearch`), and cumulative output truncation (default 20,000 chars):
 
 ```java
 try (McpPlugin mcp = McpPlugin.connect(

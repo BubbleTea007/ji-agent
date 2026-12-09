@@ -231,7 +231,7 @@ class ProvidersTest {
                 .withRequestBody(containing("\"temperature\":0.2"))
                 .withRequestBody(containing("\"output_config\"")));
 
-        // SSE event: error must throw JiException(PROVIDER), never return StopReason.STOP
+        // SSE event: error must throw retryable JiException(PROVIDER) for overloaded_error / api_error
         wireMock.stubFor(
                 post(urlPathEqualTo("/v1/messages"))
                         .willReturn(
@@ -239,10 +239,12 @@ class ProvidersTest {
                                         .withStatus(200)
                                         .withHeader("Content-Type", "text/event-stream")
                                         .withBody(
-                                                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")));
-        assertThatThrownBy(() -> model.complete(Context.of("hi")))
-                .isInstanceOf(JiException.class)
-                .hasMessageContaining("Overloaded");
+                                                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Transient API error\"}}\n\n")));
+        assertThatThrownBy(() -> model.complete(Context.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
+            assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
+            assertThat(e.retryable()).isTrue();
+            assertThat(e.getMessage()).contains("Transient API error");
+        });
     }
 
     @Test

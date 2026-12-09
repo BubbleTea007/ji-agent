@@ -38,16 +38,11 @@ record ToolBatch(
 
     record Batch(Usage usage, boolean terminated, JiException terminalError) {}
 
-    private record Entry(
-            Message.ToolResult msg, ToolResult result, Usage usage, long durationMs, JiException terminalError) {}
+    record Entry(Message.ToolResult msg, ToolResult result, Usage usage, long durationMs, JiException terminalError) {}
 
     private record IndexedEntry(int index, Content.ToolCall call, Entry entry) {}
 
-    Batch run(
-            ToolExecutionMode mode,
-            List<Content.ToolCall> calls,
-            String parentId,
-            Consumer<Message.ToolResult> onResult) {
+    Batch run(ToolExecutionMode mode, List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         boolean forceSeq = mode == ToolExecutionMode.SEQUENTIAL
                 || calls.size() <= 1
                 || calls.stream()
@@ -56,7 +51,7 @@ record ToolBatch(
         return forceSeq ? runSequential(calls, parentId, onResult) : runParallel(calls, parentId, onResult);
     }
 
-    private Batch runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Message.ToolResult> onResult) {
+    private Batch runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Usage usage = Usage.ZERO;
         boolean allTerminating = !calls.isEmpty();
         boolean hardTerminated = false;
@@ -65,7 +60,7 @@ record ToolBatch(
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
             Entry e = executeTimed(c, declaredTools, parentId, emit, 0);
             emit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
-            onResult.accept(e.msg());
+            onResult.accept(e);
             usage = usage.plus(e.usage());
             if (e.terminalError() != null || (e.result().isError() && e.result().terminating())) {
                 String skipReason = e.terminalError() != null
@@ -76,7 +71,7 @@ record ToolBatch(
                     emit.accept(new AgentEvent.ToolExecutionStart(rest, parentId));
                     Entry sk = skippedEntry(rest, skipReason, 0, null);
                     emit.accept(new AgentEvent.ToolExecutionEnd(rest, sk.result(), 0, parentId));
-                    onResult.accept(sk.msg());
+                    onResult.accept(sk);
                 }
                 return new Batch(usage, e.terminalError() == null, e.terminalError());
             }
@@ -85,7 +80,7 @@ record ToolBatch(
         return new Batch(usage, allTerminating || hardTerminated, null);
     }
 
-    private Batch runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Message.ToolResult> onResult) {
+    private Batch runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Entry[] ordered = new Entry[calls.size()];
         ReentrantLock emitLock = new ReentrantLock();
         Consumer<AgentEvent> serialEmit = event -> {
@@ -139,7 +134,7 @@ record ToolBatch(
                 serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, ordered[k].result(), 0, parentId));
             }
             Entry e = ordered[k];
-            onResult.accept(e.msg());
+            onResult.accept(e);
             usage = usage.plus(e.usage());
             if (e.terminalError() != null) {
                 if (terminalError == null) terminalError = e.terminalError();

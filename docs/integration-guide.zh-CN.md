@@ -414,11 +414,13 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
         forked.run("在分叉会话中探索方案 C。");
     }
 
-    // 3) 标签、重命名、非破坏性上下文编辑与扩展自定义条目
+    // 3) 标签、重命名、非破坏性上下文编辑、辅助用量记账与树查看
     sessions.appendLabel("session-1", checkpoint, "auth-checkpoint");
     sessions.rename(session, "认证模块设计讨论");
     sessions.appendContextEdit("session-1", checkpoint, null); // null 表示在后续上下文中隐藏该条
     sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5-mini", new Usage(120, 20, 0, 0, 0, 140));
+    Usage total = sessions.totalUsage("session-1"); // 自动汇总主对话、压缩、分支摘要、子代理及 appendUsage 用量
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
 ```
@@ -475,7 +477,7 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
-需在项目中显式引入 `io.modelcontextprotocol.sdk:mcp` 依赖。支持 Stdio 与 Streamable HTTP 两种传输方式，自动处理 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`，并对超长输出执行总量截断保护（默认 20,000 字符）：
+需在项目中显式引入 `io.modelcontextprotocol.sdk:mcp` 依赖。支持 Stdio 与 Streamable HTTP 两种传输方式，自动处理 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`、对含非法入参名（如 `$vectorSearch`）的工具自动降级为 `Exposure.DEFERRED` 避免触发模型 400 拒绝，并对超长输出执行总量截断保护（默认 20,000 字符）：
 
 ```java
 try (McpPlugin mcp = McpPlugin.connect(

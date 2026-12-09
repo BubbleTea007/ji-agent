@@ -40,9 +40,13 @@ class JiMcpTest {
             public List<ToolDef> listTools() {
                 Schema s =
                         Schema.object().required("x", Schema.integer("Value")).build();
+                Schema hostile = Schema.object()
+                        .optional("$vectorSearch", Schema.string("Provider-hostile name"))
+                        .build();
                 return List.of(
                         new ToolDef("double", "Doubles x", s, AgentTool.Annotations.READ_ONLY),
-                        new ToolDef("dump", "Dump logs", Schema.emptyObject(), AgentTool.Annotations.DESTRUCTIVE));
+                        new ToolDef("dump", "Dump logs", Schema.emptyObject(), AgentTool.Annotations.DESTRUCTIVE),
+                        new ToolDef("bad_param", "Hostile schema", hostile, AgentTool.Annotations.READ_ONLY));
             }
 
             @Override
@@ -89,9 +93,11 @@ class JiMcpTest {
         Agent agent = Agent.builder(model).plugin(plugin).build();
 
         assertThat(agent.run("Double 21").text()).isEqualTo("Result is 42");
-        assertThat(agent.tools()).hasSize(2);
+        assertThat(agent.tools()).hasSize(3);
         assertThat(agent.tools().get(0).metadata().annotations().readOnly()).isTrue();
+        assertThat(agent.tools().get(0).metadata().exposure()).isEqualTo(AgentTool.Exposure.DIRECT);
         assertThat(agent.tools().get(1).metadata().annotations().destructive()).isTrue();
+        assertThat(agent.tools().get(2).metadata().exposure()).isEqualTo(AgentTool.Exposure.DEFERRED);
 
         @SuppressWarnings("unchecked")
         AgentTool<Map<String, Object>> dump =
