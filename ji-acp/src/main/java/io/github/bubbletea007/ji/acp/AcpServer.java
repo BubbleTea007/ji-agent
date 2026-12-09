@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,15 @@ import io.github.bubbletea007.ji.session.SessionManager;
  */
 public final class AcpServer {
 
+    /** Handler invoked when an ACP client submits a matching {@code /<command>} prompt. */
+    @FunctionalInterface
+    public interface SlashCommandHandler {
+        /** Executes the command and returns an optional confirmation message to stream back to the IDE. */
+        String execute(AgentSession session, String arguments);
+    }
+
+    record SlashCommand(String name, String description, String inputHint, SlashCommandHandler handler) {}
+
     private final String name;
     private final String version;
     private final String title;
@@ -49,6 +59,7 @@ public final class AcpServer {
     private final boolean loadSessionSupported;
     private final boolean exposeThinkingLevels;
     private final Function<Approval.Handler, Approval> approvalPolicy;
+    private final Map<String, SlashCommand> commands;
 
     private AcpServer(Builder b) {
         this.name = b.name;
@@ -60,6 +71,7 @@ public final class AcpServer {
         this.loadSessionSupported = b.loadSessionSupported;
         this.exposeThinkingLevels = b.exposeThinkingLevels;
         this.approvalPolicy = b.approvalPolicy;
+        this.commands = Collections.unmodifiableMap(new LinkedHashMap<>(b.commands));
     }
 
     public static AcpServer of(Agent agent) {
@@ -111,11 +123,20 @@ public final class AcpServer {
         private boolean loadSessionSupported;
         private boolean exposeThinkingLevels = true;
         private Function<Approval.Handler, Approval> approvalPolicy;
+        private final Map<String, SlashCommand> commands = new LinkedHashMap<>();
 
         private Builder(SessionManager sessionManager, AcpSessionFactory sessionFactory, boolean loadSessionSupported) {
             this.sessionManager = sessionManager;
             this.sessionFactory = sessionFactory;
             this.loadSessionSupported = loadSessionSupported;
+            this.commands.put(
+                    "clear",
+                    new SlashCommand(
+                            "clear",
+                            "Clear conversation history for this session",
+                            null,
+                            (session, ignored) ->
+                                    session.reset() ? "Session history cleared." : "Session clear was vetoed."));
         }
 
         public Builder name(String name) {
@@ -154,6 +175,22 @@ public final class AcpServer {
          */
         public Builder approval(Function<Approval.Handler, Approval> approvalPolicy) {
             this.approvalPolicy = approvalPolicy;
+            return this;
+        }
+
+        /** Registers a native ACP slash command advertised via {@code available_commands_update}. */
+        public Builder command(String name, String description, SlashCommandHandler handler) {
+            return command(name, description, null, handler);
+        }
+
+        public Builder command(String name, String description, String inputHint, SlashCommandHandler handler) {
+            String normalized = Objects.requireNonNull(name, "name").trim();
+            if (normalized.startsWith("/")) normalized = normalized.substring(1).trim();
+            if (normalized.isEmpty()) throw new IllegalArgumentException("command name must not be blank");
+            Objects.requireNonNull(handler, "handler");
+            commands.put(
+                    normalized,
+                    new SlashCommand(normalized, description == null ? "" : description, inputHint, handler));
             return this;
         }
 
@@ -289,6 +326,7 @@ public final class AcpServer {
                 }
             }
             registerSession(session);
+            sendAvailableCommands(session.id());
 
             Map<String, Object> response = new LinkedHashMap<>();
             response.put("sessionId", session.id());
@@ -333,6 +371,7 @@ public final class AcpServer {
 
             // Per ACP v1 spec, replay persisted history via session/update BEFORE returning LoadSessionResponse.
             AcpCodec.replayHistory(session.messages(), session.agent(), update -> sendUpdate(sessionId, update));
+            sendAvailableCommands(sessionId);
 
             Map<String, Object> response = new LinkedHashMap<>();
             List<Map<String, Object>> configOptions =
@@ -405,6 +444,9 @@ public final class AcpServer {
 
             AgentSession session = managed.session();
             try (CancellationToken turnCancel = new CancellationToken()) {
+                if (tryHandleSlashCommand(sessionId, session, content)) {
+                    return Map.of("stopReason", "end_turn");
+                }
                 AgentStream stream = session.stream(List.of(Message.user(content)))
                         .withCancellation(turnCancel)
                         .onEvent(event -> {
@@ -495,6 +537,30 @@ public final class AcpServer {
             managed.stateSub().close();
             client.clearSession(sessionId);
             managed.session().close();
+        }
+
+        private void sendAvailableCommands(String sessionId) {
+            if (!server.commands.isEmpty()) {
+                sendUpdate(sessionId, AcpCodec.availableCommandsUpdate(List.copyOf(server.commands.values())));
+            }
+        }
+
+        private boolean tryHandleSlashCommand(String sessionId, AgentSession session, List<Content> content) {
+            if (server.commands.isEmpty() || content.size() != 1 || !(content.getFirst() instanceof Content.Text t)) {
+                return false;
+            }
+            String trimmed = t.text().trim();
+            if (!trimmed.startsWith("/") || trimmed.length() < 2) return false;
+            int space = trimmed.indexOf(' ');
+            String cmdName = space > 0 ? trimmed.substring(1, space) : trimmed.substring(1);
+            SlashCommand cmd = server.commands.get(cmdName);
+            if (cmd == null) return false;
+            String args = space > 0 ? trimmed.substring(space + 1).trim() : "";
+            String reply = cmd.handler().execute(session, args);
+            if (reply != null && !reply.isEmpty()) {
+                sendUpdate(sessionId, AcpCodec.textChunkUpdate("agent_message_chunk", reply));
+            }
+            return true;
         }
 
         private void sendUpdate(String sessionId, Map<String, Object> update) {

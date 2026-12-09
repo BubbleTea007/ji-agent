@@ -83,6 +83,61 @@ public final class AcpClient {
         record Cancelled() implements PermissionOutcome {}
     }
 
+    /** Priority levels for ACP v1 {@code plan} checklist entries. */
+    public enum PlanPriority {
+        HIGH("high"),
+        MEDIUM("medium"),
+        LOW("low");
+
+        private final String wire;
+
+        PlanPriority(String wire) {
+            this.wire = wire;
+        }
+
+        public String wire() {
+            return wire;
+        }
+    }
+
+    /** Execution status for ACP v1 {@code plan} checklist entries. */
+    public enum PlanStatus {
+        PENDING("pending"),
+        IN_PROGRESS("in_progress"),
+        COMPLETED("completed");
+
+        private final String wire;
+
+        PlanStatus(String wire) {
+            this.wire = wire;
+        }
+
+        public String wire() {
+            return wire;
+        }
+    }
+
+    /** Single task entry published via ACP v1 {@code session/update} ({@code plan}). */
+    public record PlanEntry(String content, PlanPriority priority, PlanStatus status) {
+        public PlanEntry {
+            Objects.requireNonNull(content, "content");
+            priority = priority == null ? PlanPriority.MEDIUM : priority;
+            status = status == null ? PlanStatus.PENDING : status;
+        }
+
+        public static PlanEntry pending(String content) {
+            return new PlanEntry(content, PlanPriority.MEDIUM, PlanStatus.PENDING);
+        }
+
+        public static PlanEntry inProgress(String content) {
+            return new PlanEntry(content, PlanPriority.MEDIUM, PlanStatus.IN_PROGRESS);
+        }
+
+        public static PlanEntry completed(String content) {
+            return new PlanEntry(content, PlanPriority.MEDIUM, PlanStatus.COMPLETED);
+        }
+    }
+
     private static final List<PermissionOption> DEFAULT_OPTIONS = List.of(
             new PermissionOption("allow_once", "Allow once", PermissionKind.ALLOW_ONCE),
             new PermissionOption("allow_always", "Always allow", PermissionKind.ALLOW_ALWAYS),
@@ -264,6 +319,15 @@ public final class AcpClient {
         params.put("path", Objects.requireNonNull(path, "path"));
         params.put("content", Objects.requireNonNull(content, "content"));
         rpc.sendRequest("fs/write_text_file", params, cancellation);
+    }
+
+    /** Publishes a complete execution checklist via ACP v1 {@code session/update} ({@code plan}). */
+    public void updatePlan(String sessionId, List<PlanEntry> entries) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("sessionId", sessionId);
+        params.put("update", AcpCodec.planUpdate(entries == null ? List.of() : entries));
+        rpc.sendNotification("session/update", params);
     }
 
     private void remember(String sessionId, String toolName, boolean allow) {

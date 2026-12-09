@@ -137,7 +137,7 @@ final class AcpCodec {
         }
         if (event instanceof AgentEvent.ToolExecutionEnd end) {
             String status = end.result().isError() ? "failed" : "completed";
-            return toolCallUpdate(end.toolCall().id(), status, end.result());
+            return toolCallUpdate(end.toolCall(), status, end.result(), agent);
         }
         return null;
     }
@@ -233,6 +233,42 @@ final class AcpCodec {
         return update;
     }
 
+    static Map<String, Object> availableCommandsUpdate(List<AcpServer.SlashCommand> commands) {
+        List<Map<String, Object>> encoded = new ArrayList<>(commands.size());
+        for (AcpServer.SlashCommand cmd : commands) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", cmd.name());
+            item.put("description", cmd.description());
+            if (cmd.inputHint() != null && !cmd.inputHint().isBlank()) {
+                item.put("input", Map.of("hint", cmd.inputHint()));
+            }
+            encoded.add(item);
+        }
+        Map<String, Object> update = new LinkedHashMap<>();
+        update.put("sessionUpdate", "available_commands_update");
+        update.put("availableCommands", encoded);
+        return update;
+    }
+
+    static Map<String, Object> planUpdate(List<AcpClient.PlanEntry> entries) {
+        List<Map<String, Object>> encoded = new ArrayList<>(entries.size());
+        for (AcpClient.PlanEntry entry : entries) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("content", entry.content());
+            item.put("priority", entry.priority().wire());
+            item.put("status", entry.status().wire());
+            encoded.add(item);
+        }
+        Map<String, Object> update = new LinkedHashMap<>();
+        update.put("sessionUpdate", "plan");
+        update.put("entries", encoded);
+        return update;
+    }
+
+    static Map<String, Object> textChunkUpdate(String sessionUpdate, String text) {
+        return chunkUpdate(sessionUpdate, Content.text(text));
+    }
+
     static String encodeStopReason(StopReason reason) {
         if (reason == null) return "end_turn";
         return switch (reason) {
@@ -296,17 +332,53 @@ final class AcpCodec {
     }
 
     private static Map<String, Object> toolCallUpdate(String toolCallId, String status, ToolResult result) {
+        return toolCallUpdate(toolCallId, status, result, null);
+    }
+
+    private static Map<String, Object> toolCallUpdate(
+            Content.ToolCall tc, String status, ToolResult result, Agent agent) {
+        Map<String, Object> diff = (result != null && !result.isError()) ? extractDiff(tc, result, agent) : null;
+        return toolCallUpdate(tc.id(), status, result, diff);
+    }
+
+    private static Map<String, Object> toolCallUpdate(
+            String toolCallId, String status, ToolResult result, Map<String, Object> diffBlock) {
         Map<String, Object> update = new LinkedHashMap<>();
         update.put("sessionUpdate", "tool_call_update");
         update.put("toolCallId", toolCallId);
         update.put("status", status);
         if (result != null) {
-            List<Map<String, Object>> content = encodeToolCallContent(result.content());
+            List<Map<String, Object>> content = new ArrayList<>();
+            if (diffBlock != null) content.add(diffBlock);
+            content.addAll(encodeToolCallContent(result.content()));
             if (!content.isEmpty()) update.put("content", content);
             Object rawOutput = result.details() != null ? result.details() : result.text();
             if (rawOutput != null) update.put("rawOutput", rawOutput);
         }
         return update;
+    }
+
+    private static Map<String, Object> extractDiff(Content.ToolCall tc, ToolResult result, Agent agent) {
+        Map<String, Object> args = tc.arguments();
+        String path = str(args.get("path"));
+        if (path == null || path.isBlank()) return null;
+        String oldText = firstString(args, "oldText", "old_text");
+        String newText = firstString(args, "newText", "new_text");
+        if (newText == null && "edit".equals(inferToolKind(tc.name(), findAnnotations(agent, tc.name())))) {
+            newText = str(args.get("content"));
+        }
+        if (newText == null) return null;
+        Map<String, Object> diff = new LinkedHashMap<>();
+        diff.put("type", "diff");
+        diff.put("path", path);
+        if (oldText != null) diff.put("oldText", oldText);
+        diff.put("newText", newText);
+        return diff;
+    }
+
+    private static String firstString(Map<String, Object> map, String firstKey, String secondKey) {
+        String v = str(map.get(firstKey));
+        return v != null ? v : str(map.get(secondKey));
     }
 
     private static List<Map<String, Object>> encodeToolCallContent(List<Content> blocks) {

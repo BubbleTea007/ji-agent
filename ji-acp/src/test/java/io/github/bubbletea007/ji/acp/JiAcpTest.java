@@ -344,7 +344,7 @@ class JiAcpTest {
             h.call("session/load", Map.of("sessionId", sid, "cwd", "/workspace/app", "mcpServers", List.of()));
             List<Map<String, Object>> replayed = h.drainSessionUpdates(sid);
             assertThat(replayed.stream().map(u -> u.get("sessionUpdate")).toList())
-                    .containsExactly("user_message_chunk", "agent_message_chunk");
+                    .containsExactly("user_message_chunk", "agent_message_chunk", "available_commands_update");
 
             // Missing sessionId returns -32002 Resource not found.
             Map<String, Object> missing = h.callRaw(
@@ -461,6 +461,140 @@ class JiAcpTest {
             assertThatThrownBy(() -> unadvertised.readTextFile("s1", "/a", null, null))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("fs/read_text_file");
+        }
+    }
+
+    @Test
+    void nativeDiffPreviewSlashCommandsAndPlanUpdatesWorkEndToEnd() throws Exception {
+        ScriptedModel model = new ScriptedModel(
+                "test",
+                "model-a",
+                List.of(
+                        new Message.Assistant(
+                                List.of(
+                                        Content.toolCall(
+                                                "tc-edit",
+                                                "edit",
+                                                Map.of(
+                                                        "path",
+                                                        "/repo/Main.java",
+                                                        "oldText",
+                                                        "int x = 1;",
+                                                        "newText",
+                                                        "int x = 2;")),
+                                        Content.toolCall(
+                                                "tc-write",
+                                                "write",
+                                                Map.of("path", "/repo/New.java", "content", "class New {}"))),
+                                "test",
+                                "model-a",
+                                Usage.ZERO,
+                                StopReason.TOOL_USE,
+                                null),
+                        Message.assistant("Edits applied.")));
+
+        AcpServer server = AcpServer.builder(ctx -> {
+                    AgentTool<Map<String, Object>> editTool = AgentTool.ofMap(
+                            "edit",
+                            "Edit file",
+                            Schema.object()
+                                    .required("path", Schema.string())
+                                    .required("oldText", Schema.string())
+                                    .required("newText", Schema.string())
+                                    .build(),
+                            (args, tctx) -> {
+                                ctx.client()
+                                        .updatePlan(
+                                                tctx.sessionId(),
+                                                List.of(
+                                                        AcpClient.PlanEntry.inProgress("Update Main.java"),
+                                                        AcpClient.PlanEntry.pending("Create New.java")));
+                                return ToolResult.text("Edited " + args.get("path"));
+                            });
+                    AgentTool<Map<String, Object>> writeTool = AgentTool.ofMap(
+                            "write",
+                            "Write file",
+                            Schema.object()
+                                    .required("path", Schema.string())
+                                    .required("content", Schema.string())
+                                    .build(),
+                            (args, tctx) -> ToolResult.text("Wrote " + args.get("path")));
+                    return Agent.builder(model)
+                            .tools(editTool, writeTool)
+                            .build()
+                            .newSession();
+                })
+                .command("ping", "Ping the agent", "target", (session, args) -> "pong:" + args)
+                .build();
+
+        try (Harness h = new Harness(server)) {
+            h.initialize(Map.of());
+            String sid = (String) h.call("session/new", Map.of("cwd", "/repo", "mcpServers", List.of()))
+                    .get("sessionId");
+
+            // session/new advertises built-in /clear and custom /ping via available_commands_update.
+            List<Map<String, Object>> initUpdates = h.drainSessionUpdates(sid);
+            Map<String, Object> cmdUpdate = initUpdates.stream()
+                    .filter(u -> "available_commands_update".equals(u.get("sessionUpdate")))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(asList(cmdUpdate.get("availableCommands")))
+                    .extracting(item -> asMap(item).get("name"))
+                    .containsExactly("clear", "ping");
+
+            // Custom slash command executes directly without invoking the model.
+            Map<String, Object> pingRes = h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "/ping world"))));
+            assertThat(pingRes).containsEntry("stopReason", "end_turn");
+            assertThat(model.seenContexts).isEmpty();
+            List<Map<String, Object>> pingUpdates = h.drainSessionUpdates(sid);
+            assertThat(pingUpdates)
+                    .singleElement()
+                    .satisfies(u -> assertThat(asMap(u.get("content"))).containsEntry("text", "pong:world"));
+
+            // Edit + write tool calls emit native ACP Diff blocks and Plan update.
+            Map<String, Object> editRes = h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "Modify files"))));
+            assertThat(editRes).containsEntry("stopReason", "end_turn");
+
+            List<Map<String, Object>> updates = h.drainSessionUpdates(sid);
+            assertThat(updates)
+                    .anyMatch(u -> "plan".equals(u.get("sessionUpdate"))
+                            && asList(u.get("entries")).size() == 2);
+
+            Map<String, Object> editCompleted = updates.stream()
+                    .filter(u -> "tool_call_update".equals(u.get("sessionUpdate"))
+                            && "tc-edit".equals(u.get("toolCallId"))
+                            && "completed".equals(u.get("status")))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(asMap(asList(editCompleted.get("content")).getFirst()))
+                    .containsEntry("type", "diff")
+                    .containsEntry("path", "/repo/Main.java")
+                    .containsEntry("oldText", "int x = 1;")
+                    .containsEntry("newText", "int x = 2;");
+
+            Map<String, Object> writeCompleted = updates.stream()
+                    .filter(u -> "tool_call_update".equals(u.get("sessionUpdate"))
+                            && "tc-write".equals(u.get("toolCallId"))
+                            && "completed".equals(u.get("status")))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(asMap(asList(writeCompleted.get("content")).getFirst()))
+                    .containsEntry("type", "diff")
+                    .containsEntry("path", "/repo/New.java")
+                    .containsEntry("newText", "class New {}")
+                    .doesNotContainKey("oldText");
+
+            // Built-in /clear resets session history cleanly.
+            h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "/clear"))));
+            assertThat(h.drainSessionUpdates(sid))
+                    .anyMatch(u -> "Session history cleared."
+                            .equals(asMap(u.get("content")).get("text")));
         }
     }
 
