@@ -44,13 +44,22 @@ Strict cycle-free package layering (enforced by ArchUnit):
 
 ## 2. Maven Dependencies
 
+Artifacts are published to GitHub Packages (configure `<id>github</id>` with a `read:packages` GitHub token in `~/.m2/settings.xml`):
+
 ```xml
+<repositories>
+  <repository>
+    <id>github</id>
+    <url>https://maven.pkg.github.com/BubbleTea007/ji-agent</url>
+  </repository>
+</repositories>
+
 <dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.1.0-SNAPSHOT</version>
+      <version>0.1.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

@@ -47,13 +47,22 @@
 
 ### Maven
 
+先添加 GitHub Packages 仓库地址（需在 `~/.m2/settings.xml` 中配置 `<id>github</id>` 与带 `read:packages` 权限的 GitHub Token）：
+
 ```xml
+<repositories>
+  <repository>
+    <id>github</id>
+    <url>https://maven.pkg.github.com/BubbleTea007/ji-agent</url>
+  </repository>
+</repositories>
+
 <dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.1.0-SNAPSHOT</version>
+      <version>0.1.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
