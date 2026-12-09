@@ -19,6 +19,7 @@ final class AssistantStream {
     private String stopStatus;
     private String error;
     private boolean hasToolCall;
+    private int nextSyntheticToolIndex;
 
     AssistantStream(String model, Consumer<AssistantEvent> emit) {
         this.emit = emit == null ? event -> {} : emit;
@@ -103,6 +104,17 @@ final class AssistantStream {
                 slot.id,
                 slot.name,
                 JsonCodec.parseArguments(overrideArguments != null ? overrideArguments : slot.args.toString()));
+        blocks.add(call);
+        hasToolCall = true;
+        emit.accept(new AssistantEvent.ToolCallEnd(call));
+    }
+
+    /** Appends a complete tool call emitted in a single frame (e.g. Gemini {@code functionCall}). */
+    void addToolCall(String id, String name, Map<String, Object> arguments) {
+        flushPending();
+        int idx = nextSyntheticToolIndex++;
+        String effectiveId = (id == null || id.isBlank()) ? "call_" + idx : id;
+        Content.ToolCall call = new Content.ToolCall(effectiveId, name == null ? "" : name, arguments);
         blocks.add(call);
         hasToolCall = true;
         emit.accept(new AssistantEvent.ToolCallEnd(call));

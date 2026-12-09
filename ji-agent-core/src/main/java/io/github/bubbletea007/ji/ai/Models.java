@@ -12,13 +12,14 @@ import java.util.function.Supplier;
 
 /**
  * Unified factory for pure JDK 21 HTTP/2 SSE {@link ChatModel}s (OpenAI, OpenAI-compatible
- * dialects, and Anthropic).
+ * dialects, Anthropic, and Google Gemini).
  */
 public final class Models {
     public static final String OPENAI_BASE_URL = "https://api.openai.com/v1";
     public static final String ANTHROPIC_BASE_URL = "https://api.anthropic.com";
     public static final String ANTHROPIC_VERSION = "2023-06-01";
     public static final int ANTHROPIC_DEFAULT_MAX_TOKENS = 8_192;
+    public static final String GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
     private Models() {}
 
@@ -130,8 +131,14 @@ public final class Models {
         return new AnthropicBuilder().model(model);
     }
 
+    /** Creates a native Google Gemini REST streaming model builder. */
+    public static GeminiBuilder gemini(String model) {
+        return new GeminiBuilder().model(model);
+    }
+
     /** Shared sealed builder for HTTP-backed {@link ChatModel}s. */
-    public abstract static sealed class Builder<B extends Builder<B>> permits OpenAiBuilder, AnthropicBuilder {
+    public abstract static sealed class Builder<B extends Builder<B>>
+            permits OpenAiBuilder, AnthropicBuilder, GeminiBuilder {
         String provider;
         protected String model;
         protected String baseUrl;
@@ -323,6 +330,38 @@ public final class Models {
         private static boolean isOfficialAnthropicHost(String u) {
             try {
                 return "api.anthropic.com".equalsIgnoreCase(URI.create(u).getHost());
+            } catch (Exception e) {
+                return false;
+            }
+        }
+    }
+
+    public static final class GeminiBuilder extends Builder<GeminiBuilder> {
+        private GeminiBuilder() {
+            super("gemini", GEMINI_BASE_URL);
+            contextWindow = 1_048_576;
+            reasoning = true;
+        }
+
+        @Override
+        protected GeminiBuilder self() {
+            return this;
+        }
+
+        @Override
+        public ChatModel build() {
+            HttpChatModel.Config cfg = buildConfig("gemini", GEMINI_BASE_URL);
+            boolean official = isOfficialGeminiHost(cfg.baseUrl());
+            return new HttpChatModel(
+                    cfg,
+                    new HttpChatModel.Auth(official ? "GEMINI_API_KEY" : "", "x-goog-api-key", "", Map.of(), official),
+                    new GeminiProtocol(cfg.info()));
+        }
+
+        private static boolean isOfficialGeminiHost(String u) {
+            try {
+                return "generativelanguage.googleapis.com"
+                        .equalsIgnoreCase(URI.create(u).getHost());
             } catch (Exception e) {
                 return false;
             }

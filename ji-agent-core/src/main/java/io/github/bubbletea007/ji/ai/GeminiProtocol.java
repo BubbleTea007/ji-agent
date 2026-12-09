@@ -1,0 +1,335 @@
+package io.github.bubbletea007.ji.ai;
+
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import tools.jackson.databind.JsonNode;
+
+import io.github.bubbletea007.ji.ai.ChatOptions.ResponseFormat;
+import io.github.bubbletea007.ji.ai.ChatOptions.ToolChoice;
+
+import static io.github.bubbletea007.ji.ai.JsonCodec.obj;
+import static io.github.bubbletea007.ji.ai.JsonCodec.sanitize;
+
+/**
+ * Stateless, package-private Google Gemini REST streaming wire protocol ({@code v1beta}
+ * {@code streamGenerateContent?alt=sse}), supporting Gemini 2.5 &amp; Gemini 3 thinking/signatures,
+ * standard JSON Schema tools ({@code parametersJsonSchema}) and structured outputs
+ * ({@code responseJsonSchema}), and multimodal inputs.
+ */
+final class GeminiProtocol implements HttpChatModel.Protocol {
+    private final ModelInfo info;
+
+    GeminiProtocol(ModelInfo info) {
+        this.info = info;
+    }
+
+    @Override
+    public URI endpoint(String baseUrl) {
+        String id = info.id().startsWith("models/") ? info.id().substring("models/".length()) : info.id();
+        String encodedId = URLEncoder.encode(id, StandardCharsets.UTF_8);
+        return URI.create(baseUrl + "/models/" + encodedId + ":streamGenerateContent?alt=sse");
+    }
+
+    @Override
+    public Map<String, Object> buildBody(ChatModel.Request request) {
+        Context ctx = request.context();
+        ChatOptions opts = request.options();
+        Map<String, Object> body = new LinkedHashMap<>();
+
+        String sys = ctx.effectiveSystemPrompt();
+        if (!sys.isEmpty()) {
+            body.put("systemInstruction", Map.of("parts", List.of(Map.of("text", sanitize(sys)))));
+        }
+        body.put("contents", mapMessages(ctx.messages()));
+
+        if (!ctx.tools().isEmpty()) {
+            List<Map<String, Object>> decls = new ArrayList<>(ctx.tools().size());
+            for (ToolDefinition td : ctx.tools()) {
+                decls.add(obj(
+                        "name", td.name(),
+                        "description", td.description(),
+                        "parametersJsonSchema", td.parameters().toMap()));
+            }
+            body.put("tools", List.of(Map.of("functionDeclarations", decls)));
+        }
+
+        if (opts.toolChoice() != null) {
+            Map<String, Object> fc = switch (opts.toolChoice()) {
+                case ToolChoice.Auto ignored -> Map.of("mode", "AUTO");
+                case ToolChoice.None ignored -> Map.of("mode", "NONE");
+                case ToolChoice.Required ignored -> Map.of("mode", "ANY");
+                case ToolChoice.Specific s -> Map.of("mode", "ANY", "allowedFunctionNames", List.of(s.name()));
+            };
+            body.put("toolConfig", Map.of("functionCallingConfig", fc));
+        }
+
+        Map<String, Object> genCfg = buildGenerationConfig(opts);
+        if (!genCfg.isEmpty()) body.put("generationConfig", genCfg);
+        body.putAll(opts.extraBody());
+        return body;
+    }
+
+    @Override
+    public void onSseEvent(AssistantStream stream, String eventType, String data) {
+        JsonNode ev = JsonCodec.parse(data);
+        if (ev.hasNonNull("error")) {
+            JsonNode err = ev.path("error");
+            String status = err.path("status").asString("");
+            String code = err.path("code").asString("");
+            String msg = err.path("message").asString("Gemini stream error");
+            boolean retryable = HttpChatModel.isRetryableStreamError(status, code, msg);
+            throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
+        }
+        if (ev.hasNonNull("modelVersion")) {
+            stream.model(ev.get("modelVersion").asString(""));
+        }
+        if (ev.hasNonNull("usageMetadata")) {
+            stream.usage(parseUsage(ev.get("usageMetadata")));
+        }
+
+        JsonNode candidates = ev.path("candidates");
+        if (!candidates.isArray() || candidates.isEmpty()) {
+            JsonNode feedback = ev.path("promptFeedback");
+            if (feedback.hasNonNull("blockReason")) {
+                stream.stopStatus("error");
+                stream.error(
+                        "Gemini blocked prompt: " + feedback.get("blockReason").asString());
+            }
+            return;
+        }
+        JsonNode cand = candidates.get(0);
+        JsonNode parts = cand.path("content").path("parts");
+        if (parts.isArray()) {
+            for (JsonNode part : parts) {
+                handlePart(stream, part);
+            }
+        }
+        if (cand.hasNonNull("finishReason")) {
+            String reason = cand.get("finishReason").asString("");
+            switch (reason) {
+                case "STOP" -> stream.stopStatus("stop");
+                case "MAX_TOKENS" -> stream.stopStatus("length");
+                case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL" -> {
+                    stream.stopStatus("error");
+                    stream.error("Gemini stopped: " + reason);
+                }
+                default -> {
+                    if (!reason.isBlank()) stream.stopStatus("stop");
+                }
+            }
+        }
+    }
+
+    private void handlePart(AssistantStream stream, JsonNode part) {
+        String thoughtSig = part.hasNonNull("thoughtSignature")
+                ? part.get("thoughtSignature").asString("")
+                : null;
+        if (part.path("thought").asBoolean(false)) {
+            stream.startThinking();
+            String text = part.path("text").asString("");
+            if (!text.isEmpty()) stream.thinking(text);
+            if (thoughtSig != null && !thoughtSig.isEmpty()) stream.setThinkingSignature(thoughtSig);
+            return;
+        }
+        if (part.hasNonNull("functionCall")) {
+            if (thoughtSig != null && !thoughtSig.isEmpty()) {
+                // Preserve Gemini 3 functionCall thoughtSignature as a redacted marker right before the call.
+                stream.redactedThinking(thoughtSig);
+            }
+            JsonNode fc = part.get("functionCall");
+            String id = fc.hasNonNull("id") ? fc.get("id").asString("") : null;
+            String name = fc.path("name").asString("");
+            Map<String, Object> args = decodeArgs(fc.get("args"));
+            stream.addToolCall(id, name, args);
+            return;
+        }
+        if (part.hasNonNull("text")) {
+            if (thoughtSig != null && !thoughtSig.isEmpty()) {
+                stream.setThinkingSignature(thoughtSig);
+            }
+            stream.text(part.get("text").asString(""));
+        }
+    }
+
+    private Map<String, Object> buildGenerationConfig(ChatOptions opts) {
+        Map<String, Object> cfg = obj(
+                "maxOutputTokens", opts.maxTokens(),
+                "temperature", opts.temperature(),
+                "topP", opts.topP(),
+                "stopSequences", opts.stopSequences().isEmpty() ? null : opts.stopSequences());
+
+        Map<String, Object> thinkingCfg = buildThinkingConfig(opts);
+        if (thinkingCfg != null) cfg.put("thinkingConfig", thinkingCfg);
+
+        ResponseFormat fmt = opts.responseFormat();
+        if (fmt instanceof ResponseFormat.JsonObject) {
+            cfg.put("responseMimeType", "application/json");
+        } else if (fmt instanceof ResponseFormat.JsonSchema js) {
+            cfg.put("responseMimeType", "application/json");
+            cfg.put("responseJsonSchema", js.schema().toMap());
+        }
+        return cfg;
+    }
+
+    private Map<String, Object> buildThinkingConfig(ChatOptions opts) {
+        if (opts.thinkingBudget() != null) {
+            int budget = Math.max(0, opts.thinkingBudget());
+            return budget > 0
+                    ? Map.of("includeThoughts", true, "thinkingBudget", budget)
+                    : Map.of("includeThoughts", false, "thinkingBudget", 0);
+        }
+        ThinkingLevel level = opts.thinkingLevel();
+        if (level == null || !info.reasoning()) return null;
+        if (level == ThinkingLevel.OFF) {
+            return isGemini3(info.id())
+                    ? Map.of("includeThoughts", false, "thinkingLevel", "MINIMAL")
+                    : Map.of("includeThoughts", false, "thinkingBudget", 0);
+        }
+        if (isGemini3(info.id())) {
+            String geminiLevel = switch (level) {
+                case MINIMAL -> "MINIMAL";
+                case LOW -> "LOW";
+                case MEDIUM -> "MEDIUM";
+                case HIGH, XHIGH, MAX -> "HIGH";
+                case OFF -> "MINIMAL";
+            };
+            return Map.of("includeThoughts", true, "thinkingLevel", geminiLevel);
+        }
+        return Map.of("includeThoughts", true, "thinkingBudget", level.defaultBudgetTokens());
+    }
+
+    private static boolean isGemini3(String modelId) {
+        return modelId != null && modelId.toLowerCase(Locale.ROOT).contains("gemini-3");
+    }
+
+    private static List<Map<String, Object>> mapMessages(List<Message> messages) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) {
+            switch (messages.get(i)) {
+                case Message.System ignored -> {}
+                case Message.User u -> {
+                    List<Map<String, Object>> parts = mapUserBlocks(u.content());
+                    if (!parts.isEmpty()) appendParts(out, "user", parts);
+                }
+                case Message.Assistant a -> {
+                    List<Map<String, Object>> parts = mapAssistantBlocks(a.content());
+                    if (!parts.isEmpty()) appendParts(out, "model", parts);
+                }
+                case Message.ToolResult ignored -> {
+                    List<Map<String, Object>> parts = new ArrayList<>();
+                    while (i < messages.size() && messages.get(i) instanceof Message.ToolResult tr) {
+                        String text = sanitize(tr.text());
+                        Map<String, Object> respBody = tr.isError()
+                                ? Map.of("error", text.isEmpty() ? "Tool error" : text)
+                                : Map.of("output", text);
+                        Map<String, Object> fnResp = obj(
+                                "id",
+                                tr.toolCallId().isBlank() ? null : tr.toolCallId(),
+                                "name",
+                                tr.toolName(),
+                                "response",
+                                respBody);
+                        parts.add(Map.of("functionResponse", fnResp));
+                        for (Content c : tr.content()) {
+                            if (c instanceof Content.Image img) {
+                                parts.add(inlineImage(img));
+                            }
+                        }
+                        i++;
+                    }
+                    i--;
+                    appendParts(out, "user", parts);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<Map<String, Object>> mapUserBlocks(List<Content> blocks) {
+        List<Map<String, Object>> parts = new ArrayList<>();
+        for (Content c : blocks) {
+            if (c instanceof Content.Text t && !t.text().isEmpty()) {
+                parts.add(Map.of("text", sanitize(t.text())));
+            } else if (c instanceof Content.Image img) {
+                parts.add(inlineImage(img));
+            }
+        }
+        return parts;
+    }
+
+    private static List<Map<String, Object>> mapAssistantBlocks(List<Content> blocks) {
+        List<Map<String, Object>> parts = new ArrayList<>();
+        String pendingToolSig = null;
+        for (int i = 0; i < blocks.size(); i++) {
+            Content c = blocks.get(i);
+            switch (c) {
+                case Content.Thinking th -> {
+                    boolean nextIsToolCall = i + 1 < blocks.size() && blocks.get(i + 1) instanceof Content.ToolCall;
+                    if (th.redacted()
+                            && th.signature() != null
+                            && !th.signature().isEmpty()
+                            && nextIsToolCall) {
+                        pendingToolSig = th.signature();
+                    } else if (th.signature() != null && !th.signature().isEmpty()) {
+                        parts.add(obj(
+                                "thought",
+                                true,
+                                "text",
+                                th.thinking().isEmpty() ? null : sanitize(th.thinking()),
+                                "thoughtSignature",
+                                th.signature()));
+                    }
+                }
+                case Content.Text t -> {
+                    if (!t.text().isEmpty()) parts.add(Map.of("text", sanitize(t.text())));
+                }
+                case Content.Image img -> parts.add(inlineImage(img));
+                case Content.ToolCall tc -> {
+                    Map<String, Object> fc = obj(
+                            "id", tc.id().isBlank() ? null : tc.id(),
+                            "name", tc.name(),
+                            "args", tc.arguments());
+                    parts.add(obj("functionCall", fc, "thoughtSignature", pendingToolSig));
+                    pendingToolSig = null;
+                }
+            }
+        }
+        return parts;
+    }
+
+    private static Map<String, Object> inlineImage(Content.Image img) {
+        return Map.of("inlineData", Map.of("mimeType", img.mimeType(), "data", img.data()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void appendParts(List<Map<String, Object>> out, String role, List<Map<String, Object>> parts) {
+        if (!out.isEmpty() && role.equals(out.getLast().get("role"))) {
+            ((List<Map<String, Object>>) out.getLast().get("parts")).addAll(parts);
+        } else {
+            out.add(Map.of("role", role, "parts", new ArrayList<>(parts)));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> decodeArgs(JsonNode argsNode) {
+        if (argsNode == null || argsNode.isNull() || !argsNode.isObject()) return Map.of();
+        Map<String, Object> converted = JsonCodec.convert(argsNode, Map.class);
+        return converted == null ? Map.of() : converted;
+    }
+
+    private static Usage parseUsage(JsonNode u) {
+        long prompt = u.path("promptTokenCount").asLong(0);
+        long cached = u.path("cachedContentTokenCount").asLong(0);
+        long candidates = u.path("candidatesTokenCount").asLong(0);
+        long thoughts = u.path("thoughtsTokenCount").asLong(0);
+        long total = u.path("totalTokenCount").asLong(prompt + candidates + thoughts);
+        return new Usage(Math.max(0, prompt - cached), candidates, cached, 0, thoughts, total);
+    }
+}

@@ -32,7 +32,7 @@ import java.util.function.Supplier;
 
 import tools.jackson.databind.JsonNode;
 
-/** Package-private JDK 21 HTTP/2 SSE {@link ChatModel} shared by OpenAI and Anthropic protocols. */
+/** Package-private JDK 21 HTTP/2 SSE {@link ChatModel} shared by OpenAI, Anthropic, and Gemini protocols. */
 final class HttpChatModel implements ChatModel {
     private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
     private static final int MAX_PROXIED_CLIENTS = 16;
@@ -320,12 +320,17 @@ final class HttpChatModel implements ChatModel {
                 || t.equals("api_error")
                 || t.equals("server_error")
                 || t.equals("upstream_error")
+                || t.equals("resource_exhausted")
+                || t.equals("unavailable")
+                || t.equals("internal")
                 || c.equals("rate_limit_exceeded")
                 || c.equals("slow_down")
                 || c.equals("server_error")
                 || c.equals("upstream_error")
                 || c.equals("service_unavailable")
-                || c.equals("temporarily_unavailable")) {
+                || c.equals("temporarily_unavailable")
+                || c.equals("429")
+                || c.equals("503")) {
             return true;
         }
         String m = message == null ? "" : message.toLowerCase(Locale.ROOT);

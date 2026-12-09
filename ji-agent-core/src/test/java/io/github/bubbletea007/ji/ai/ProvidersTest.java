@@ -298,4 +298,107 @@ class ProvidersTest {
         tok.cancel();
         assertThat(fired.get()).isEqualTo(1);
     }
+
+    @Test
+    void geminiStreamsThinkingSignaturesToolCallsStructuredOutputsAndRetryableErrors() {
+        String turn1Sse = """
+                data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Plan step "}]}}],"modelVersion":"gemini-3-flash"}
+
+                data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Calling tool"},{"functionCall":{"id":"gcall_1","name":"lookup","args":{"city":"HZ"}},"thoughtSignature":"sig-fc-1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":20,"candidatesTokenCount":12,"thoughtsTokenCount":8,"totalTokenCount":120}}
+
+                """;
+        String turn2Sse = """
+                data: {"candidates":[{"content":{"role":"model","parts":[{"text":"{\\"title\\":\\"HZ\\",\\"score\\":99}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":140,"candidatesTokenCount":10,"totalTokenCount":150}}
+
+                """;
+        wireMock.stubFor(post(urlEqualTo("/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"))
+                .inScenario("gemini-loop")
+                .whenScenarioStateIs("Started")
+                .willSetStateTo("Turn2")
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "text/event-stream")
+                        .withBody(turn1Sse)));
+        wireMock.stubFor(post(urlEqualTo("/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"))
+                .inScenario("gemini-loop")
+                .whenScenarioStateIs("Turn2")
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "text/event-stream")
+                        .withBody(turn2Sse)));
+
+        ChatModel model = Models.gemini("gemini-3-flash")
+                .baseUrl(wireMock.baseUrl() + "/v1beta")
+                .apiKey("test-gemini-key")
+                .build();
+
+        ToolDefinition lookup = ToolDefinition.of(
+                "lookup",
+                "Lookup city",
+                Schema.object().required("city", Schema.string("City")).build());
+        Message.Assistant turn1 = model.chat(
+                Context.of("You are concise", List.of(Message.user("Check HZ")), List.of(lookup)),
+                ChatOptions.builder()
+                        .thinkingLevel(ThinkingLevel.HIGH)
+                        .maxTokens(256)
+                        .build(),
+                null);
+
+        assertThat(turn1.stopReason()).isEqualTo(StopReason.TOOL_USE);
+        assertThat(turn1.thinking()).contains("Plan step ");
+        assertThat(turn1.text()).isEqualTo("Calling tool");
+        assertThat(turn1.toolCalls()).singleElement().satisfies(tc -> {
+            assertThat(tc.id()).isEqualTo("gcall_1");
+            assertThat(tc.name()).isEqualTo("lookup");
+            assertThat(tc.arguments()).containsEntry("city", "HZ");
+        });
+        assertThat(turn1.usage()).isEqualTo(new Usage(80, 12, 20, 0, 8, 120));
+
+        // Turn 2 replays assistant thoughtSignature on functionCall, sends functionResponse + image, and uses
+        // responseJsonSchema.
+        List<Message> turn2Msgs = List.of(
+                Message.user("Check HZ"),
+                turn1,
+                Message.toolResult(
+                        "gcall_1",
+                        "lookup",
+                        List.of(Content.text("Sunny 25C"), Content.image("aW1n", "image/png")),
+                        false));
+        Summary parsed = model.complete(
+                Context.of("You are concise", turn2Msgs, List.of(lookup)),
+                ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build(),
+                Summary.class);
+        assertThat(parsed).isEqualTo(new Summary("HZ", 99));
+
+        wireMock.verify(
+                2,
+                postRequestedFor(urlEqualTo("/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"))
+                        .withHeader("x-goog-api-key", equalTo("test-gemini-key")));
+        wireMock.verify(postRequestedFor(urlEqualTo("/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"))
+                .withRequestBody(containing("\"parametersJsonSchema\""))
+                .withRequestBody(containing("\"thinkingLevel\":\"HIGH\"")));
+        wireMock.verify(postRequestedFor(urlEqualTo("/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"))
+                .withRequestBody(containing("\"thoughtSignature\":\"sig-fc-1\""))
+                .withRequestBody(containing("\"functionResponse\""))
+                .withRequestBody(containing("\"inlineData\""))
+                .withRequestBody(containing("\"responseMimeType\":\"application/json\""))
+                .withRequestBody(containing("\"responseJsonSchema\"")));
+
+        // Inline Gemini SSE RESOURCE_EXHAUSTED error is classified as retryable.
+        wireMock.stubFor(
+                post(urlEqualTo("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+                        .willReturn(
+                                aResponse()
+                                        .withStatus(200)
+                                        .withHeader("Content-Type", "text/event-stream")
+                                        .withBody(
+                                                "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\"}}\n\n")));
+        ChatModel g25 = Models.gemini("gemini-2.5-flash")
+                .baseUrl(wireMock.baseUrl() + "/v1beta")
+                .apiKey("k")
+                .build();
+        assertThatThrownBy(() -> g25.complete(Context.of("hi")))
+                .isInstanceOf(JiException.class)
+                .satisfies(e -> assertThat(((JiException) e).retryable()).isTrue());
+    }
 }
