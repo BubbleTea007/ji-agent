@@ -120,13 +120,15 @@ public final class AgentTools {
                 ? meta.getParameters()
                 : invocable.getParameters();
         Parameter[] invocableParams = invocable.getParameters();
+        String[] paramNames = new String[params.length];
         Schema.ObjectBuilder sb = Schema.object();
         for (int i = 0; i < params.length; i++) {
             Parameter metaParam = params[i];
             Parameter implParam = invocableParams[i];
             if (implParam.getType() != AgentTool.Context.class) {
-                Schema.addProperty(
-                        sb, metaParam.getName(), implParam.getType(), implParam.getParameterizedType(), metaParam);
+                String paramName = resolveParameterName(meta, metaParam, implParam);
+                paramNames[i] = paramName;
+                Schema.addProperty(sb, paramName, implParam.getType(), implParam.getParameterizedType(), metaParam);
             }
         }
         AgentTool.Metadata metadata = new AgentTool.Metadata(
@@ -136,13 +138,12 @@ public final class AgentTools {
         AgentTool<Map<String, Object>> tool = AgentTool.ofMap(name, desc, sb.build(), ann.strict(), (input, ctx) -> {
                     Object[] args = new Object[params.length];
                     for (int i = 0; i < params.length; i++) {
-                        Parameter metaParam = params[i];
                         Parameter implParam = invocableParams[i];
                         if (implParam.getType() == AgentTool.Context.class) {
                             args[i] = ctx;
                             continue;
                         }
-                        Object raw = input.get(metaParam.getName());
+                        Object raw = input.get(paramNames[i]);
                         Type gt = implParam.getParameterizedType();
                         if (implParam.getType() == Optional.class) {
                             args[i] = raw == null
@@ -167,5 +168,18 @@ public final class AgentTools {
                 })
                 .withMetadata(metadata);
         return ann.sequential() ? tool.sequential() : tool;
+    }
+
+    private static String resolveParameterName(Method meta, Parameter metaParam, Parameter implParam) {
+        if (metaParam.isNamePresent()) return metaParam.getName();
+        if (implParam.isNamePresent()) return implParam.getName();
+        throw new JiException(
+                JiException.Code.INVALID_CONFIG,
+                "Parameter names are missing on @Tool method "
+                        + meta.getDeclaringClass().getName()
+                        + "#"
+                        + meta.getName()
+                        + ". Compile with javac -parameters (Maven <parameters>true</parameters>, "
+                        + "Gradle options.compilerArgs += \"-parameters\"), or use AgentTool.of(..., Record.class, ...).");
     }
 }

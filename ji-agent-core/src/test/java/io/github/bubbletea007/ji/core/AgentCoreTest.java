@@ -1,5 +1,8 @@
 package io.github.bubbletea007.ji.core;
 
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,6 +14,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.Test;
 
@@ -106,6 +116,58 @@ class AgentCoreTest {
                         "turnStart:2",
                         "turnEnd:2",
                         "runEnd");
+    }
+
+    @Test
+    void atToolFailsFastWhenCompiledWithoutParametersFlag() throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        String className = "io.github.bubbletea007.ji.core.NoParamNamesToolFixture";
+        String source = """
+                package io.github.bubbletea007.ji.core;
+                public final class NoParamNamesToolFixture {
+                    @Tool("Echo text")
+                    public String echo(String message) { return message; }
+                }
+                """;
+        ByteArrayOutputStream bytecode = new ByteArrayOutputStream();
+        try (StandardJavaFileManager std = compiler.getStandardFileManager(null, null, null)) {
+            var fileManager = new ForwardingJavaFileManager<>(std) {
+                @Override
+                public JavaFileObject getJavaFileForOutput(
+                        Location loc, String cls, JavaFileObject.Kind kind, FileObject sibling) {
+                    return new SimpleJavaFileObject(
+                            URI.create("mem:///" + cls.replace('.', '/') + kind.extension), kind) {
+                        @Override
+                        public OutputStream openOutputStream() {
+                            return bytecode;
+                        }
+                    };
+                }
+            };
+            var unit =
+                    new SimpleJavaFileObject(
+                            URI.create("mem:///NoParamNamesToolFixture.java"), JavaFileObject.Kind.SOURCE) {
+                        @Override
+                        public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                            return source;
+                        }
+                    };
+            // Deliberately compile WITHOUT -parameters so Parameter#isNamePresent() is false.
+            boolean ok = compiler.getTask(null, fileManager, null, List.of("--release", "21"), null, List.of(unit))
+                    .call();
+            assertThat(ok).isTrue();
+        }
+        Class<?> loaded = new ClassLoader(getClass().getClassLoader()) {
+            Class<?> define() {
+                byte[] bytes = bytecode.toByteArray();
+                return defineClass(className, bytes, 0, bytes.length);
+            }
+        }.define();
+        Object fixture = loaded.getDeclaredConstructor().newInstance();
+
+        assertThatThrownBy(() -> AgentTools.from(fixture))
+                .isInstanceOf(JiException.class)
+                .hasMessageContaining("-parameters");
     }
 
     @Test

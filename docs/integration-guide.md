@@ -192,6 +192,13 @@ Agent agent = Agent.builder(model)
         .build();
 ```
 
+> **Compiler requirement (`-parameters`)**: `@Tool` reads method parameter names via Java reflection (`Parameter#getName()`), so classes declaring `@Tool` methods with parameters must be compiled with `-parameters` (otherwise `AgentTools` fails fast with `JiException(INVALID_CONFIG)` instead of silently emitting `arg0`/`arg1`).
+> * **Spring Boot** (`spring-boot-starter-parent` / `org.springframework.boot` Gradle plugin) enables `-parameters` automatically.
+> * **Plain Maven**: add `<parameters>true</parameters>` to `maven-compiler-plugin`.
+> * **Plain Gradle**: add `tasks.withType<JavaCompile>().configureEach { options.compilerArgs.add("-parameters") }`.
+> * **Manual `javac`**: pass `javac -parameters`.
+> * Prefer not to depend on `-parameters`? Use programmatic `AgentTool.of(name, desc, InputRecord.class, ...)` — Java `record` component names are always preserved in bytecode.
+
 ### 4.2 Programmatic `AgentTool`, Exposure & Nested Tool Calls
 
 ```java
@@ -236,7 +243,7 @@ Supports `Agent.OutputMode.AUTO` (prefers native JSON Schema when no tools are a
 record ReviewReport(boolean approved, String summary, Optional<List<String>> issues) {}
 
 AgentResponse.Structured<ReviewReport> res = agent.run("Review this diff", ReviewReport.class);
-ReviewReport report = res.output();
+ReviewReport report = res.value();
 
 // Generic types via TypeToken
 AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
@@ -250,7 +257,7 @@ AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
 ```java
 Message userMsg = Message.user(List.of(
         Content.text("Describe this image"),
-        Content.image("image/png", base64Data)));
+        Content.image(base64Data, "image/png")));
 AgentResponse resp = agent.run(List.of(userMsg));
 ```
 

@@ -192,6 +192,13 @@ Agent agent = Agent.builder(model)
         .build();
 ```
 
+> **编译参数注意（`-parameters`）**：`@Tool` 通过 Java 反射（`Parameter#getName()`）读取方法参数名，因此包含带参 `@Tool` 方法的类在编译时必须开启 `-parameters`（否则 `AgentTools` 会在绑定时直接抛出 `JiException(INVALID_CONFIG)` 快速失败，避免静默生成 `arg0`/`arg1` Schema）。
+> * **Spring Boot 项目**（使用 `spring-boot-starter-parent` 或 `org.springframework.boot` Gradle 插件）已自动开启 `-parameters`。
+> * **普通 Maven**：在 `maven-compiler-plugin` 中配置 `<parameters>true</parameters>`。
+> * **普通 Gradle**：配置 `tasks.withType(JavaCompile).configureEach { options.compilerArgs.add("-parameters") }`。
+> * **手工 `javac`**：编译时传入 `javac -parameters`。
+> * 若不希望依赖 `-parameters`，可使用编程式 `AgentTool.of(name, desc, InputRecord.class, ...)` —— Java `record` 的组件名天然保留在字节码中。
+
 ### 4.2 编程式 `AgentTool`、可见性与嵌套调用
 
 ```java
@@ -236,7 +243,7 @@ Agent lead = Agent.builder(strongModel)
 record ReviewReport(boolean approved, String summary, Optional<List<String>> issues) {}
 
 AgentResponse.Structured<ReviewReport> res = agent.run("评审这段代码", ReviewReport.class);
-ReviewReport report = res.output();
+ReviewReport report = res.value();
 
 // 复杂泛型（如 List<ReviewReport>）使用 TypeToken
 AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
@@ -250,7 +257,7 @@ AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
 ```java
 Message userMsg = Message.user(List.of(
         Content.text("描述这张图片中的内容"),
-        Content.image("image/png", base64Data)));
+        Content.image(base64Data, "image/png")));
 AgentResponse resp = agent.run(List.of(userMsg));
 ```
 
