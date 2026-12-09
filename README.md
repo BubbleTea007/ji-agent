@@ -10,6 +10,10 @@
 
 **Ultra-lean, production-ready Java 21 AI Agent SDK**
 
+[![CI](https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.bubbletea007/ji-agent-core)](https://central.sonatype.com/artifact/io.github.bubbletea007/ji-agent-core)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **English** | [简体中文](README.zh-CN.md) | [Integration Guide](docs/integration-guide.md) | [接入文档 (中文)](docs/integration-guide.zh-CN.md)
 
 </div>
@@ -35,7 +39,7 @@
 | Module | Artifact | Description |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | Standalone Bill of Materials aligning all `ji-*` versions |
-| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): OpenAI Chat/Responses & Anthropic HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
+| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Chat/Responses), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
 | **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
 | **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans, `ModelRegistry`, `Workspace`, `SessionManager`, event listeners, and proxy-safe `@Tool` discovery |

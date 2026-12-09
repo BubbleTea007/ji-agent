@@ -89,7 +89,7 @@
 
 ## 3. 模型接入、协议方言与容错路由 (`ji.ai`)
 
-### 3.1 官方 OpenAI / Anthropic 与兼容端点
+### 3.1 官方 OpenAI / Anthropic / Google Gemini 与兼容端点
 
 `Models` 直接基于 JDK 21 `java.net.http.HttpClient` HTTP/2 SSE 实现，不依赖任何第三方 AI SDK。
 
@@ -107,7 +107,11 @@ ChatModel claude = Models.anthropic("claude-sonnet-4-6")
         .cacheControl(true)
         .build();
 
-// 4) OpenAI 兼容厂商（compatible() 不会隐式回退读取 OPENAI_API_KEY）
+// 4) Google Gemini 原生流式 API（未显式传 apiKey 时在官方端点读取 GEMINI_API_KEY；
+//    原生支持 Gemini 2.5 thinkingBudget、Gemini 3 thinkingLevel + thoughtSignature 与标准 JSON Schema）
+ChatModel gemini = Models.gemini("gemini-2.5-pro").build();
+
+// 5) OpenAI 兼容厂商（compatible() 不会隐式回退读取 OPENAI_API_KEY）
 ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
         .provider("deepseek")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
@@ -295,9 +299,12 @@ Agent agent = Agent.builder(model)
         .maxTotalTokens(100_000)                             // 单次运行累计 Token 上限，超限抛 BUDGET_EXCEEDED
         .onEvent(event -> {
             // 全局容错事件监听器（覆盖 AgentStart/TurnStart/MessageStart/MessageUpdate/
-            // MessageEnd/ToolExecutionStart/ToolExecutionUpdate/ToolExecutionEnd/TurnEnd/AgentEnd/AgentFailed）
+            // MessageEnd/ToolExecutionStart/ToolExecutionProgress/ToolExecutionEnd/TurnEnd/AgentEnd/AgentFailed）
         })
         .build();
+
+// 从共享单例 Agent 无副作用派生变体
+Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTurns(5).build();
 ```
 
 > 默认 `thinkingLevel` 为 `null`（不强制下发 thinking/reasoning 字段，遵循模型自身默认行为）。仅当你显式调用 `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` 时才按协议下发对应字段。
@@ -316,11 +323,13 @@ AgentInterceptor injectCtx = AgentInterceptor.beforeRun(call -> call
         .appendSystemPrompt("当前用户角色：只读访客")
         .injectContext(Message.user("背景信息：仅回答公开文档内容")));
 
-// 2) 工具参数改写 / 守卫短路 / 结果后处理
-AgentInterceptor guard = AgentInterceptor.guardTool(call ->
-        "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
-                ? ToolResult.error("禁止执行危险删除命令")
-                : null);
+// 2) 内置生产防爆护栏（工具输出截断 + 重复调用死循环熔断）与自定义守卫短路
+AgentInterceptor guardrails = AgentInterceptor.truncateToolOutput(32_000)
+        .andThen(AgentInterceptor.loopGuard(3))
+        .andThen(AgentInterceptor.guardTool(call ->
+                "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
+                        ? ToolResult.error("禁止执行危险删除命令")
+                        : null));
 
 // 3) 环绕模型调用（统计耗时、改写请求、自定义重试或惰性压缩）
 AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
@@ -516,7 +525,8 @@ AcpServer.builder(sessionManager)
 已支持的 ACP v1 方法与内核映射：
 * `initialize`：协商 `protocolVersion: 1`，声明 `promptCapabilities`（`image`、`embeddedContext`）、`loadSession` 与 `sessionCapabilities`（`close`，绑定 `SessionManager` 时自动开启 `list` 与 `delete`）。
 * `session/new`、`session/load`（返回前通过 `session/update` 完整回放历史消息）、`session/list`、`session/close`、`session/delete`。
-* `session/prompt` 与 `session/cancel`：支持 `text`/`image`/`resource`/`resource_link` 输入块，实时流式推送 `agent_thought_chunk`、`agent_message_chunk`、`tool_call`、`tool_call_update` 与 `usage_update`，并支持运行中随时取消。
+* `session/prompt` 与 `session/cancel`：支持 `text`/`image`/`resource`/`resource_link` 输入块，实时流式推送 `agent_thought_chunk`、`agent_message_chunk`、`tool_call`、`tool_call_update`（对 `edit`/`write` 类工具自动附带原生 `diff` 块）、`plan`（通过 `AcpClient.updatePlan(...)` 推送）与 `usage_update`，并支持运行中随时取消。
+* 原生 `/` 斜杠命令（`available_commands_update`）：内置 `/clear`（重置会话历史），并支持通过 `AcpServer.Builder.command(name, desc, inputHint, handler)` 注册自定义斜杠命令。
 * `session/set_config_option`：动态切换 `model`（基于 `ModelRegistry`）与 `thought_level`（基于 `ThinkingLevel`），状态变更时自动回推 `config_option_update`。
 * `session/request_permission`：通过 `AcpClient.approvalHandler()`（或 `AcpServer.Builder.approval(...)`）直接桥接至 `Approval`，内置会话级 `allow_always` / `reject_always` 记忆缓存。
 * `fs/read_text_file` 与 `fs/write_text_file`：当客户端声明 `fs` 能力时，可通过 `AcpClient` 直接读写 IDE 未保存缓冲区。
@@ -535,7 +545,7 @@ AcpServer.builder(sessionManager)
 ji:
   models:
     reasoner:
-      type: openai                         # openai（默认） | anthropic
+      type: openai                         # openai（默认） | anthropic | gemini
       provider: deepseek                   # 逻辑 provider 名（用于 ModelRegistry 键）
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
@@ -573,6 +583,21 @@ ji:
   session:
     dir: ./sessions                        # 配置后自动装配 JsonlSessionStore；未配但有 Workspace 时复用 <workspace>/.ji/sessions
     cwd: ./workspace                       # 写入 SessionHeader.cwd，默认回退到 ji.workspace.path
+    compaction:
+      enabled: true                        # 自动装配 Compactor 无损压缩拦截器
+      model: reasoner                      # 可选：指定摘要模型（默认复用主模型）
+      reserve-tokens: 16384
+      keep-recent-tokens: 20000
+  mcp:
+    prefix-tool-names: true                # 可选：多服务时默认 true
+    max-output-chars: 20000
+    servers:
+      docs:
+        url: https://mcp.example.com/mcp   # 自动推断 HTTP 传输
+        protocol: stateless                # auto（默认） | session | stateless
+      git:
+        command: mcp-git                   # 自动推断 STDIO 传输
+        args: ["--stdio"]
 ```
 
 ### 9.2 自动装配与扩展点说明

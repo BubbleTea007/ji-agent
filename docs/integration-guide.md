@@ -89,7 +89,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
 
 ## 3. Models, Dialects & Resilient Routing (`ji.ai`)
 
-### 3.1 OpenAI, Anthropic & OpenAI-Compatible Endpoints
+### 3.1 OpenAI, Anthropic, Google Gemini & OpenAI-Compatible Endpoints
 
 `Models` uses JDK 21's `java.net.http.HttpClient` over HTTP/2 SSE directly with zero vendor AI SDKs.
 
@@ -107,7 +107,11 @@ ChatModel claude = Models.anthropic("claude-sonnet-4-6")
         .cacheControl(true)
         .build();
 
-// 4) OpenAI-compatible vendors (compatible() never leaks OPENAI_API_KEY to custom hosts)
+// 4) Google Gemini REST streaming API (falls back to GEMINI_API_KEY on the official host;
+//    supports Gemini 2.5 thinkingBudget, Gemini 3 thinkingLevel + thoughtSignature, and JSON Schema)
+ChatModel gemini = Models.gemini("gemini-2.5-pro").build();
+
+// 5) OpenAI-compatible vendors (compatible() never leaks OPENAI_API_KEY to custom hosts)
 ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
         .provider("deepseek")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
@@ -295,10 +299,13 @@ Agent agent = Agent.builder(model)
         .maxTotalTokens(100_000)                             // throws BUDGET_EXCEEDED when exceeded
         .onEvent(event -> {
             // Fault-isolated global listener covering AgentStart, TurnStart, MessageStart,
-            // MessageUpdate, MessageEnd, ToolExecutionStart, ToolExecutionUpdate,
+            // MessageUpdate, MessageEnd, ToolExecutionStart, ToolExecutionProgress,
             // ToolExecutionEnd, TurnEnd, AgentEnd, and AgentFailed
         })
         .build();
+
+// Derive an immutable variant from a shared singleton Agent via toBuilder()
+Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTurns(5).build();
 ```
 
 > By default `thinkingLevel` is `null` (no thinking/reasoning parameter is forced on the wire, preserving each model's native default). Set `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` explicitly when you want to override it.
@@ -317,11 +324,13 @@ AgentInterceptor injectCtx = AgentInterceptor.beforeRun(call -> call
         .appendSystemPrompt("User role: read-only guest")
         .injectContext(Message.user("Context: answer strictly from public docs.")));
 
-// 2) Short-circuit dangerous tool calls
-AgentInterceptor guard = AgentInterceptor.guardTool(call ->
-        "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
-                ? ToolResult.error("Destructive rm -rf command is blocked")
-                : null);
+// 2) Built-in production guardrails & custom tool short-circuiting
+AgentInterceptor guardrails = AgentInterceptor.truncateToolOutput(32_000)
+        .andThen(AgentInterceptor.loopGuard(3))
+        .andThen(AgentInterceptor.guardTool(call ->
+                "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
+                        ? ToolResult.error("Destructive rm -rf command is blocked")
+                        : null));
 
 // 3) Wrap model invocations (timing, mutation, or lazy compaction)
 AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
@@ -516,7 +525,8 @@ AcpServer.builder(sessionManager)
 Supported ACP v1 methods and mappings:
 * `initialize`: negotiates `protocolVersion: 1`, advertises `promptCapabilities` (`image`, `embeddedContext`), `loadSession`, and `sessionCapabilities` (`close`, plus `list` and `delete` when backed by `SessionManager`).
 * `session/new`, `session/load` (with history replay via `session/update`), `session/list`, `session/close`, `session/delete`.
-* `session/prompt` & `session/cancel`: decodes `text`/`image`/`resource`/`resource_link` prompt blocks, streams `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and `usage_update`, and aborts cleanly on `session/cancel`.
+* `session/prompt` & `session/cancel`: decodes `text`/`image`/`resource`/`resource_link` prompt blocks, streams `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update` (with native `diff` blocks for `edit`/`write` tools), `plan` (via `AcpClient.updatePlan(...)`), and `usage_update`, and aborts cleanly on `session/cancel`.
+* Native slash commands (`available_commands_update`): built-in `/clear` (resets session history) plus custom commands via `AcpServer.Builder.command(name, desc, inputHint, handler)`.
 * `session/set_config_option`: dynamically switches `model` (via `ModelRegistry`) and `thought_level` (via `ThinkingLevel`), emitting `config_option_update` on state changes.
 * `session/request_permission`: exposed via `AcpClient.approvalHandler()` (or `AcpServer.Builder.approval(...)`) with per-session caching for `allow_always` / `reject_always`.
 * `fs/read_text_file` & `fs/write_text_file`: available on `AcpClient` when the client advertises `fs.readTextFile` / `fs.writeTextFile`.
@@ -535,7 +545,7 @@ Adding `ji-spring-boot-starter` activates `JiAutoConfiguration` and ships `META-
 ji:
   models:
     reasoner:
-      type: openai                         # openai (default) | anthropic
+      type: openai                         # openai (default) | anthropic | gemini
       provider: deepseek                   # logical provider name for ModelRegistry keys
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
@@ -573,6 +583,21 @@ ji:
   session:
     dir: ./sessions                        # auto-configures JsonlSessionStore; otherwise reuses <workspace>/.ji/sessions
     cwd: ./workspace                       # recorded in SessionHeader.cwd; defaults to ji.workspace.path
+    compaction:
+      enabled: true                        # auto-configures Compactor interceptor bean
+      model: reasoner                      # optional summarizer model (defaults to primary model)
+      reserve-tokens: 16384
+      keep-recent-tokens: 20000
+  mcp:
+    prefix-tool-names: true                # optional; defaults to true when multiple servers are configured
+    max-output-chars: 20000
+    servers:
+      docs:
+        url: https://mcp.example.com/mcp   # auto-infers HTTP transport
+        protocol: stateless                # auto (default) | session | stateless
+      git:
+        command: mcp-git                   # auto-infers STDIO transport
+        args: ["--stdio"]
 ```
 
 ### 9.2 Auto-Wiring & Extension Points
