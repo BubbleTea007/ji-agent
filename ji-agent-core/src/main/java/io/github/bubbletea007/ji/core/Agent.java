@@ -132,8 +132,23 @@ public record Agent(
         return new AgentSession(this, id, history, initialState);
     }
 
+    /** Creates a mutable {@link Builder} pre-populated with all settings from this immutable {@link Agent}. */
+    public Builder toBuilder() {
+        Builder b = new Builder(model)
+                .systemPrompt(systemPrompt)
+                .tools(tools)
+                .interceptors(interceptors)
+                .options(options)
+                .toolExecutionMode(toolExecutionMode)
+                .maxTurns(maxTurns)
+                .runTimeout(runTimeout)
+                .maxTotalTokens(maxTotalTokens);
+        if (events != AgentEvent.Listener.NONE) b.onEvent(events);
+        return b;
+    }
+
     public static final class Builder {
-        private final ChatModel model;
+        private ChatModel model;
         private String systemPrompt = "";
         private final Map<String, AgentTool<?>> tools = new LinkedHashMap<>();
         private final List<AgentInterceptor> interceptors = new ArrayList<>();
@@ -146,6 +161,11 @@ public record Agent(
 
         private Builder(ChatModel model) {
             this.model = Objects.requireNonNull(model, "model");
+        }
+
+        public Builder model(ChatModel value) {
+            this.model = Objects.requireNonNull(value, "model");
+            return this;
         }
 
         public Builder systemPrompt(String v) {
@@ -162,6 +182,11 @@ public record Agent(
 
         public Builder tool(AgentTool<?> t) {
             tools.put(Objects.requireNonNull(t, "tool").name(), t);
+            return this;
+        }
+
+        public Builder removeTool(String name) {
+            if (name != null) tools.remove(name);
             return this;
         }
 

@@ -24,6 +24,7 @@ import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.Test;
 
+import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Description;
 import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
@@ -366,5 +367,71 @@ class AgentCoreTest {
                 .tool(child.asTool("research", "Delegate"))
                 .build();
         assertThat(parent.run("go").usage().totalTokens()).isEqualTo(45);
+    }
+
+    @Test
+    void toBuilderDerivesImmutableAgentAndBuiltInGuardrailsTruncateAndBreakLoops() {
+        FauxChatModel modelA = new FauxChatModel().enqueueText("A");
+        FauxChatModel modelB = new FauxChatModel().enqueueText("B");
+        AgentTool<Empty> keep = AgentTool.of("keep", "Keep", Empty.class, (in, ctx) -> ToolResult.text("ok"));
+        AgentTool<Empty> drop = AgentTool.of("drop", "Drop", Empty.class, (in, ctx) -> ToolResult.text("drop"));
+
+        Agent base = Agent.builder(modelA)
+                .systemPrompt("Base")
+                .tools(keep, drop)
+                .maxTurns(10)
+                .build();
+        Agent derived =
+                base.toBuilder().model(modelB).removeTool("drop").maxTurns(3).build();
+
+        assertThat(base.model()).isSameAs(modelA);
+        assertThat(base.tools()).extracting(AgentTool::name).containsExactly("keep", "drop");
+        assertThat(derived.model()).isSameAs(modelB);
+        assertThat(derived.tools()).extracting(AgentTool::name).containsExactly("keep");
+        assertThat(derived.maxTurns()).isEqualTo(3);
+
+        // truncateToolOutput trims giant text while preserving image blocks
+        String giant = "H".repeat(200) + "M".repeat(200) + "T".repeat(200);
+        AgentTool<Empty> bigTool = AgentTool.of(
+                "big",
+                "Big",
+                Empty.class,
+                (in, ctx) -> new ToolResult(
+                        List.of(Content.text(giant), Content.image("aW1n", "image/png")), false, false, null, null));
+        Agent truncAgent = Agent.builder(new FauxChatModel()
+                        .enqueueToolCall("c1", "big", Map.of())
+                        .enqueueText("done"))
+                .tool(bigTool)
+                .interceptor(AgentInterceptor.truncateToolOutput(120))
+                .build();
+        AgentResponse truncRes = truncAgent.run("go");
+        Message.ToolResult tr = truncRes.newMessages().stream()
+                .filter(Message.ToolResult.class::isInstance)
+                .map(Message.ToolResult.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertThat(tr.text()).contains("[truncated ").hasSizeLessThanOrEqualTo(120);
+        assertThat(tr.content()).anyMatch(Content.Image.class::isInstance);
+
+        // loopGuard allows up to maxRepeats identical calls, then short-circuits; resets cleanly per run
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool<Empty> ping =
+                AgentTool.of("ping", "Ping", Empty.class, (in, ctx) -> ToolResult.text("p" + calls.incrementAndGet()));
+        FauxChatModel loopModel = new FauxChatModel()
+                .enqueueToolCall("c1", "ping", Map.of())
+                .enqueueToolCall("c2", "ping", Map.of())
+                .enqueueToolCall("c3", "ping", Map.of())
+                .enqueueText("stopped");
+        Agent guarded = Agent.builder(loopModel)
+                .tool(ping)
+                .interceptor(AgentInterceptor.loopGuard(2))
+                .build();
+        AgentResponse loopRes = guarded.run("loop");
+        assertThat(loopRes.text()).isEqualTo("stopped");
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(loopRes.newMessages())
+                .anyMatch(m -> m instanceof Message.ToolResult r
+                        && r.isError()
+                        && r.text().contains("Loop guard"));
     }
 }

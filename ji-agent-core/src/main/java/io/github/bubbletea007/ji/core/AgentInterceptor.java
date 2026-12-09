@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -159,6 +161,92 @@ public interface AgentInterceptor {
             ToolResult u = transform.apply(call, r);
             return u != null ? u : r;
         });
+    }
+
+    /**
+     * Truncates oversized text tool outputs to {@code maxChars} using head+tail preservation so
+     * custom {@code @Tool} or external MCP results cannot blow up the context window.
+     */
+    static AgentInterceptor truncateToolOutput(int maxChars) {
+        if (maxChars <= 0) throw new IllegalArgumentException("maxChars must be > 0");
+        return afterTool((call, result) -> {
+            if (result == null || result.content().isEmpty()) return result;
+            int totalChars = 0;
+            for (Content block : result.content()) {
+                if (block instanceof Content.Text t) totalChars += t.text().length();
+            }
+            if (totalChars <= maxChars) return result;
+            List<Content> trimmed = new ArrayList<>(result.content().size());
+            int remaining = maxChars;
+            for (Content block : result.content()) {
+                if (block instanceof Content.Text t) {
+                    String text = t.text();
+                    if (remaining <= 0) continue;
+                    if (text.length() <= remaining) {
+                        trimmed.add(t);
+                        remaining -= text.length();
+                    } else {
+                        trimmed.add(Content.text(truncateMiddle(text, remaining)));
+                        remaining = 0;
+                    }
+                } else {
+                    trimmed.add(block);
+                }
+            }
+            return new ToolResult(trimmed, result.isError(), result.terminating(), result.usage(), result.details());
+        });
+    }
+
+    /**
+     * Guards against tool-call doom loops by short-circuiting any tool invoked more than
+     * {@code maxRepeats} times with identical arguments within the same run. Safe for concurrent
+     * runs on a singleton {@link Agent} and parallel tool batches.
+     */
+    static AgentInterceptor loopGuard(int maxRepeats) {
+        if (maxRepeats < 1) throw new IllegalArgumentException("maxRepeats must be >= 1");
+        InheritableThreadLocal<ConcurrentHashMap<String, AtomicInteger>> perRun = new InheritableThreadLocal<>();
+        return new AgentInterceptor() {
+            @Override
+            public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+                ConcurrentHashMap<String, AtomicInteger> previous = perRun.get();
+                perRun.set(new ConcurrentHashMap<>());
+                try {
+                    return next.proceed(call);
+                } finally {
+                    if (previous != null) perRun.set(previous);
+                    else perRun.remove();
+                }
+            }
+
+            @Override
+            public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+                ConcurrentHashMap<String, AtomicInteger> counts = perRun.get();
+                if (counts != null) {
+                    String key = call.toolCall().name() + ":" + JsonCodec.write(call.arguments());
+                    int seen = counts.computeIfAbsent(key, ignored -> new AtomicInteger())
+                            .incrementAndGet();
+                    if (seen > maxRepeats) {
+                        return ToolResult.error("Loop guard triggered: tool \""
+                                + call.toolCall().name()
+                                + "\" was invoked "
+                                + seen
+                                + " times with identical arguments in this run. Try a different approach or conclude.");
+                    }
+                }
+                return next.proceed(call);
+            }
+        };
+    }
+
+    private static String truncateMiddle(String text, int maxChars) {
+        if (text.length() <= maxChars) return text;
+        int removed = text.length() - maxChars;
+        String marker = "\n... [truncated " + removed + " chars] ...\n";
+        if (maxChars <= marker.length() + 8) return text.substring(0, maxChars);
+        int keep = maxChars - marker.length();
+        int head = (int) Math.ceil(keep * 0.6);
+        int tail = keep - head;
+        return text.substring(0, head) + marker + text.substring(text.length() - tail);
     }
 
     record RunCall(
