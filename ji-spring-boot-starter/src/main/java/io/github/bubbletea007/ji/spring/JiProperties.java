@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.spring;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -10,25 +11,29 @@ import io.github.bubbletea007.ji.ai.Models;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
+import io.github.bubbletea007.ji.session.Compactor;
 
 /**
  * Immutable Java 21 {@code record} configuration properties for {@code ji-agent}.
  *
  * @param models Named {@code ChatModel} definitions bound under {@code ji.models.<name>.*}.
  * @param agent Global singleton {@code Agent} runtime defaults and guardrails.
- * @param session Persistent session directory and working-directory overrides.
+ * @param session Persistent session directory, working-directory, and compaction settings.
  * @param workspace Optional {@code Workspace} plugin configuration (active when {@code ji-agent} is on the classpath).
+ * @param mcp Optional declarative MCP client servers (active when {@code ji-agent} and MCP SDK are on the classpath).
  */
 @ConfigurationProperties(prefix = "ji")
 public record JiProperties(
         Map<String, ModelProps> models,
         @DefaultValue AgentProps agent,
         @DefaultValue SessionProps session,
-        @DefaultValue WorkspaceProps workspace) {
+        @DefaultValue WorkspaceProps workspace,
+        @DefaultValue McpProps mcp) {
 
     public enum ModelType {
         OPENAI,
-        ANTHROPIC
+        ANTHROPIC,
+        GEMINI
     }
 
     public enum DialectPreset {
@@ -53,19 +58,31 @@ public record JiProperties(
         ALL
     }
 
+    public enum McpTransport {
+        STDIO,
+        HTTP
+    }
+
+    public enum McpProtocol {
+        AUTO,
+        SESSION,
+        STATELESS
+    }
+
     public JiProperties {
         models = models == null ? Map.of() : Map.copyOf(models);
         agent = agent == null ? AgentProps.defaults() : agent;
         session = session == null ? SessionProps.defaults() : session;
         workspace = workspace == null ? WorkspaceProps.defaults() : workspace;
+        mcp = mcp == null ? McpProps.defaults() : mcp;
     }
 
     /**
      * Configuration for a single named {@code ChatModel} bean.
      *
-     * @param type Wire protocol family ({@code OPENAI} or {@code ANTHROPIC}).
+     * @param type Wire protocol family ({@code OPENAI}, {@code ANTHROPIC}, or {@code GEMINI}).
      * @param provider Logical provider identifier used in {@code ModelRegistry} keys (e.g. {@code deepseek}).
-     * @param apiKey Explicit API key; falls back to provider env var only for official OpenAI/Anthropic hosts.
+     * @param apiKey Explicit API key; falls back to provider env var only for official OpenAI/Anthropic/Gemini hosts.
      * @param baseUrl Custom endpoint base URL for proxies or OpenAI-compatible vendors.
      * @param model Provider model identifier (required).
      * @param apiMode OpenAI wire API mode ({@code CHAT_COMPLETIONS} or {@code RESPONSES}).
@@ -103,14 +120,98 @@ public record JiProperties(
     }
 
     /**
-     * Session persistence overrides.
+     * Session persistence and compaction overrides.
      *
      * @param cwd Working directory recorded in {@code SessionHeader}; defaults to {@code ji.workspace.path}.
      * @param dir Directory for {@code JsonlSessionStore}; when omitted, defaults to {@code <workspace>/.ji/sessions}.
+     * @param compaction Optional automatic context compaction settings ({@link Compactor}).
      */
-    public record SessionProps(String cwd, String dir) {
+    public record SessionProps(
+            String cwd, String dir, @DefaultValue CompactionProps compaction) {
+        public SessionProps {
+            compaction = compaction == null ? CompactionProps.defaults() : compaction;
+        }
+
         static SessionProps defaults() {
-            return new SessionProps(null, null);
+            return new SessionProps(null, null, CompactionProps.defaults());
+        }
+    }
+
+    /**
+     * Automatic non-destructive context compaction settings ({@link Compactor}).
+     *
+     * @param enabled Enables auto-configuration of a {@link Compactor} interceptor bean.
+     * @param model Optional summarizer {@code ChatModel} bean name or {@code provider/modelId}; defaults to the primary model.
+     * @param reserveTokens Tokens reserved below the context window before triggering compaction.
+     * @param keepRecentTokens Approximate token budget of recent turns preserved verbatim.
+     * @param contextWindow Optional context window override in tokens.
+     */
+    public record CompactionProps(
+            @DefaultValue("false") boolean enabled,
+            String model,
+            @DefaultValue("16384") int reserveTokens,
+            @DefaultValue("20000") int keepRecentTokens,
+            Integer contextWindow) {
+        public CompactionProps {
+            if (reserveTokens < 0)
+                throw new IllegalArgumentException("ji.session.compaction.reserve-tokens must be >= 0");
+            if (keepRecentTokens < 0) {
+                throw new IllegalArgumentException("ji.session.compaction.keep-recent-tokens must be >= 0");
+            }
+        }
+
+        static CompactionProps defaults() {
+            return new CompactionProps(
+                    false, null, Compactor.DEFAULT_RESERVE_TOKENS, Compactor.DEFAULT_KEEP_RECENT_TOKENS, null);
+        }
+    }
+
+    /**
+     * Optional declarative MCP client plugin settings ({@code ji.mcp.*}).
+     *
+     * @param servers Named MCP servers to connect and expose as tools on the auto-configured {@link Agent}.
+     * @param prefixToolNames Whether to prefix tool names with {@code <server>__}; defaults to {@code true} when multiple servers are configured.
+     * @param maxOutputChars Maximum characters retained per MCP tool output (default {@code 20000}).
+     */
+    public record McpProps(
+            Map<String, McpServerProps> servers,
+            Boolean prefixToolNames,
+            @DefaultValue("20000") int maxOutputChars) {
+        public McpProps {
+            servers = servers == null ? Map.of() : Map.copyOf(servers);
+        }
+
+        static McpProps defaults() {
+            return new McpProps(Map.of(), null, 20_000);
+        }
+    }
+
+    /**
+     * Configuration for a single MCP server under {@code ji.mcp.servers.<name>.*}.
+     *
+     * @param transport Transport type ({@code STDIO} or {@code HTTP}); auto-inferred from {@code url} vs {@code command} when omitted.
+     * @param command Executable path for {@code STDIO} servers.
+     * @param args Command-line arguments for {@code STDIO} servers.
+     * @param env Environment variables for {@code STDIO} servers.
+     * @param url Endpoint URL for {@code HTTP} servers.
+     * @param headers Static HTTP headers for {@code HTTP} servers.
+     * @param timeout Request/connect timeout (default 30s).
+     * @param protocol MCP wire protocol ({@code AUTO}, {@code SESSION}, or {@code STATELESS}).
+     */
+    public record McpServerProps(
+            McpTransport transport,
+            String command,
+            List<String> args,
+            Map<String, String> env,
+            String url,
+            Map<String, String> headers,
+            Duration timeout,
+            @DefaultValue("AUTO") McpProtocol protocol) {
+        public McpServerProps {
+            args = args == null ? List.of() : List.copyOf(args);
+            env = env == null ? Map.of() : Map.copyOf(env);
+            headers = headers == null ? Map.of() : Map.copyOf(headers);
+            protocol = protocol == null ? McpProtocol.AUTO : protocol;
         }
     }
 

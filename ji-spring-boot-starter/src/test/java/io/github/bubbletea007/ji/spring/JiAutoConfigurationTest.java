@@ -38,6 +38,9 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Tool;
+import io.github.bubbletea007.ji.mcp.McpConnection;
+import io.github.bubbletea007.ji.mcp.McpPlugin;
+import io.github.bubbletea007.ji.session.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
@@ -85,21 +88,63 @@ class JiAutoConfigurationTest {
                         "ji.models.claude.model=claude-sonnet-4-6",
                         "ji.models.claude.api-key=test-ant-key",
                         "ji.models.claude.primary=true",
+                        "ji.models.gemini.type=gemini",
+                        "ji.models.gemini.model=gemini-2.5-pro",
+                        "ji.models.gemini.api-key=test-gem-key",
+                        "ji.session.compaction.enabled=true",
+                        "ji.session.compaction.model=deepseek",
+                        "ji.session.compaction.reserve-tokens=4096",
                         "ji.agent.system-prompt=You are Ji.",
                         "ji.agent.max-turns=12")
                 .withBean(ProviderHook.class, () -> hook)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
-                    assertThat(ctx.getBeansOfType(ChatModel.class)).containsOnlyKeys("deepseek", "claude");
+                    assertThat(ctx.getBeansOfType(ChatModel.class)).containsOnlyKeys("deepseek", "claude", "gemini");
+                    assertThat(ctx).hasSingleBean(Compactor.class);
+                    assertThat(ctx).doesNotHaveBean(McpPlugin.class);
                     Agent agent = ctx.getBean(Agent.class);
                     assertThat(agent.model().info().provider()).isEqualTo("anthropic");
                     assertThat(agent.options().thinkingLevel()).isNull();
                     assertThat(agent.systemPrompt()).isEqualTo("You are Ji.");
                     assertThat(agent.maxTurns()).isEqualTo(12);
+                    assertThat(agent.interceptors()).anyMatch(Compactor.class::isInstance);
                     ModelRegistry registry = ctx.getBean(ModelRegistry.class);
                     assertThat(registry.find("deepseek", "deepseek-chat")).isPresent();
                     assertThat(registry.find("anthropic", "claude-sonnet-4-6")).isPresent();
+                    assertThat(registry.find("gemini", "gemini-2.5-pro")).isPresent();
                 });
+
+        // Verify declarative MCP server property conversion (HTTP stateless + STDIO)
+        McpConnection.ServerConfig httpCfg = JiAutoConfiguration.McpConfiguration.toServerConfig(
+                "docs",
+                new JiProperties.McpServerProps(
+                        null,
+                        null,
+                        List.of(),
+                        Map.of(),
+                        "https://mcp.example.test",
+                        Map.of("Authorization", "Bearer t"),
+                        java.time.Duration.ofSeconds(15),
+                        JiProperties.McpProtocol.STATELESS));
+        assertThat(httpCfg).isInstanceOfSatisfying(McpConnection.ServerConfig.Http.class, h -> {
+            assertThat(h.url()).isEqualTo("https://mcp.example.test");
+            assertThat(h.protocol()).isEqualTo(McpConnection.Protocol.STATELESS);
+        });
+        McpConnection.ServerConfig stdioCfg = JiAutoConfiguration.McpConfiguration.toServerConfig(
+                "git",
+                new JiProperties.McpServerProps(
+                        null,
+                        "mcp-git",
+                        List.of("--stdio"),
+                        Map.of("DEBUG", "1"),
+                        null,
+                        Map.of(),
+                        null,
+                        JiProperties.McpProtocol.AUTO));
+        assertThat(stdioCfg).isInstanceOfSatisfying(McpConnection.ServerConfig.Stdio.class, s -> {
+            assertThat(s.command()).isEqualTo("mcp-git");
+            assertThat(s.args()).containsExactly("--stdio");
+        });
 
         // Multiple models without primary or ji.agent.model fails fast
         runner.withPropertyValues(

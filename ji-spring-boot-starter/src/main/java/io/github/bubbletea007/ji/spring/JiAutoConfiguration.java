@@ -12,20 +12,25 @@ import org.springframework.beans.factory.support.AbstractBeanDefinition;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
+import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.ImportBeanDefinitionRegistrar;
 import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.core.type.AnnotationMetadata;
 
 import io.github.bubbletea007.ji.agent.JsonlSessionStore;
@@ -41,6 +46,9 @@ import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.AgentTools;
+import io.github.bubbletea007.ji.mcp.McpConnection;
+import io.github.bubbletea007.ji.mcp.McpPlugin;
+import io.github.bubbletea007.ji.session.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionHook;
 import io.github.bubbletea007.ji.session.SessionManager;
@@ -59,8 +67,22 @@ import io.github.bubbletea007.ji.session.SessionStore;
 public class JiAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
-    @Import({ModelsConfiguration.class, WorkspaceConfiguration.class})
+    @Import({ModelsConfiguration.class, WorkspaceConfiguration.class, McpConfiguration.class})
     static class CoreConfiguration {
+
+        @Bean
+        @ConditionalOnBean(ChatModel.class)
+        @ConditionalOnProperty(prefix = "ji.session.compaction", name = "enabled", havingValue = "true")
+        @ConditionalOnMissingBean
+        Compactor jiCompactor(JiProperties properties, ConfigurableListableBeanFactory beanFactory) {
+            JiProperties.CompactionProps cfg = properties.session().compaction();
+            String targetModel = (cfg.model() != null && !cfg.model().isBlank())
+                    ? cfg.model()
+                    : properties.agent().model();
+            ChatModel summarizer = resolvePrimaryModel(targetModel, beanFactory);
+            Compactor compactor = Compactor.of(summarizer, cfg.reserveTokens(), cfg.keepRecentTokens());
+            return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
+        }
 
         @Bean
         @ConditionalOnBean(ChatModel.class)
@@ -170,6 +192,63 @@ public class JiAutoConfiguration {
         }
     }
 
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {"io.github.bubbletea007.ji.mcp.McpPlugin", "io.modelcontextprotocol.client.McpClient"})
+    static class McpConfiguration {
+
+        @Bean(destroyMethod = "close")
+        @Conditional(OnMcpServersCondition.class)
+        @ConditionalOnMissingBean
+        McpPlugin jiMcpPlugin(JiProperties properties) {
+            JiProperties.McpProps mcp = properties.mcp();
+            List<McpConnection.ServerConfig> configs =
+                    new ArrayList<>(mcp.servers().size());
+            mcp.servers().forEach((name, s) -> configs.add(toServerConfig(name, s)));
+            McpPlugin plugin = McpPlugin.connect(configs.toArray(McpConnection.ServerConfig[]::new));
+            if (mcp.prefixToolNames() != null) plugin = plugin.prefixToolNames(mcp.prefixToolNames());
+            if (mcp.maxOutputChars() > 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
+            return plugin;
+        }
+
+        static McpConnection.ServerConfig toServerConfig(String name, JiProperties.McpServerProps s) {
+            McpConnection.Protocol protocol = switch (s.protocol()) {
+                case AUTO -> McpConnection.Protocol.AUTO;
+                case SESSION -> McpConnection.Protocol.SESSION;
+                case STATELESS -> McpConnection.Protocol.STATELESS;
+            };
+            JiProperties.McpTransport transport = s.transport();
+            if (transport == null) {
+                transport = (s.url() != null && !s.url().isBlank())
+                        ? JiProperties.McpTransport.HTTP
+                        : JiProperties.McpTransport.STDIO;
+            }
+            if (transport == JiProperties.McpTransport.HTTP) {
+                if (s.url() == null || s.url().isBlank()) {
+                    throw new IllegalArgumentException(
+                            "ji.mcp.servers." + name + ".url is required for HTTP transport");
+                }
+                return new McpConnection.ServerConfig.Http(name, s.url(), s.headers(), null, s.timeout(), protocol);
+            }
+            if (s.command() == null || s.command().isBlank()) {
+                throw new IllegalArgumentException(
+                        "ji.mcp.servers." + name + ".command is required for STDIO transport");
+            }
+            return new McpConnection.ServerConfig.Stdio(name, s.command(), s.args(), s.env(), s.timeout(), protocol);
+        }
+    }
+
+    static final class OnMcpServersCondition extends SpringBootCondition {
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            Map<String, JiProperties.McpServerProps> servers = Binder.get(context.getEnvironment())
+                    .bind("ji.mcp.servers", Bindable.mapOf(String.class, JiProperties.McpServerProps.class))
+                    .orElse(Map.of());
+            return servers.isEmpty()
+                    ? ConditionOutcome.noMatch("No ji.mcp.servers.* entries configured")
+                    : ConditionOutcome.match("Found " + servers.size() + " ji.mcp.servers.* entry(s)");
+        }
+    }
+
     /** AOT-friendly registrar creating factory-method {@link RootBeanDefinition}s for {@code ji.models.*}. */
     static final class ModelsRegistrar implements ImportBeanDefinitionRegistrar, EnvironmentAware {
         private Environment environment;
@@ -204,14 +283,15 @@ public class JiAutoConfiguration {
 
     /** Static factory method referenced by AOT-safe {@link ModelsRegistrar} bean definitions. */
     public static ChatModel createModel(JiProperties.ModelProps props, ObjectProvider<ProviderHook> hooks) {
-        Models.Builder<?> builder;
-        if (props.type() == JiProperties.ModelType.ANTHROPIC) {
-            builder = Models.anthropic(props.model()).cacheControl(props.cacheControl());
-        } else {
-            Models.OpenAiBuilder oai = Models.openai(props.model()).apiMode(props.apiMode());
-            if (props.dialect() != null) oai.dialect(props.dialect().toDialect());
-            builder = oai;
-        }
+        Models.Builder<?> builder = switch (props.type()) {
+            case ANTHROPIC -> Models.anthropic(props.model()).cacheControl(props.cacheControl());
+            case GEMINI -> Models.gemini(props.model());
+            case OPENAI -> {
+                Models.OpenAiBuilder oai = Models.openai(props.model()).apiMode(props.apiMode());
+                if (props.dialect() != null) oai.dialect(props.dialect().toDialect());
+                yield oai;
+            }
+        };
         builder.hooks(hooks.orderedStream().toList());
         if (props.provider() != null && !props.provider().isBlank()) builder.provider(props.provider());
         if (props.apiKey() != null && !props.apiKey().isBlank()) builder.apiKey(props.apiKey());
