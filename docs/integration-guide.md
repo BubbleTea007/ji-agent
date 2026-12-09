@@ -15,7 +15,7 @@
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
 7. [Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-tree--compaction-agentsession--jisession)
-8. [Sandboxed Workspace Tools & MCP Integration (`ji-agent`)](#8-sandboxed-workspace-tools--mcp-integration-ji-agent)
+8. [Sandboxed Workspace Tools, MCP & ACP Integration (`ji-agent` & `ji-acp`)](#8-sandboxed-workspace-tools-mcp--acp-integration-ji-agent--ji-acp)
 9. [Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)](#9-spring-boot-4-auto-configuration-ji-spring-boot-starter)
 10. [Error Codes (`JiException`) & Enforced Architecture Boundaries](#10-error-codes-jiexception--enforced-architecture-boundaries)
 
@@ -31,13 +31,15 @@
 | Pure in-memory / server-side agent with zero file or process I/O | `ji-agent-core` |
 | Sandboxed workspace tools (`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`), `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
 | Connecting to MCP servers | `ji-agent` + `io.modelcontextprotocol.sdk:mcp` (marked `<optional>true</optional>` in `ji-agent`) |
-| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (optionally add `ji-agent` for `Workspace` and `JsonlSessionStore`) |
+| Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
+| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (optionally add `ji-agent` for `Workspace`, `JsonlSessionStore`, and declarative `McpPlugin`) |
 
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
 * `ji.core`: immutable `Agent`, `AgentSession`, `AgentTool`, `AgentInterceptor`, `Approval`, `SignalBus`.
 * `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionHook`, `Compactor`.
 * `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
+* `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.spring`: Spring Boot 4 auto-configuration and `@ConfigurationProperties`.
 
 ---
@@ -75,6 +77,12 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <groupId>io.modelcontextprotocol.sdk</groupId>
     <artifactId>mcp</artifactId>
     <version>2.2.0</version>
+  </dependency>
+
+  <!-- Optional: Agent Client Protocol (ACP v1) IDE stdio server -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-acp</artifactId>
   </dependency>
 
   <!-- Optional: Spring Boot 4 auto-configuration -->
@@ -172,7 +180,7 @@ ModelRegistry registry = ModelRegistry.of(primary, backup, fastModel);
 
 ### 4.1 Declarative `@Tool` Binding
 
-Supports primitives, enums, `Optional<T>`, `List<T>`, `Map<String, T>`, Java `record`s, and automatic injection of `AgentTool.Context` and `CancellationToken`. Resolves annotations across CGLIB and JDK dynamic proxies:
+Supports primitives, enums, `Optional<T>`, `List<T>`, `Map<String, T>`, Java `record`s, and automatic injection of `AgentTool.Context` (exposing `ctx.cancellation()`, `ctx.emitProgress(...)`, and `ctx.callTool(...)`). Resolves annotations across CGLIB and JDK dynamic proxies:
 
 ```java
 public final class OrderTools {
@@ -180,7 +188,7 @@ public final class OrderTools {
             value = "Fetch order details",
             readOnly = true,
             idempotent = true,
-            guidelines = {"Validate the orderId format before calling"})
+            promptGuidelines = {"Validate the orderId format before calling"})
     public String getOrder(
             @Description("Order identifier") String orderId,
             Optional<Boolean> includeItems,
@@ -240,7 +248,7 @@ Agent lead = Agent.builder(strongModel)
 
 ### 4.4 Structured Outputs (`Class<T>` & `TypeToken<T>`)
 
-Supports `Agent.OutputMode.AUTO` (prefers native JSON Schema when no tools are active, synthetic tool capture otherwise), `NATIVE_SCHEMA`, and `TOOL`:
+Supports `Agent.OutputMode.AUTO` (prefers native JSON Schema when no tools are active, synthetic tool capture otherwise), `NATIVE`, and `FINAL_TOOL`:
 
 ```java
 @Description("Code review verdict")
@@ -272,7 +280,7 @@ AgentResponse resp = agent.run(List.of(userMsg));
 ### 5.1 Fluent Streaming & Async Execution
 
 ```java
-CancellationToken cancel = CancellationToken.create();
+CancellationToken cancel = new CancellationToken();
 
 AgentResponse response = agent.stream("Analyze the architecture")
         .onText(System.out::print)
@@ -341,7 +349,7 @@ AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
 });
 
 Agent agent = Agent.builder(model)
-        .interceptor(injectCtx.andThen(guard).andThen(timer))
+        .interceptor(injectCtx.andThen(guardrails).andThen(timer))
         .build();
 ```
 
@@ -463,7 +471,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 
 ---
 
-## 8. Sandboxed Workspace Tools & MCP Integration (`ji-agent`)
+## 8. Sandboxed Workspace Tools, MCP & ACP Integration (`ji-agent` & `ji-acp`)
 
 ### 8.1 `Workspace` Plugin
 
@@ -473,7 +481,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 Workspace ws = Workspace.of(Path.of("./repo"))
         .readOnly()                       // ALL / READ_ONLY / NONE
         .confine(true)                    // default true: blocks traversal and chained/dangling symlink escapes
-        .loadResources(true)              // discovers AGENTS.md / CLAUDE.md and .pi/skills/**/SKILL.md
+        .loadResources(true)              // discovers AGENTS.md / CLAUDE.md and .pi/skills or .agents/skills SKILL.md
         .sessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)
@@ -510,7 +518,7 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
-### 8.4 Agent Client Protocol (ACP v1) Server (`ji-acp`)
+### 8.3 Agent Client Protocol (ACP v1) Server (`ji-acp`)
 
 Add the optional `io.github.bubbletea007:ji-acp` module (zero extra runtime dependencies beyond `ji-agent-core`) to expose any `Agent`, `SessionManager`, or custom `AcpSessionFactory` over NDJSON JSON-RPC 2.0 stdio to ACP-compatible IDEs (JetBrains IntelliJ IDEA, Zed, etc.):
 
@@ -567,7 +575,7 @@ ji:
   agent:
     model: reasoner                        # bean name or provider/modelId (required if multiple models & no primary)
     system-prompt: "You are Ji."
-    # thinking-level: medium               # optional: off | minimal | low | medium | high | max (unset = model default)
+    # thinking-level: medium               # optional: off | minimal | low | medium | high | xhigh | max (unset = model default)
     tool-execution-mode: parallel          # parallel (default) | sequential
     max-turns: 50                          # default 50 (0 = unlimited)
     run-timeout: 120s
@@ -603,10 +611,10 @@ ji:
 ### 9.2 Auto-Wiring & Extension Points
 
 1. **Named `ChatModel` beans & `ModelRegistry`**: each `ji.models.<name>` entry registers a `ChatModel` bean named `<name>` (failing fast on bean-name collisions), aggregates all `ChatModel` beans into `ModelRegistry`, and injects ordered `ProviderHook` beans into all managed models.
-2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor`, `AgentPlugin` (including `Workspace`), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
+2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true`), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
    * **Avoiding circular dependencies**: if a `@Tool`-annotated Spring bean injects `Agent`, mark the injection `@Lazy Agent`, or set `ji.agent.scan-tool-beans=false` and register explicit `@Bean AgentTool<?>` beans.
 3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionHook` and `SessionEvent.Listener` beans.
-4. **Clean back-off**: when the optional `ji-agent` module is absent from the classpath, `Workspace` and `JsonlSessionStore` auto-configurations back off cleanly while `ChatModel`, `Agent`, and `ModelRegistry` continue working.
+4. **Clean back-off**: when the optional `ji-agent` module or MCP SDK is absent from the classpath, `Workspace`, `JsonlSessionStore`, and `McpPlugin` auto-configurations back off cleanly while `ChatModel`, `Agent`, `Compactor`, and `ModelRegistry` continue working.
 
 ---
 
@@ -630,6 +638,6 @@ ji:
 ### 10.2 ArchUnit Guardrails
 
 Run `./mvnw clean verify` to execute all tests and 10 ArchUnit rules ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
-* `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, OkHttp, Kotlin, SLF4J, and Jackson 2.
+* `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, `ji.acp`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional add-ons (`ji.agent`, `ji.mcp`, `ji.acp`) are strictly mutually independent.
 * Public API signatures across all modules (including recursive generic type arguments) never expose `tools.jackson.*` or `io.modelcontextprotocol.*`.
 * Zero `internal` packages, zero package cycles, and zero direct `System.out` / `System.err` calls in SDK production code.

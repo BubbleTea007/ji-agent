@@ -42,7 +42,7 @@
 | **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Chat/Responses), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
 | **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans, `ModelRegistry`, `Workspace`, `SessionManager`, event listeners, and proxy-safe `@Tool` discovery |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans (OpenAI/Anthropic/Gemini), `ModelRegistry`, `Workspace`, `SessionManager`, `Compactor`, declarative `McpPlugin` (`ji.mcp.servers.*`), event listeners, and proxy-safe `@Tool` discovery |
 
 ---
 

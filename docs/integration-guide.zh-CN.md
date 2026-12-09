@@ -15,7 +15,7 @@
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
 7. [多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话树形存储与无损压缩-agentsession--jisession)
-8. [Workspace 沙箱工具与 MCP 协议集成 (`ji-agent`)](#8-workspace-沙箱工具与-mcp-协议集成-ji-agent)
+8. [Workspace 沙箱工具、MCP 与 ACP 协议集成 (`ji-agent` & `ji-acp`)](#8-workspace-沙箱工具mcp-与-acp-协议集成-ji-agent--ji-acp)
 9. [Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)](#9-spring-boot-4-自动装配接入-ji-spring-boot-starter)
 10. [错误码体系 (`JiException`) 与架构边界](#10-错误码体系-jiexception-与架构边界)
 
@@ -31,13 +31,15 @@
 | 纯内存 / 服务端无文件 I/O Agent | `ji-agent-core` |
 | 需要本地工作区工具（`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`）、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
 | 需要连接 MCP Server | `ji-agent` + `io.modelcontextprotocol.sdk:mcp`（`ji-agent` 中声明为 `<optional>true</optional>`） |
-| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（可选再引入 `ji-agent` 启用 `Workspace` 与 `JsonlSessionStore`） |
+| 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
+| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（可选再引入 `ji-agent` 启用 `Workspace`、`JsonlSessionStore` 与声明式 `McpPlugin`） |
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、Schema、流式事件、取消令牌与异常。
 * `ji.core`：不可变 `Agent`、`AgentSession`、`AgentTool`、`AgentInterceptor`、`Approval`、`SignalBus`。
 * `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionHook`、`Compactor`。
 * `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
+* `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.spring`：Spring Boot 4 自动配置与 `@ConfigurationProperties`。
 
 ---
@@ -75,6 +77,12 @@
     <groupId>io.modelcontextprotocol.sdk</groupId>
     <artifactId>mcp</artifactId>
     <version>2.2.0</version>
+  </dependency>
+
+  <!-- 可选：Agent Client Protocol（ACP v1）IDE stdio 服务端 -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-acp</artifactId>
   </dependency>
 
   <!-- 可选：Spring Boot 4 自动装配 -->
@@ -172,7 +180,7 @@ ModelRegistry registry = ModelRegistry.of(primary, backup, fastModel);
 
 ### 4.1 声明式 `@Tool` 绑定（零样板）
 
-支持基础类型、枚举、`Optional<T>`、`List<T>`、`Map<String, T>`、Java `record`，以及在方法参数中自动注入 `AgentTool.Context` 与 `CancellationToken`。支持解析 CGLIB / JDK 动态代理背后的接口或父类注解：
+支持基础类型、枚举、`Optional<T>`、`List<T>`、`Map<String, T>`、Java `record`，以及在方法参数中自动注入 `AgentTool.Context`（提供 `ctx.cancellation()`、`ctx.emitProgress(...)` 与 `ctx.callTool(...)`）。支持解析 CGLIB / JDK 动态代理背后的接口或父类注解：
 
 ```java
 public final class OrderTools {
@@ -180,7 +188,7 @@ public final class OrderTools {
             value = "查询订单详情",
             readOnly = true,
             idempotent = true,
-            guidelines = {"调用前先确认订单号格式"})
+            promptGuidelines = {"调用前先确认订单号格式"})
     public String getOrder(
             @Description("订单编号") String orderId,
             Optional<Boolean> includeItems,
@@ -240,7 +248,7 @@ Agent lead = Agent.builder(strongModel)
 
 ### 4.4 结构化输出（`Class<T>` 与泛型 `TypeToken<T>`）
 
-支持 `Agent.OutputMode.AUTO`（无工具时优先走原生 JSON Schema，有工具时走合成提交工具）、`NATIVE_SCHEMA` 与 `TOOL` 三种模式：
+支持 `Agent.OutputMode.AUTO`（无工具时优先走原生 JSON Schema，有工具时走合成提交工具）、`NATIVE` 与 `FINAL_TOOL` 三种模式：
 
 ```java
 @Description("代码评审结论")
@@ -272,7 +280,7 @@ AgentResponse resp = agent.run(List.of(userMsg));
 ### 5.1 流式回调与异步执行
 
 ```java
-CancellationToken cancel = CancellationToken.create();
+CancellationToken cancel = new CancellationToken();
 
 AgentResponse response = agent.stream("分析当前架构")
         .onText(System.out::print)
@@ -340,7 +348,7 @@ AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
 });
 
 Agent agent = Agent.builder(model)
-        .interceptor(injectCtx.andThen(guard).andThen(timer))
+        .interceptor(injectCtx.andThen(guardrails).andThen(timer))
         .build();
 ```
 
@@ -463,7 +471,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 
 ---
 
-## 8. Workspace 沙箱工具与 MCP 协议集成 (`ji-agent`)
+## 8. Workspace 沙箱工具、MCP 与 ACP 协议集成 (`ji-agent` & `ji-acp`)
 
 ### 8.1 `Workspace` 插件
 
@@ -473,7 +481,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 Workspace ws = Workspace.of(Path.of("./repo"))
         .readOnly()                       // ALL / READ_ONLY / NONE
         .confine(true)                    // 默认 true：禁止路径穿越与链式/悬空符号链接越狱
-        .loadResources(true)              // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .pi/skills/**/SKILL.md
+        .loadResources(true)              // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .pi/skills、.agents/skills 下的 SKILL.md
         .sessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)
@@ -510,7 +518,7 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
-### 8.4 Agent Client Protocol（ACP v1）服务端 (`ji-acp`)
+### 8.3 Agent Client Protocol（ACP v1）服务端 (`ji-acp`)
 
 引入可选模块 `io.github.bubbletea007:ji-acp`（除 `ji-agent-core` 外零新增运行时依赖），即可将任意 `Agent`、`SessionManager` 或自定义 `AcpSessionFactory` 通过 NDJSON JSON-RPC 2.0 stdio 接入 JetBrains IDE、Zed 等支持 ACP 的客户端：
 
@@ -567,7 +575,7 @@ ji:
   agent:
     model: reasoner                        # 指定主模型 Bean 名或 provider/modelId（多模型且无 primary 时必填）
     system-prompt: "你是一个严谨的工程助手。"
-    # thinking-level: medium               # 可选：off | minimal | low | medium | high | max（不配则保持模型默认）
+    # thinking-level: medium               # 可选：off | minimal | low | medium | high | xhigh | max（不配则保持模型默认）
     tool-execution-mode: parallel          # parallel（默认） | sequential
     max-turns: 50                          # 默认 50（0 表示不限）
     run-timeout: 120s
@@ -603,10 +611,10 @@ ji:
 ### 9.2 自动装配与扩展点说明
 
 1. **多模型 Bean 与 `ModelRegistry`**：`ji.models.<name>` 会注册名为 `<name>` 的 `ChatModel` Bean，并自动汇聚到 `ModelRegistry` Bean；全局 `ProviderHook` Bean 会自动按 `@Order` 注入所有托管模型。
-2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`、`AgentPlugin`（含自动创建的 `Workspace`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
+2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时自动注册的 `Compactor`）、`AgentPlugin`（含自动创建的 `Workspace` 与配置 `ji.mcp.servers.*` 时自动连接的 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
    * **避免循环依赖**：如果一个声明了 `@Tool` 的 Spring Bean 同时需要注入 `Agent`，请对该依赖添加 `@Lazy Agent`，或关闭 `ji.agent.scan-tool-beans=false` 改为显式注册 `@Bean AgentTool<?>`。
 3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionHook` 与 `SessionEvent.Listener` Bean。
-4. **条件退让**：未引入可选依赖 `ji-agent` 时，Starter 自动跳过 `Workspace` 与 `JsonlSessionStore`，仅装配核心 `ChatModel` / `Agent` / `ModelRegistry`。
+4. **条件退让**：未引入可选依赖 `ji-agent` 或 MCP SDK 时，Starter 自动跳过 `Workspace`、`JsonlSessionStore` 与 `McpPlugin`，仅装配核心 `ChatModel` / `Agent` / `Compactor` / `ModelRegistry`。
 
 ---
 
@@ -630,6 +638,6 @@ ji:
 ### 10.2 ArchUnit 强制架构守卫
 
 可通过 `./mvnw clean verify` 运行全部测试与 10 条 ArchUnit 架构规则（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
-* `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、OkHttp、Kotlin、SLF4J、Jackson 2。
+* `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、`ji.acp`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji.agent`、`ji.mcp`、`ji.acp`）彼此严格独立。
 * 全 SDK 公共 API（含方法参数、返回值、字段及递归泛型参数）禁止暴露 `tools.jackson.*` 或 `io.modelcontextprotocol.*`。
 * 禁止存在 `internal` 包，禁止包间循环依赖，禁止生产代码直接调用 `System.out` / `System.err`。

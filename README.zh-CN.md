@@ -42,7 +42,7 @@
 | **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Chat/Responses）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、`Models`、`ProviderHook`、`ModelRegistry`、`Agent`、`AgentSession`、`@Tool`、结构化输出、`AgentInterceptor`、`Approval`、`SignalBus`、`SessionManager`、`Compactor` |
 | **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（`StandardTools` 沙箱化文件/命令工具、`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean、`ModelRegistry`、`Workspace`、`SessionManager`、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Workspace`、`SessionManager`、`Compactor`、声明式 `McpPlugin`（`ji.mcp.servers.*`）、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
 
 ---
 
