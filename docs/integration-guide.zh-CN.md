@@ -494,6 +494,28 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
+### 8.4 Agent Client Protocol（ACP v1）服务端 (`ji-acp`)
+
+引入可选模块 `io.github.bubbletea007:ji-acp`（除 `ji-agent-core` 外零新增运行时依赖），即可将任意 `Agent`、`SessionManager` 或自定义 `AcpSessionFactory` 通过 NDJSON JSON-RPC 2.0 stdio 接入 JetBrains IDE、Zed 等支持 ACP 的客户端：
+
+```java
+AcpServer.builder(sessionManager)
+        .name("ji-agent")
+        .modelRegistry(registry)
+        .approval(handler -> Approval.builder(handler).forDestructive().build())
+        .serveStdio();
+```
+
+已支持的 ACP v1 方法与内核映射：
+* `initialize`：协商 `protocolVersion: 1`，声明 `promptCapabilities`（`image`、`embeddedContext`）、`loadSession` 与 `sessionCapabilities`（`close`，绑定 `SessionManager` 时自动开启 `list` 与 `delete`）。
+* `session/new`、`session/load`（返回前通过 `session/update` 完整回放历史消息）、`session/list`、`session/close`、`session/delete`。
+* `session/prompt` 与 `session/cancel`：支持 `text`/`image`/`resource`/`resource_link` 输入块，实时流式推送 `agent_thought_chunk`、`agent_message_chunk`、`tool_call`、`tool_call_update` 与 `usage_update`，并支持运行中随时取消。
+* `session/set_config_option`：动态切换 `model`（基于 `ModelRegistry`）与 `thought_level`（基于 `ThinkingLevel`），状态变更时自动回推 `config_option_update`。
+* `session/request_permission`：通过 `AcpClient.approvalHandler()`（或 `AcpServer.Builder.approval(...)`）直接桥接至 `Approval`，内置会话级 `allow_always` / `reject_always` 记忆缓存。
+* `fs/read_text_file` 与 `fs/write_text_file`：当客户端声明 `fs` 能力时，可通过 `AcpClient` 直接读写 IDE 未保存缓冲区。
+
+完整可运行示例及 IDE `acp.json` 配置片段见 [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/AcpStdioExample.java)。
+
 ---
 
 ## 9. Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)

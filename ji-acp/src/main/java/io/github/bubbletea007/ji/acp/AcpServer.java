@@ -1,0 +1,522 @@
+package io.github.bubbletea007.ji.acp;
+
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+
+import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.ModelRegistry;
+import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.ai.ThinkingLevel;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.core.AgentSession;
+import io.github.bubbletea007.ji.core.AgentStream;
+import io.github.bubbletea007.ji.core.Approval;
+import io.github.bubbletea007.ji.session.SessionHeader;
+import io.github.bubbletea007.ji.session.SessionManager;
+
+/**
+ * Agent Client Protocol (ACP v1) JSON-RPC 2.0 server exposing any {@link Agent},
+ * {@link SessionManager}, or custom {@link AcpSessionFactory} to ACP-compatible IDEs (Zed,
+ * JetBrains, etc.) over NDJSON stdio or custom streams.
+ */
+public final class AcpServer {
+
+    private final String name;
+    private final String version;
+    private final String title;
+    private final SessionManager sessionManager;
+    private final AcpSessionFactory sessionFactory;
+    private final ModelRegistry modelRegistry;
+    private final boolean loadSessionSupported;
+    private final boolean exposeThinkingLevels;
+    private final Function<Approval.Handler, Approval> approvalPolicy;
+
+    private AcpServer(Builder b) {
+        this.name = b.name;
+        this.version = b.version;
+        this.title = b.title;
+        this.sessionManager = b.sessionManager;
+        this.sessionFactory = b.sessionFactory;
+        this.modelRegistry = b.modelRegistry;
+        this.loadSessionSupported = b.loadSessionSupported;
+        this.exposeThinkingLevels = b.exposeThinkingLevels;
+        this.approvalPolicy = b.approvalPolicy;
+    }
+
+    public static AcpServer of(Agent agent) {
+        return builder(agent).build();
+    }
+
+    public static AcpServer of(SessionManager sessionManager) {
+        return builder(sessionManager).build();
+    }
+
+    public static Builder builder(Agent agent) {
+        Objects.requireNonNull(agent, "agent");
+        return new Builder(null, ctx -> agent.newSession(), false);
+    }
+
+    public static Builder builder(SessionManager sessionManager) {
+        Objects.requireNonNull(sessionManager, "sessionManager");
+        return new Builder(sessionManager, null, true);
+    }
+
+    public static Builder builder(AcpSessionFactory sessionFactory) {
+        Objects.requireNonNull(sessionFactory, "sessionFactory");
+        return new Builder(null, sessionFactory, true);
+    }
+
+    /**
+     * Serves ACP v1 over standard input/output file descriptors until EOF. Uses raw OS
+     * {@link FileDescriptor#in} and {@link FileDescriptor#out} so protocol frames remain isolated
+     * from {@code System.out} redirection.
+     */
+    public void serveStdio() throws IOException {
+        serve(new FileInputStream(FileDescriptor.in), new FileOutputStream(FileDescriptor.out));
+    }
+
+    /** Serves ACP v1 over arbitrary NDJSON streams (ideal for custom transports and tests). */
+    public void serve(InputStream in, OutputStream out) throws IOException {
+        try (Connection connection = new Connection(this, in, out)) {
+            connection.run();
+        }
+    }
+
+    public static final class Builder {
+        private final SessionManager sessionManager;
+        private final AcpSessionFactory sessionFactory;
+        private String name = "ji-agent";
+        private String version = defaultVersion();
+        private String title = "ji-agent";
+        private ModelRegistry modelRegistry;
+        private boolean loadSessionSupported;
+        private boolean exposeThinkingLevels = true;
+        private Function<Approval.Handler, Approval> approvalPolicy;
+
+        private Builder(SessionManager sessionManager, AcpSessionFactory sessionFactory, boolean loadSessionSupported) {
+            this.sessionManager = sessionManager;
+            this.sessionFactory = sessionFactory;
+            this.loadSessionSupported = loadSessionSupported;
+        }
+
+        public Builder name(String name) {
+            this.name = Objects.requireNonNull(name, "name");
+            return this;
+        }
+
+        public Builder version(String version) {
+            this.version = Objects.requireNonNull(version, "version");
+            return this;
+        }
+
+        public Builder title(String title) {
+            this.title = title;
+            return this;
+        }
+
+        public Builder modelRegistry(ModelRegistry modelRegistry) {
+            this.modelRegistry = modelRegistry;
+            return this;
+        }
+
+        public Builder loadSessionSupported(boolean supported) {
+            this.loadSessionSupported = supported;
+            return this;
+        }
+
+        public Builder exposeThinkingLevels(boolean expose) {
+            this.exposeThinkingLevels = expose;
+            return this;
+        }
+
+        /**
+         * Attaches an ACP {@code session/request_permission}-backed {@link Approval} interceptor to
+         * every prompt turn (e.g. {@code handler -> Approval.builder(handler).forDestructive().build()}).
+         */
+        public Builder approval(Function<Approval.Handler, Approval> approvalPolicy) {
+            this.approvalPolicy = approvalPolicy;
+            return this;
+        }
+
+        public AcpServer build() {
+            return new AcpServer(this);
+        }
+
+        public void serveStdio() throws IOException {
+            build().serveStdio();
+        }
+
+        public void serve(InputStream in, OutputStream out) throws IOException {
+            build().serve(in, out);
+        }
+
+        private static String defaultVersion() {
+            Package pkg = AcpServer.class.getPackage();
+            String v = pkg != null ? pkg.getImplementationVersion() : null;
+            return (v == null || v.isBlank()) ? "0.2.0" : v;
+        }
+    }
+
+    private static final class Connection implements AutoCloseable {
+        private record ManagedSession(
+                AgentSession session, AgentSession.Subscription stateSub, AtomicBoolean promptInFlight) {}
+
+        private final AcpServer server;
+        private final AcpRpc rpc;
+        private final AcpClient client;
+        private final Approval approvalInterceptor;
+        private final ConcurrentHashMap<String, ManagedSession> sessions = new ConcurrentHashMap<>();
+        private final AtomicBoolean initialized = new AtomicBoolean();
+
+        Connection(AcpServer server, InputStream in, OutputStream out) {
+            this.server = server;
+            this.rpc = new AcpRpc(in, out);
+            this.client = new AcpClient(rpc);
+            this.approvalInterceptor =
+                    server.approvalPolicy != null ? server.approvalPolicy.apply(client.approvalHandler()) : null;
+        }
+
+        void run() throws IOException {
+            rpc.serveLoop(this::handleRequest, this::handleNotification);
+        }
+
+        private Object handleRequest(String method, Map<String, Object> params) {
+            if ("initialize".equals(method)) {
+                return handleInitialize(params);
+            }
+            if (!initialized.get()) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_REQUEST, "ACP connection is not initialized");
+            }
+            return switch (method) {
+                case "session/new" -> handleSessionNew(params);
+                case "session/load" -> handleSessionLoad(params);
+                case "session/list" -> handleSessionList(params);
+                case "session/close" -> handleSessionClose(params);
+                case "session/delete" -> handleSessionDelete(params);
+                case "session/prompt" -> handleSessionPrompt(params);
+                case "session/set_config_option" -> handleSetConfigOption(params);
+                default -> throw new AcpRpc.RpcException(AcpRpc.ERR_METHOD_NOT_FOUND, "Unknown method: " + method);
+            };
+        }
+
+        private void handleNotification(String method, Map<String, Object> params) {
+            if ("session/cancel".equals(method)) {
+                String sessionId = AcpCodec.str(params.get("sessionId"));
+                ManagedSession managed = sessionId != null ? sessions.get(sessionId) : null;
+                if (managed != null) managed.session().abort();
+            }
+        }
+
+        private Map<String, Object> handleInitialize(Map<String, Object> params) {
+            if (!(params.get("protocolVersion") instanceof Number)) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "protocolVersion must be an integer");
+            }
+            Map<String, Object> rawClientCaps =
+                    params.get("clientCapabilities") instanceof Map<?, ?> m ? AcpRpc.toStringKeyMap(m) : Map.of();
+            Map<String, Object> rawClientInfo =
+                    params.get("clientInfo") instanceof Map<?, ?> m ? AcpRpc.toStringKeyMap(m) : Map.of();
+            client.updateInitialized(
+                    AcpCodec.decodeClientCapabilities(rawClientCaps), AcpCodec.decodeClientInfo(rawClientInfo));
+            initialized.set(true);
+
+            Map<String, Object> promptCaps = new LinkedHashMap<>();
+            promptCaps.put("image", true);
+            promptCaps.put("audio", false);
+            promptCaps.put("embeddedContext", true);
+
+            Map<String, Object> mcpCaps = new LinkedHashMap<>();
+            mcpCaps.put("http", false);
+            mcpCaps.put("sse", false);
+
+            Map<String, Object> sessionCaps = new LinkedHashMap<>();
+            sessionCaps.put("close", Map.of());
+            if (server.sessionManager != null) {
+                sessionCaps.put("list", Map.of());
+                sessionCaps.put("delete", Map.of());
+            }
+
+            Map<String, Object> agentCaps = new LinkedHashMap<>();
+            agentCaps.put("loadSession", server.loadSessionSupported);
+            agentCaps.put("promptCapabilities", promptCaps);
+            agentCaps.put("mcpCapabilities", mcpCaps);
+            agentCaps.put("sessionCapabilities", sessionCaps);
+
+            Map<String, Object> agentInfo = new LinkedHashMap<>();
+            agentInfo.put("name", server.name);
+            agentInfo.put("version", server.version);
+            if (server.title != null) agentInfo.put("title", server.title);
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("protocolVersion", AcpCodec.PROTOCOL_VERSION);
+            response.put("agentCapabilities", agentCaps);
+            response.put("agentInfo", agentInfo);
+            response.put("authMethods", List.of());
+            return response;
+        }
+
+        private Map<String, Object> handleSessionNew(Map<String, Object> params) {
+            String cwd = requireString(params, "cwd");
+            List<String> additionalDirs = AcpCodec.decodeStringList(params.get("additionalDirectories"));
+            List<AcpClient.McpServerSpec> mcpServers = AcpCodec.decodeMcpServers(params.get("mcpServers"));
+
+            AgentSession session;
+            if (server.sessionManager != null) {
+                session = server.sessionManager.open();
+            } else {
+                session = server.sessionFactory.open(
+                        new AcpSessionFactory.Context(null, cwd, additionalDirs, mcpServers, client));
+                if (session == null) {
+                    throw new AcpRpc.RpcException(AcpRpc.ERR_INTERNAL, "Session factory returned null");
+                }
+            }
+            registerSession(session);
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("sessionId", session.id());
+            List<Map<String, Object>> configOptions =
+                    AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
+            if (!configOptions.isEmpty()) response.put("configOptions", configOptions);
+            return response;
+        }
+
+        private Map<String, Object> handleSessionLoad(Map<String, Object> params) {
+            if (!server.loadSessionSupported) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_METHOD_NOT_FOUND, "session/load is not supported");
+            }
+            String sessionId = requireString(params, "sessionId");
+            String cwd = requireString(params, "cwd");
+            List<String> additionalDirs = AcpCodec.decodeStringList(params.get("additionalDirectories"));
+            List<AcpClient.McpServerSpec> mcpServers = AcpCodec.decodeMcpServers(params.get("mcpServers"));
+
+            AgentSession session;
+            ManagedSession existing = sessions.get(sessionId);
+            if (existing != null) {
+                session = existing.session();
+            } else if (server.sessionManager != null) {
+                boolean exists = server.sessionManager
+                                .store()
+                                .loadHeader(sessionId)
+                                .isPresent()
+                        || !server.sessionManager.store().load(sessionId).isEmpty();
+                if (!exists) {
+                    throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+                }
+                session = server.sessionManager.open(sessionId);
+                registerSession(session);
+            } else {
+                session = server.sessionFactory.open(
+                        new AcpSessionFactory.Context(sessionId, cwd, additionalDirs, mcpServers, client));
+                if (session == null) {
+                    throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+                }
+                registerSession(session);
+            }
+
+            // Per ACP v1 spec, replay persisted history via session/update BEFORE returning LoadSessionResponse.
+            AcpCodec.replayHistory(session.messages(), session.agent(), update -> sendUpdate(sessionId, update));
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            List<Map<String, Object>> configOptions =
+                    AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
+            if (!configOptions.isEmpty()) response.put("configOptions", configOptions);
+            return response;
+        }
+
+        private Map<String, Object> handleSessionList(Map<String, Object> params) {
+            if (server.sessionManager == null) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_METHOD_NOT_FOUND, "session/list is not supported");
+            }
+            String filterCwd = AcpCodec.str(params.get("cwd"));
+            List<Map<String, Object>> list = new ArrayList<>();
+            for (String id : server.sessionManager.listIds()) {
+                Optional<SessionHeader> header = server.sessionManager.header(id);
+                String cwd = header.map(SessionHeader::cwd).orElse("");
+                if (filterCwd != null && !filterCwd.isBlank() && !filterCwd.equals(cwd)) continue;
+                Map<String, Object> info = new LinkedHashMap<>();
+                info.put("sessionId", id);
+                info.put("cwd", cwd);
+                server.sessionManager.sessionName(id).ifPresent(name -> info.put("title", name));
+                header.map(SessionHeader::timestamp).map(Instant::toString).ifPresent(ts -> info.put("updatedAt", ts));
+                list.add(info);
+            }
+            return Map.of("sessions", list);
+        }
+
+        private Map<String, Object> handleSessionClose(Map<String, Object> params) {
+            String sessionId = requireString(params, "sessionId");
+            ManagedSession removed = sessions.remove(sessionId);
+            if (removed == null) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+            }
+            closeManaged(sessionId, removed);
+            return Map.of();
+        }
+
+        private Map<String, Object> handleSessionDelete(Map<String, Object> params) {
+            if (server.sessionManager == null) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_METHOD_NOT_FOUND, "session/delete is not supported");
+            }
+            String sessionId = requireString(params, "sessionId");
+            ManagedSession removed = sessions.remove(sessionId);
+            if (removed != null) {
+                removed.stateSub().close();
+                client.clearSession(sessionId);
+            }
+            server.sessionManager.delete(sessionId);
+            return Map.of();
+        }
+
+        private Map<String, Object> handleSessionPrompt(Map<String, Object> params) {
+            String sessionId = requireString(params, "sessionId");
+            ManagedSession managed = sessions.get(sessionId);
+            if (managed == null) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+            }
+            if (!(params.get("prompt") instanceof List<?> rawPrompt)) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "prompt must be an array");
+            }
+            List<Content> content = AcpCodec.decodePromptBlocks(rawPrompt);
+            if (content.isEmpty()) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "prompt contains no supported content blocks");
+            }
+            if (!managed.promptInFlight().compareAndSet(false, true)) {
+                throw new AcpRpc.RpcException(
+                        AcpRpc.ERR_INVALID_REQUEST, "Another prompt is already in flight for session: " + sessionId);
+            }
+
+            AgentSession session = managed.session();
+            try (CancellationToken turnCancel = new CancellationToken()) {
+                AgentStream stream = session.stream(List.of(Message.user(content)))
+                        .withCancellation(turnCancel)
+                        .onEvent(event -> {
+                            Map<String, Object> update = AcpCodec.encodeEventUpdate(event, session.agent());
+                            if (update != null) sendUpdate(sessionId, update);
+                        });
+                if (approvalInterceptor != null) {
+                    stream.withInterceptor(approvalInterceptor);
+                }
+
+                AgentResponse response = stream.complete();
+                int contextWindow = session.model().info().contextWindow();
+                if (response.usage().totalTokens() > 0 && contextWindow > 0) {
+                    sendUpdate(sessionId, AcpCodec.usageUpdate(response.usage().totalTokens(), contextWindow));
+                }
+                if (turnCancel.isCancelled() || response.stopReason() == StopReason.ABORTED) {
+                    return Map.of("stopReason", "cancelled");
+                }
+                if (response.stopReason() == StopReason.ERROR) {
+                    throw new AcpRpc.RpcException(
+                            AcpRpc.ERR_INTERNAL, response.errorMessage().orElse("Model execution failed"));
+                }
+                return Map.of("stopReason", AcpCodec.encodeStopReason(response.stopReason()));
+            } catch (JiException e) {
+                if (e.code() == JiException.Code.ABORTED) {
+                    return Map.of("stopReason", "cancelled");
+                }
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INTERNAL, e.getMessage());
+            } finally {
+                managed.promptInFlight().set(false);
+            }
+        }
+
+        private Map<String, Object> handleSetConfigOption(Map<String, Object> params) {
+            String sessionId = requireString(params, "sessionId");
+            String configId = requireString(params, "configId");
+            String value = requireString(params, "value");
+            ManagedSession managed = sessions.get(sessionId);
+            if (managed == null) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+            }
+
+            AgentSession session = managed.session();
+            switch (configId) {
+                case AcpCodec.CONFIG_MODEL -> {
+                    if (server.modelRegistry == null) {
+                        throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "Model switching is not configured");
+                    }
+                    ChatModel target = server.modelRegistry
+                            .find(value)
+                            .orElseThrow(() ->
+                                    new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "Unknown model: " + value));
+                    session.setModel(target);
+                }
+                case AcpCodec.CONFIG_THOUGHT_LEVEL -> {
+                    if (!server.exposeThinkingLevels) {
+                        throw new AcpRpc.RpcException(
+                                AcpRpc.ERR_INVALID_PARAMS, "Thinking level switching is not enabled");
+                    }
+                    try {
+                        session.setThinkingLevel(ThinkingLevel.from(value));
+                    } catch (IllegalArgumentException e) {
+                        throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, e.getMessage());
+                    }
+                }
+                default -> throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "Unknown configId: " + configId);
+            }
+
+            List<Map<String, Object>> configOptions =
+                    AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
+            return Map.of("configOptions", configOptions);
+        }
+
+        private void registerSession(AgentSession session) {
+            String id = session.id();
+            AgentSession.Subscription stateSub = session.onStateChange((prev, curr) -> {
+                if (!Objects.equals(prev.model(), curr.model()) || prev.thinkingLevel() != curr.thinkingLevel()) {
+                    List<Map<String, Object>> opts =
+                            AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
+                    if (!opts.isEmpty()) sendUpdate(id, AcpCodec.configOptionUpdate(opts));
+                }
+            });
+            ManagedSession prev = sessions.put(id, new ManagedSession(session, stateSub, new AtomicBoolean()));
+            if (prev != null) prev.stateSub().close();
+        }
+
+        private void closeManaged(String sessionId, ManagedSession managed) {
+            managed.stateSub().close();
+            client.clearSession(sessionId);
+            managed.session().close();
+        }
+
+        private void sendUpdate(String sessionId, Map<String, Object> update) {
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("sessionId", sessionId);
+            params.put("update", update);
+            rpc.sendNotification("session/update", params);
+        }
+
+        private static String requireString(Map<String, Object> params, String key) {
+            String v = AcpCodec.str(params.get(key));
+            if (v == null || v.isBlank()) {
+                throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "Missing required string parameter: " + key);
+            }
+            return v;
+        }
+
+        @Override
+        public void close() {
+            sessions.forEach(this::closeManaged);
+            sessions.clear();
+            rpc.close();
+        }
+    }
+}

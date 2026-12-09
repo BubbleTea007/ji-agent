@@ -37,6 +37,7 @@
 | **BOM** | `io.github.bubbletea007:ji-bom` | 独立无父依赖的物料清单，统一对齐所有 `ji-*` 模块版本 |
 | **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI Chat/Responses 与 Anthropic HTTP/2 SSE `ChatModel`、`Models`、`ProviderHook`、`ModelRegistry`、`Agent`、`AgentSession`、`@Tool`、结构化输出、`AgentInterceptor`、`Approval`、`SignalBus`、`SessionManager`、`Compactor` |
 | **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（`StandardTools` 沙箱化文件/命令工具、`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
+| **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
 | **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean、`ModelRegistry`、`Workspace`、`SessionManager`、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
 
 ---
@@ -71,6 +72,12 @@
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- 可选：Agent Client Protocol（ACP v1）IDE stdio 服务端 -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-acp</artifactId>
   </dependency>
 
   <!-- 可选：Spring Boot 4 自动装配 Starter -->
@@ -183,7 +190,7 @@ ji:
 
 * **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** —— 涵盖依赖选型、多模型接入、工具与结构化输出、四阶段拦截器、人机审批、树形会话与无损压缩、工作区安全沙箱、MCP 集成、Spring Boot 4 完整配置与生产检查清单。
 * **[Complete Integration Guide (English)](docs/integration-guide.md)** —— Complete English integration manual.
-* **可运行示例**：[`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples)（`MinimalAgentExample`、`DeepSeekDialectExample`）。
+* **可运行示例**：[`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples)（`MinimalAgentExample`、`DeepSeekDialectExample`、`AcpStdioExample`）。
 
 ---
 

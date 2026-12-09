@@ -37,6 +37,7 @@
 | **BOM** | `io.github.bubbletea007:ji-bom` | Standalone Bill of Materials aligning all `ji-*` versions |
 | **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): OpenAI Chat/Responses & Anthropic HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
+| **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
 | **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans, `ModelRegistry`, `Workspace`, `SessionManager`, event listeners, and proxy-safe `@Tool` discovery |
 
 ---
@@ -71,6 +72,12 @@
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- Optional: Agent Client Protocol (ACP v1) IDE stdio server -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-acp</artifactId>
   </dependency>
 
   <!-- Optional: Spring Boot 4 auto-configuration -->
@@ -183,7 +190,7 @@ ji:
 
 * **[Complete Integration Guide (English)](docs/integration-guide.md)** — Models, tools, structured outputs, interceptors, HITL approvals, append-only session tree, compaction, workspace sandboxing, MCP, Spring Boot 4, and production checklist.
 * **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** — 从零到生产的完整中文接入指南。
-* **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `DeepSeekDialectExample`).
+* **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `DeepSeekDialectExample`, `AcpStdioExample`).
 
 ---
 

@@ -494,6 +494,28 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
+### 8.4 Agent Client Protocol (ACP v1) Server (`ji-acp`)
+
+Add the optional `io.github.bubbletea007:ji-acp` module (zero extra runtime dependencies beyond `ji-agent-core`) to expose any `Agent`, `SessionManager`, or custom `AcpSessionFactory` over NDJSON JSON-RPC 2.0 stdio to ACP-compatible IDEs (JetBrains IntelliJ IDEA, Zed, etc.):
+
+```java
+AcpServer.builder(sessionManager)
+        .name("ji-agent")
+        .modelRegistry(registry)
+        .approval(handler -> Approval.builder(handler).forDestructive().build())
+        .serveStdio();
+```
+
+Supported ACP v1 methods and mappings:
+* `initialize`: negotiates `protocolVersion: 1`, advertises `promptCapabilities` (`image`, `embeddedContext`), `loadSession`, and `sessionCapabilities` (`close`, plus `list` and `delete` when backed by `SessionManager`).
+* `session/new`, `session/load` (with history replay via `session/update`), `session/list`, `session/close`, `session/delete`.
+* `session/prompt` & `session/cancel`: decodes `text`/`image`/`resource`/`resource_link` prompt blocks, streams `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and `usage_update`, and aborts cleanly on `session/cancel`.
+* `session/set_config_option`: dynamically switches `model` (via `ModelRegistry`) and `thought_level` (via `ThinkingLevel`), emitting `config_option_update` on state changes.
+* `session/request_permission`: exposed via `AcpClient.approvalHandler()` (or `AcpServer.Builder.approval(...)`) with per-session caching for `allow_always` / `reject_always`.
+* `fs/read_text_file` & `fs/write_text_file`: available on `AcpClient` when the client advertises `fs.readTextFile` / `fs.writeTextFile`.
+
+See [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/AcpStdioExample.java) for a complete runnable stdio server and IDE `acp.json` snippet.
+
 ---
 
 ## 9. Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)

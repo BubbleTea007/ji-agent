@@ -41,5 +41,9 @@
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-agent</artifactId>
     </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-acp</artifactId>
+    </dependency>
   </dependencies>
 </project>

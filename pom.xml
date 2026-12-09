@@ -47,6 +47,7 @@
     <module>ji-bom</module>
     <module>ji-agent-core</module>
     <module>ji-agent</module>
+    <module>ji-acp</module>
     <module>ji-spring-boot-starter</module>
     <module>examples</module>
     <module>arch-tests</module>
@@ -96,6 +97,11 @@
       <dependency>
         <groupId>io.github.bubbletea007</groupId>
         <artifactId>ji-agent</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.bubbletea007</groupId>
+        <artifactId>ji-acp</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
