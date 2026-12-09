@@ -1,17 +1,23 @@
 package io.github.bubbletea007.ji.mcp;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
+
+import com.sun.net.httpserver.HttpServer;
 
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.Schema;
@@ -110,5 +116,119 @@ class JiMcpTest {
                 .contains("remaining output truncated")
                 .doesNotContain("B".repeat(50));
         assertThat(res.detailsAs(LogStats.class)).contains(new LogStats(806, "ok"));
+    }
+
+    @Test
+    void statelessMcp20260728WorksDirectlyAndViaAutoFallback() throws Exception {
+        AtomicInteger initHits = new AtomicInteger();
+        AtomicInteger discoverHits = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/mcp", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            String auth = ex.getRequestHeaders().getFirst("Authorization");
+            int status = 200;
+            String respJson;
+            if ("initialize".equals(method)) {
+                initHits.incrementAndGet();
+                status = 400;
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "error",
+                        Map.of("code", -32601, "message", "Stateless server rejects initialize")));
+            } else if ("server/discover".equals(method)) {
+                discoverHits.incrementAndGet();
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "protocolVersions", List.of("2026-07-28"),
+                                "serverInfo", Map.of("name", "mock-stateless", "version", "1.0.0"),
+                                "capabilities", Map.of("tools", Map.of()))));
+            } else if ("tools/list".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "tools",
+                                List.of(Map.of(
+                                        "name",
+                                        "ping",
+                                        "description",
+                                        "Ping stateless MCP",
+                                        "inputSchema",
+                                        Map.of("type", "object", "properties", Map.of("msg", Map.of("type", "string"))),
+                                        "annotations",
+                                        Map.of("readOnlyHint", true))))));
+            } else if ("tools/call".equals(method)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> params = (Map<String, Object>) req.get("params");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> args = (Map<String, Object>) params.get("arguments");
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "content",
+                                List.of(Map.of("type", "text", "text", "pong:" + args.get("msg") + ":" + auth)),
+                                "isError",
+                                false)));
+            } else {
+                respJson = JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            }
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.getResponseHeaders().set("MCP-Protocol-Version", "2026-07-28");
+            ex.sendResponseHeaders(status, bytes.length);
+            try (var os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        try {
+            // 1. Explicit STATELESS skips initialize completely and sends bearer header
+            try (McpConnection direct =
+                    McpConnection.connect(McpConnection.ServerConfig.Http.withBearerToken("direct", url, () -> "tok-1")
+                            .stateless())) {
+                assertThat(initHits.get()).isEqualTo(0);
+                assertThat(discoverHits.get()).isEqualTo(1);
+                List<McpConnection.ToolDef> tools = direct.listTools();
+                assertThat(tools).singleElement().satisfies(t -> {
+                    assertThat(t.name()).isEqualTo("ping");
+                    assertThat(t.annotations().readOnly()).isTrue();
+                });
+                McpConnection.CallResult res =
+                        direct.callTool("ping", Map.of("msg", "hello"), CancellationToken.none());
+                assertThat(res.isError()).isFalse();
+                assertThat(((Content.Text) res.content().getFirst()).text()).isEqualTo("pong:hello:Bearer tok-1");
+            }
+
+            // 2. AUTO tries initialize first, then falls back seamlessly to stateless 2026-07-28
+            try (McpConnection auto = McpConnection.connect(McpConnection.ServerConfig.Http.of("auto", url))) {
+                assertThat(initHits.get()).isGreaterThanOrEqualTo(1);
+                assertThat(discoverHits.get()).isEqualTo(2);
+                McpConnection.CallResult res =
+                        auto.callTool("ping", Map.of("msg", "fallback"), CancellationToken.none());
+                assertThat(((Content.Text) res.content().getFirst()).text()).isEqualTo("pong:fallback:null");
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 }

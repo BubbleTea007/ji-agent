@@ -24,7 +24,7 @@
 ## 1. 环境要求与模块选型
 
 * **JDK**：Java 21+
-* **Spring Boot**（仅使用 Starter 时）：Spring Boot 4.x（当前对齐 `4.1.2`）
+* **Spring Boot**（仅使用 Starter 时）：Spring Boot 4.x（当前对齐 `4.2.0`）
 
 | 接入场景 | 需要引入的模块 |
 |---|---|
@@ -44,22 +44,13 @@
 
 ## 2. Maven 依赖引入
 
-制品发布在 GitHub Packages（需在 `~/.m2/settings.xml` 中配置 `<id>github</id>` 与具备 `read:packages` 权限的 GitHub Token）：
-
 ```xml
-<repositories>
-  <repository>
-    <id>github</id>
-    <url>https://maven.pkg.github.com/BubbleTea007/ji-agent</url>
-  </repository>
-</repositories>
-
 <dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.1.0</version>
+      <version>0.1.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -83,7 +74,7 @@
   <dependency>
     <groupId>io.modelcontextprotocol.sdk</groupId>
     <artifactId>mcp</artifactId>
-    <version>2.1.0</version>
+    <version>2.2.0</version>
   </dependency>
 
   <!-- 可选：Spring Boot 4 自动装配 -->
@@ -486,12 +477,13 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
-需在项目中显式引入 `io.modelcontextprotocol.sdk:mcp` 依赖。支持 Stdio 与 Streamable HTTP 两种传输方式，自动处理 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`、对含非法入参名（如 `$vectorSearch`）的工具自动降级为 `Exposure.DEFERRED` 避免触发模型 400 拒绝，并对超长输出执行总量截断保护（默认 20,000 字符）：
+需在项目中显式引入 `io.modelcontextprotocol.sdk:mcp` 依赖。支持 Stdio 与 Streamable HTTP 两种传输方式，支持传统有状态协议与无状态 `2026-07-28` 协议（`Protocol.AUTO` 自动回退协商，或 `.stateless()` 直连 `server/discover`），自动处理 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`、对含非法入参名（如 `$vectorSearch`）的工具自动降级为 `Exposure.DEFERRED` 避免触发模型 400 拒绝，并对超长输出执行总量截断保护（默认 20,000 字符）：
 
 ```java
 try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
-                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token))
+                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
+                        .stateless()) // 可选：直连无状态 MCP 2026-07-28（默认 AUTO 自动协商）
         .prefixToolNames(true)
         .withMaxOutputChars(20_000)) {
 

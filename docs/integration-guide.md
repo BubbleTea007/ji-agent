@@ -24,7 +24,7 @@
 ## 1. Requirements & Module Selection
 
 * **JDK**: Java 21+
-* **Spring Boot** (only when using the starter): Spring Boot 4.x (aligned to `4.1.2`)
+* **Spring Boot** (only when using the starter): Spring Boot 4.x (aligned to `4.2.0`)
 
 | Use Case | Module(s) to Add |
 |---|---|
@@ -44,22 +44,13 @@ Strict cycle-free package layering (enforced by ArchUnit):
 
 ## 2. Maven Dependencies
 
-Artifacts are published to GitHub Packages (configure `<id>github</id>` with a `read:packages` GitHub token in `~/.m2/settings.xml`):
-
 ```xml
-<repositories>
-  <repository>
-    <id>github</id>
-    <url>https://maven.pkg.github.com/BubbleTea007/ji-agent</url>
-  </repository>
-</repositories>
-
 <dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.1.0</version>
+      <version>0.1.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -83,7 +74,7 @@ Artifacts are published to GitHub Packages (configure `<id>github</id>` with a `
   <dependency>
     <groupId>io.modelcontextprotocol.sdk</groupId>
     <artifactId>mcp</artifactId>
-    <version>2.1.0</version>
+    <version>2.2.0</version>
   </dependency>
 
   <!-- Optional: Spring Boot 4 auto-configuration -->
@@ -486,12 +477,13 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
-Requires adding `io.modelcontextprotocol.sdk:mcp` to your application dependencies. Supports Stdio and Streamable HTTP transports, automatic `listTools` pagination, `ToolAnnotations` propagation, automatic demotion to `Exposure.DEFERRED` for tools with provider-hostile parameter names (e.g. `$vectorSearch`), and cumulative output truncation (default 20,000 chars):
+Requires adding `io.modelcontextprotocol.sdk:mcp` to your application dependencies. Supports Stdio and Streamable HTTP transports across both session-based and stateless `2026-07-28` protocols (`Protocol.AUTO` automatic fallback, or `.stateless()` direct `server/discover`), automatic `listTools` pagination, `ToolAnnotations` propagation, automatic demotion to `Exposure.DEFERRED` for tools with provider-hostile parameter names (e.g. `$vectorSearch`), and cumulative output truncation (default 20,000 chars):
 
 ```java
 try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
-                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token))
+                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
+                        .stateless()) // optional: direct stateless MCP 2026-07-28 (default AUTO negotiates)
         .prefixToolNames(true)
         .withMaxOutputChars(20_000)) {
 

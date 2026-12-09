@@ -19,6 +19,16 @@ import io.github.bubbletea007.ji.core.AgentTool;
  */
 public interface McpConnection extends AutoCloseable {
 
+    /** MCP wire protocol selection. */
+    enum Protocol {
+        /** Try standard {@code initialize} first; fall back to stateless {@code 2026-07-28} if rejected. */
+        AUTO,
+        /** Standard session-based MCP ({@code initialize} handshake: 2025-11-25 and earlier). */
+        SESSION,
+        /** Stateless MCP {@code 2026-07-28} ({@code server/discover}, zero handshake). */
+        STATELESS
+    }
+
     sealed interface ServerConfig permits ServerConfig.Stdio, ServerConfig.Http {
         Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
 
@@ -26,7 +36,15 @@ public interface McpConnection extends AutoCloseable {
 
         Duration timeout();
 
-        record Stdio(String name, String command, List<String> args, Map<String, String> env, Duration timeout)
+        Protocol protocol();
+
+        record Stdio(
+                String name,
+                String command,
+                List<String> args,
+                Map<String, String> env,
+                Duration timeout,
+                Protocol protocol)
                 implements ServerConfig {
             public Stdio {
                 Objects.requireNonNull(name, "name");
@@ -34,10 +52,23 @@ public interface McpConnection extends AutoCloseable {
                 args = args == null ? List.of() : List.copyOf(args);
                 env = env == null ? Map.of() : Map.copyOf(env);
                 timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+                protocol = protocol == null ? Protocol.AUTO : protocol;
+            }
+
+            public Stdio(String name, String command, List<String> args, Map<String, String> env, Duration timeout) {
+                this(name, command, args, env, timeout, Protocol.AUTO);
             }
 
             public static Stdio of(String name, String command, String... args) {
-                return new Stdio(name, command, List.of(args), Map.of(), DEFAULT_TIMEOUT);
+                return new Stdio(name, command, List.of(args), Map.of(), DEFAULT_TIMEOUT, Protocol.AUTO);
+            }
+
+            public Stdio withProtocol(Protocol protocol) {
+                return new Stdio(name, command, args, env, timeout, protocol);
+            }
+
+            public Stdio stateless() {
+                return withProtocol(Protocol.STATELESS);
             }
         }
 
@@ -46,17 +77,28 @@ public interface McpConnection extends AutoCloseable {
                 String url,
                 Map<String, String> headers,
                 Supplier<Map<String, String>> headerSupplier,
-                Duration timeout)
+                Duration timeout,
+                Protocol protocol)
                 implements ServerConfig {
             public Http {
                 Objects.requireNonNull(name, "name");
                 Objects.requireNonNull(url, "url");
                 headers = headers == null ? Map.of() : Map.copyOf(headers);
                 timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+                protocol = protocol == null ? Protocol.AUTO : protocol;
+            }
+
+            public Http(
+                    String name,
+                    String url,
+                    Map<String, String> headers,
+                    Supplier<Map<String, String>> headerSupplier,
+                    Duration timeout) {
+                this(name, url, headers, headerSupplier, timeout, Protocol.AUTO);
             }
 
             public static Http of(String name, String url) {
-                return new Http(name, url, Map.of(), null, DEFAULT_TIMEOUT);
+                return new Http(name, url, Map.of(), null, DEFAULT_TIMEOUT, Protocol.AUTO);
             }
 
             public static Http withBearerToken(String name, String url, Supplier<String> tokenSupplier) {
@@ -69,7 +111,16 @@ public interface McpConnection extends AutoCloseable {
                             String t = tokenSupplier.get();
                             return t == null || t.isBlank() ? Map.of() : Map.of("Authorization", "Bearer " + t);
                         },
-                        DEFAULT_TIMEOUT);
+                        DEFAULT_TIMEOUT,
+                        Protocol.AUTO);
+            }
+
+            public Http withProtocol(Protocol protocol) {
+                return new Http(name, url, headers, headerSupplier, timeout, protocol);
+            }
+
+            public Http stateless() {
+                return withProtocol(Protocol.STATELESS);
             }
         }
     }

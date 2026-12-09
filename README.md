@@ -47,22 +47,13 @@
 
 ### Maven
 
-Add the GitHub Packages repository (requires a GitHub token with `read:packages` in `~/.m2/settings.xml` under `<id>github</id>`):
-
 ```xml
-<repositories>
-  <repository>
-    <id>github</id>
-    <url>https://maven.pkg.github.com/BubbleTea007/ji-agent</url>
-  </repository>
-</repositories>
-
 <dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.1.0</version>
+      <version>0.1.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
