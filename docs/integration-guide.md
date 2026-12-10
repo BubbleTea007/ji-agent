@@ -15,7 +15,7 @@
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
 7. [Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-tree--compaction-agentsession--jisession)
-8. [Sandboxed Workspace Tools, MCP & ACP Integration (`ji-agent` & `ji-acp`)](#8-sandboxed-workspace-tools-mcp--acp-integration-ji-agent--ji-acp)
+8. [Sandboxed Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)](#8-sandboxed-workspace-tools-mcp-acp--eval-ji-agent-ji-acp-ji-eval)
 9. [Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)](#9-spring-boot-4-auto-configuration-ji-spring-boot-starter)
 10. [Error Codes (`JiException`) & Enforced Architecture Boundaries](#10-error-codes-jiexception--enforced-architecture-boundaries)
 
@@ -32,14 +32,16 @@
 | Sandboxed workspace tools (`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`), `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
 | Connecting to MCP servers | `ji-agent` + `io.modelcontextprotocol.sdk:mcp` (marked `<optional>true</optional>` in `ji-agent`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
+| Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |
 | Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (optionally add `ji-agent` for `Workspace`, `JsonlSessionStore`, and declarative `McpPlugin`) |
 
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
-* `ji.core`: immutable `Agent`, `AgentSession`, `AgentTool`, `AgentInterceptor`, `Approval`, `SignalBus`.
+* `ji.core`: immutable `Agent`, `AgentSession`, `Handoff`, `AgentTool`, `AgentInterceptor`, `Approval`, `SignalBus`.
 * `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionHook`, `Compactor`.
 * `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
+* `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `RecordingChatModel`, `Grader`, `Eval`).
 * `ji.spring`: Spring Boot 4 auto-configuration and `@ConfigurationProperties`.
 
 ---
@@ -52,7 +54,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.2.0</version>
+      <version>0.3.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -83,6 +85,13 @@ Strict cycle-free package layering (enforced by ArchUnit):
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-acp</artifactId>
+  </dependency>
+
+  <!-- Optional: agent testing, VCR JSONL replay & CI evaluation suites -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-eval</artifactId>
+    <scope>test</scope>
   </dependency>
 
   <!-- Optional: Spring Boot 4 auto-configuration -->
@@ -232,9 +241,9 @@ AgentTool<CalcInput> addTool = AgentTool.of(
   * `HIDDEN`: neither declared nor callable.
 * **Nested calls**: `ctx.callTool("other_tool", Map.of(...))` routes through argument validation, interceptors, and events (max nesting depth 16), tagging events with `parentToolCallId`.
 
-### 4.3 Subagent Composition (`agent.asTool(...)`)
+### 4.3 Multi-Agent Composition: Subagents (`agent.asTool`) & Peer Handoffs (`Handoff`)
 
-Any `Agent` can be exposed as an `AgentTool` on another `Agent`, propagating `CancellationToken`, `parentToolCallId`, and rolling up `Usage`:
+1. **Subagent delegation (`agent.asTool(...)`)**: exposes any `Agent` as an isolated `AgentTool` on another `Agent`, propagating `CancellationToken`, `parentToolCallId`, and rolling up `Usage`:
 
 ```java
 Agent researcher = Agent.builder(fastModel)
@@ -244,6 +253,22 @@ Agent researcher = Agent.builder(fastModel)
 Agent lead = Agent.builder(strongModel)
         .tool(researcher.asTool("research", "Delegate research to an isolated subagent"))
         .build();
+```
+
+2. **Peer control transfer (`Handoff`)**: transfers control directly to a specialist `Agent` on the **same shared conversation history** (supporting cyclic `A <-> B` graphs via `Supplier<Agent>`, optional `inputFilter`, `maxHandoffs` loop protection, and sticky multi-turn sessions):
+
+```java
+Agent billing = Agent.builder(strongModel).systemPrompt("Billing specialist").build();
+Agent triage = Agent.builder(fastModel)
+        .systemPrompt("Route billing requests to the billing specialist.")
+        .tool(Handoff.to("transfer_to_billing", "Transfer control to billing specialist", billing))
+        .build();
+
+try (Handoff.Session session = Handoff.from(triage).maxHandoffs(5).newSession()) {
+    session.run("My invoice #42 was charged twice"); // triage hands off -> billing responds
+    // session.currentAgent() is now billing; subsequent turns route directly to billing
+    session.run("Here is my receipt.");
+}
 ```
 
 ### 4.4 Structured Outputs (`Class<T>` & `TypeToken<T>`)
@@ -471,7 +496,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 
 ---
 
-## 8. Sandboxed Workspace Tools, MCP & ACP Integration (`ji-agent` & `ji-acp`)
+## 8. Sandboxed Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)
 
 ### 8.1 `Workspace` Plugin
 
@@ -540,6 +565,28 @@ Supported ACP v1 methods and mappings:
 * `fs/read_text_file` & `fs/write_text_file`: available on `AcpClient` when the client advertises `fs.readTextFile` / `fs.writeTextFile`.
 
 See [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/AcpStdioExample.java) for a complete runnable stdio server and IDE `acp.json` snippet.
+
+### 8.4 Testing, VCR Replay & Evaluation Suites (`ji-eval`)
+
+Add the optional `io.github.bubbletea007:ji-eval` module (zero extra runtime dependencies beyond `ji-agent-core`, JUnit-agnostic) for deterministic tests and CI deployment gates:
+
+* **`MockChatModel`**: thread-safe scripted `ChatModel` (`enqueueText`, `enqueueThinking`, `enqueueToolCall`, `enqueueStructured`, `enqueueError`, `onRequest`) with request recording (`requests()`, `callCount()`, `lastRequest()`).
+* **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) with `MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `MatchMode.SEQUENTIAL`.
+* **`Grader`**: composable `@FunctionalInterface` with built-in output graders (`contains`, `matches`, `exactMatch`), tool trajectory graders (`calledTool`, `notCalledTool`, `calledToolsInOrder`, `toolArgumentsMatch`, `noToolErrors`), budget graders (`withinTurns`, `withinTokens`, `withinDuration`), and structured LLM-as-a-Judge (`llmJudge(judgeModel, rubric, passThreshold)`).
+* **`Eval`**: concurrent virtual-thread dataset runner producing `Eval.Report` with ASCII `summary()` and `assertPassRate(double)` / `assertAllPassed()`.
+
+```java
+Eval.Report report = Eval.suite("support-eval")
+        .target(Handoff.from(triage))
+        .grader(Grader.noToolErrors())
+        .grader(Grader.withinTurns(5))
+        .grader(Grader.llmJudge(judgeModel, "Accurate and polite"))
+        .addCase("refund", "Invoice #42 charged twice", Grader.calledToolsInOrder("transfer_to_billing", "refund"))
+        .addCase("faq", "Return policy?", Grader.contains("7 days"))
+        .concurrency(4)
+        .run()
+        .assertPassRate(0.95);
+```
 
 ---
 
@@ -638,6 +685,6 @@ ji:
 ### 10.2 ArchUnit Guardrails
 
 Run `./mvnw clean verify` to execute all tests and 10 ArchUnit rules ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
-* `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, `ji.acp`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional add-ons (`ji.agent`, `ji.mcp`, `ji.acp`) are strictly mutually independent.
+* `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, `ji.acp`, `ji.eval`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional add-ons (`ji.agent`, `ji.mcp`, `ji.acp`, `ji.eval`) are strictly mutually independent.
 * Public API signatures across all modules (including recursive generic type arguments) never expose `tools.jackson.*` or `io.modelcontextprotocol.*`.
 * Zero `internal` packages, zero package cycles, and zero direct `System.out` / `System.err` calls in SDK production code.

@@ -15,7 +15,7 @@
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
 7. [多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话树形存储与无损压缩-agentsession--jisession)
-8. [Workspace 沙箱工具、MCP 与 ACP 协议集成 (`ji-agent` & `ji-acp`)](#8-workspace-沙箱工具mcp-与-acp-协议集成-ji-agent--ji-acp)
+8. [Workspace 沙箱工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)](#8-workspace-沙箱工具mcpacp-与评估套件-ji-agentji-acpji-eval)
 9. [Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)](#9-spring-boot-4-自动装配接入-ji-spring-boot-starter)
 10. [错误码体系 (`JiException`) 与架构边界](#10-错误码体系-jiexception-与架构边界)
 
@@ -32,14 +32,16 @@
 | 需要本地工作区工具（`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`）、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
 | 需要连接 MCP Server | `ji-agent` + `io.modelcontextprotocol.sdk:mcp`（`ji-agent` 中声明为 `<optional>true</optional>`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
+| Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |
 | Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（可选再引入 `ji-agent` 启用 `Workspace`、`JsonlSessionStore` 与声明式 `McpPlugin`） |
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、Schema、流式事件、取消令牌与异常。
-* `ji.core`：不可变 `Agent`、`AgentSession`、`AgentTool`、`AgentInterceptor`、`Approval`、`SignalBus`。
+* `ji.core`：不可变 `Agent`、`AgentSession`、`Handoff`、`AgentTool`、`AgentInterceptor`、`Approval`、`SignalBus`。
 * `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionHook`、`Compactor`。
 * `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
+* `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`RecordingChatModel`、`Grader`、`Eval`）。
 * `ji.spring`：Spring Boot 4 自动配置与 `@ConfigurationProperties`。
 
 ---
@@ -52,7 +54,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.2.0</version>
+      <version>0.3.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -83,6 +85,13 @@
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-acp</artifactId>
+  </dependency>
+
+  <!-- 可选：Agent 测试桩、VCR JSONL 录制回放与 CI 评估套件 -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-eval</artifactId>
+    <scope>test</scope>
   </dependency>
 
   <!-- 可选：Spring Boot 4 自动装配 -->
@@ -232,9 +241,9 @@ AgentTool<CalcInput> addTool = AgentTool.of(
   * `HIDDEN`：完全隐藏且不可调用。
 * **嵌套工具调用**：工具执行时调用 `ctx.callTool("other_tool", Map.of(...))` 会经过完整的参数校验、拦截器链与事件分发（最大嵌套深度 16），事件自动携带 `parentToolCallId`。
 
-### 4.3 子代理组合（`agent.asTool(...)`）
+### 4.3 多 Agent 协作：子代理委派（`agent.asTool`）与平级交接（`Handoff`）
 
-任意 `Agent` 都可直接封装为另一个 `Agent` 的工具，自动继承父级 `CancellationToken`、`parentToolCallId` 并向上汇总 `Usage`：
+1. **子代理委派（`agent.asTool(...)`）**：任意 `Agent` 都可直接封装为另一个 `Agent` 的工具，自动继承父级 `CancellationToken`、`parentToolCallId` 并向上汇总 `Usage`：
 
 ```java
 Agent researcher = Agent.builder(fastModel)
@@ -244,6 +253,22 @@ Agent researcher = Agent.builder(fastModel)
 Agent lead = Agent.builder(strongModel)
         .tool(researcher.asTool("research", "将调研任务委派给独立子代理"))
         .build();
+```
+
+2. **平级控制权交接（`Handoff`）**：在同一份共享会话历史上将控制权直接移交给专家 `Agent`（通过 `Supplier<Agent>` 支持 `A <-> B` 循环交接图，支持可选 `inputFilter`、`maxHandoffs` 防乒乓保护以及多轮粘性会话）：
+
+```java
+Agent billing = Agent.builder(strongModel).systemPrompt("你是账单专家。").build();
+Agent triage = Agent.builder(fastModel)
+        .systemPrompt("将账单相关问题转交给账单专家。")
+        .tool(Handoff.to("transfer_to_billing", "转接账单专家", billing))
+        .build();
+
+try (Handoff.Session session = Handoff.from(triage).maxHandoffs(5).newSession()) {
+    session.run("订单 #42 被重复扣款了"); // triage 交接给 billing -> billing 回复
+    // 此时 session.currentAgent() 为 billing，后续轮次直接路由给 billing
+    session.run("这是我的付款凭证。");
+}
 ```
 
 ### 4.4 结构化输出（`Class<T>` 与泛型 `TypeToken<T>`）
@@ -471,7 +496,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 
 ---
 
-## 8. Workspace 沙箱工具、MCP 与 ACP 协议集成 (`ji-agent` & `ji-acp`)
+## 8. Workspace 沙箱工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)
 
 ### 8.1 `Workspace` 插件
 
@@ -540,6 +565,28 @@ AcpServer.builder(sessionManager)
 * `fs/read_text_file` 与 `fs/write_text_file`：当客户端声明 `fs` 能力时，可通过 `AcpClient` 直接读写 IDE 未保存缓冲区。
 
 完整可运行示例及 IDE `acp.json` 配置片段见 [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/AcpStdioExample.java)。
+
+### 8.4 测试桩、VCR 录制回放与 CI 评估套件 (`ji-eval`)
+
+引入可选模块 `io.github.bubbletea007:ji-eval`（除 `ji-agent-core` 外零新增运行时依赖，不绑定任何测试框架），即可在单元测试与 CI 中运行确定性回放与多维度评估门禁：
+
+* **`MockChatModel`**：线程安全的可编排 `ChatModel`（`enqueueText`、`enqueueThinking`、`enqueueToolCall`、`enqueueStructured`、`enqueueError`、`onRequest`），自动记录全部请求（`requests()`、`callCount()`、`lastRequest()`）。
+* **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），支持按请求 SHA-256 指纹匹配（`MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`MatchMode.SEQUENTIAL`）。
+* **`Grader`**：可组合 `@FunctionalInterface`，内置输出检查（`contains`、`matches`、`exactMatch`）、工具轨迹检查（`calledTool`、`notCalledTool`、`calledToolsInOrder`、`toolArgumentsMatch`、`noToolErrors`）、预算检查（`withinTurns`、`withinTokens`、`withinDuration`）以及结构化大模型裁判（`llmJudge(judgeModel, rubric, passThreshold)`）。
+* **`Eval`**：基于虚拟线程的并发数据集执行器，生成带可读 `summary()` 汇总表与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
+
+```java
+Eval.Report report = Eval.suite("support-eval")
+        .target(Handoff.from(triage))
+        .grader(Grader.noToolErrors())
+        .grader(Grader.withinTurns(5))
+        .grader(Grader.llmJudge(judgeModel, "回答准确且礼貌"))
+        .addCase("refund", "订单 #42 重复扣款", Grader.calledToolsInOrder("transfer_to_billing", "refund"))
+        .addCase("faq", "退货周期几天？", Grader.contains("7 天"))
+        .concurrency(4)
+        .run()
+        .assertPassRate(0.95);
+```
 
 ---
 
@@ -638,6 +685,6 @@ ji:
 ### 10.2 ArchUnit 强制架构守卫
 
 可通过 `./mvnw clean verify` 运行全部测试与 10 条 ArchUnit 架构规则（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
-* `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、`ji.acp`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji.agent`、`ji.mcp`、`ji.acp`）彼此严格独立。
+* `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、`ji.acp`、`ji.eval`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji.agent`、`ji.mcp`、`ji.acp`、`ji.eval`）彼此严格独立。
 * 全 SDK 公共 API（含方法参数、返回值、字段及递归泛型参数）禁止暴露 `tools.jackson.*` 或 `io.modelcontextprotocol.*`。
 * 禁止存在 `internal` 包，禁止包间循环依赖，禁止生产代码直接调用 `System.out` / `System.err`。

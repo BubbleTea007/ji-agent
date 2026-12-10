@@ -39,9 +39,10 @@
 | 模块 | Maven 坐标 | 职责说明 |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | 独立无父依赖的物料清单，统一对齐所有 `ji-*` 模块版本 |
-| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Chat/Responses）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、`Models`、`ProviderHook`、`ModelRegistry`、`Agent`、`AgentSession`、`@Tool`、结构化输出、`AgentInterceptor`、`Approval`、`SignalBus`、`SessionManager`、`Compactor` |
+| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Chat/Responses）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、`Models`、`ProviderHook`、`ModelRegistry`、`Agent`、`AgentSession`、`Handoff`、`@Tool`、结构化输出、`AgentInterceptor`、`Approval`、`SignalBus`、`SessionManager`、`Compactor` |
 | **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（`StandardTools` 沙箱化文件/命令工具、`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
+| **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`RecordingChatModel` VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
 | **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Workspace`、`SessionManager`、`Compactor`、声明式 `McpPlugin`（`ji.mcp.servers.*`）、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
 
 ---
@@ -58,7 +59,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.2.0</version>
+      <version>0.3.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -82,6 +83,13 @@
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-acp</artifactId>
+  </dependency>
+
+  <!-- 可选（通常用于 test 作用域）：Agent 测试桩、VCR 录制回放与 CI 评估套件 -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-eval</artifactId>
+    <scope>test</scope>
   </dependency>
 
   <!-- 可选：Spring Boot 4 自动装配 Starter -->
