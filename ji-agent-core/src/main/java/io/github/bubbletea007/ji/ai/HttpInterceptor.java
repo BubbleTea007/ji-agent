@@ -6,19 +6,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 /**
- * Stack-scoped around interceptor for HTTP-backed {@link ChatModel}s.
+ * Stack-scoped around-interceptor for HTTP-backed {@link ChatModel}s, symmetric with
+ * {@code AgentInterceptor} and {@code SessionInterceptor}.
  *
  * <p>Wraps the full HTTP + SSE streaming lifecycle in a single call stack frame—natively supporting
  * OpenTelemetry spans, TTFT/stream duration metrics, dynamic auth/header/body transformation, and
  * fault-isolated response/SSE frame observation.
  */
 @FunctionalInterface
-public interface ProviderHook {
+public interface HttpInterceptor {
 
     @FunctionalInterface
     interface Chain {
@@ -35,7 +35,7 @@ public interface ProviderHook {
         void onEvent(String eventType, String data);
     }
 
-    /** Immutable per-request transport context flowing through the {@link ProviderHook} chain. */
+    /** Immutable per-request transport context flowing through the {@link HttpInterceptor} chain. */
     record Call(
             ChatModel.Request request,
             URI endpoint,
@@ -73,6 +73,15 @@ public interface ProviderHook {
             Map<String, String> copy = new LinkedHashMap<>(headers);
             mutator.accept(copy);
             return new Call(request, endpoint, copy, body, cancellation, responseObserver, sseObserver);
+        }
+
+        /** Sets or removes (when {@code value == null}) a top-level JSON request-body field. */
+        public Call withBody(String key, Object value) {
+            Objects.requireNonNull(key, "key");
+            Map<String, Object> copy = new LinkedHashMap<>(body);
+            if (value == null) copy.remove(key);
+            else copy.put(key, value);
+            return new Call(request, endpoint, headers, copy, cancellation, responseObserver, sseObserver);
         }
 
         public Call withBody(Consumer<Map<String, Object>> mutator) {
@@ -133,19 +142,13 @@ public interface ProviderHook {
 
     Message.Assistant intercept(Call call, Chain next);
 
-    default ProviderHook andThen(ProviderHook after) {
+    default HttpInterceptor andThen(HttpInterceptor after) {
         Objects.requireNonNull(after, "after");
         return (call, next) -> intercept(call, c -> after.intercept(c, next));
     }
 
-    /** Convenience factory mutating the outgoing JSON request body. */
-    static ProviderHook mutateBody(BiConsumer<Map<String, Object>, ChatModel.Request> mutator) {
-        Objects.requireNonNull(mutator, "mutator");
-        return (call, next) -> next.proceed(call.withBody(body -> mutator.accept(body, call.request())));
-    }
-
     /** Convenience factory transforming the outgoing {@link Call} before dispatch. */
-    static ProviderHook beforeRequest(UnaryOperator<Call> transform) {
+    static HttpInterceptor beforeRequest(UnaryOperator<Call> transform) {
         Objects.requireNonNull(transform, "transform");
         return (call, next) -> {
             Call updated = transform.apply(call);
@@ -155,7 +158,7 @@ public interface ProviderHook {
 }
 
 @FunctionalInterface
-interface SafeResponseObserver extends ProviderHook.ResponseObserver {}
+interface SafeResponseObserver extends HttpInterceptor.ResponseObserver {}
 
 @FunctionalInterface
-interface SafeSseObserver extends ProviderHook.SseObserver {}
+interface SafeSseObserver extends HttpInterceptor.SseObserver {}

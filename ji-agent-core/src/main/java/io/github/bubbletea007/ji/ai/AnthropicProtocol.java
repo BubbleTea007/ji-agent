@@ -17,11 +17,9 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
     private static final Pattern NON_ID_CHAR = Pattern.compile("[^a-zA-Z0-9_-]");
 
     private final ModelInfo info;
-    private final boolean cacheControl;
 
-    AnthropicProtocol(ModelInfo info, boolean cacheControl) {
+    AnthropicProtocol(ModelInfo info) {
         this.info = info;
-        this.cacheControl = cacheControl;
     }
 
     @Override
@@ -33,7 +31,6 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
     public Map<String, Object> buildBody(ChatModel.Request request) {
         Context ctx = request.context();
         ChatOptions opts = request.options();
-        Map<String, Object> cache = cacheControl ? Map.of("type", "ephemeral") : null;
         int maxTokens = opts.maxTokens() != null ? opts.maxTokens() : Models.ANTHROPIC_DEFAULT_MAX_TOKENS;
         String sys = ctx.effectiveSystemPrompt();
         Map<String, Object> body = obj(
@@ -43,35 +40,32 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 true,
                 "max_tokens",
                 maxTokens,
+                "cache_control",
+                Map.of("type", "ephemeral"),
                 "system",
-                sys.isEmpty() ? null : List.of(obj("type", "text", "text", sanitize(sys), "cache_control", cache)),
+                sys.isEmpty() ? null : sanitize(sys),
                 "stop_sequences",
                 opts.stopSequences().isEmpty() ? null : opts.stopSequences());
 
-        Integer budget = opts.thinkingBudget() != null
-                ? opts.thinkingBudget()
-                : (opts.thinkingLevel() != null && opts.thinkingLevel().isEnabled() && info.reasoning()
-                        ? opts.thinkingLevel().defaultBudgetTokens()
-                        : null);
-        if (budget != null && budget > 0) {
-            body.put("max_tokens", Math.max(maxTokens, budget + 1024));
-            body.put("thinking", Map.of("type", "enabled", "budget_tokens", budget));
+        Map<String, Object> outputConfig = new LinkedHashMap<>();
+        ThinkingLevel level = opts.thinkingLevel();
+        if (level != null && level.isEnabled() && info.reasoning()) {
+            body.put("thinking", Map.of("type", "adaptive"));
+            outputConfig.put("effort", level == ThinkingLevel.MINIMAL ? "low" : level.json());
         } else {
-            if (opts.thinkingLevel() == ThinkingLevel.OFF && info.reasoning()) {
+            if (level == ThinkingLevel.OFF && info.reasoning()) {
                 body.put("thinking", Map.of("type", "disabled"));
             }
             if (opts.temperature() != null) body.put("temperature", opts.temperature());
             if (opts.topP() != null) body.put("top_p", opts.topP());
         }
         if (!ctx.tools().isEmpty()) {
-            List<Map<String, Object>> tools = new ArrayList<>();
-            for (int i = 0; i < ctx.tools().size(); i++) {
-                ToolDefinition td = ctx.tools().get(i);
+            List<Map<String, Object>> tools = new ArrayList<>(ctx.tools().size());
+            for (ToolDefinition td : ctx.tools()) {
                 tools.add(obj(
                         "name", td.name(),
                         "description", td.description(),
-                        "input_schema", td.parameters().toMap(),
-                        "cache_control", i == ctx.tools().size() - 1 ? cache : null));
+                        "input_schema", td.parameters().toMap()));
             }
             body.put("tools", tools);
         }
@@ -86,13 +80,12 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                     });
         }
         if (opts.responseFormat() instanceof ResponseFormat.JsonSchema js) {
-            body.put(
-                    "output_config",
-                    Map.of(
-                            "format",
-                            Map.of("type", "json_schema", "schema", js.schema().toMap())));
+            outputConfig.put(
+                    "format",
+                    Map.of("type", "json_schema", "schema", js.schema().toMap()));
         }
-        body.put("messages", mapMessages(ctx.messages()));
+        if (!outputConfig.isEmpty()) body.put("output_config", outputConfig);
+        body.put("messages", mapMessages(ctx.messages(), info.provider()));
         body.putAll(opts.extraBody());
         return body;
     }
@@ -164,23 +157,23 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
         }
     }
 
-    private static List<Map<String, Object>> mapMessages(List<Message> messages) {
+    private static List<Map<String, Object>> mapMessages(List<Message> messages, String provider) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (int i = 0; i < messages.size(); i++) {
             switch (messages.get(i)) {
                 case Message.System ignored -> {}
                 case Message.User u -> {
-                    var blocks = mapBlocks(u.content());
+                    var blocks = mapBlocks(u.content(), false);
                     if (!blocks.isEmpty()) appendUserBlocks(out, blocks);
                 }
                 case Message.Assistant a -> {
-                    var blocks = mapBlocks(a.content());
+                    var blocks = mapBlocks(a.content(), Objects.equals(provider, a.provider()));
                     if (!blocks.isEmpty()) out.add(Map.of("role", "assistant", "content", blocks));
                 }
                 case Message.ToolResult ignored -> {
                     List<Map<String, Object>> blocks = new ArrayList<>();
                     while (i < messages.size() && messages.get(i) instanceof Message.ToolResult tr) {
-                        var parts = mapBlocks(tr.content());
+                        var parts = mapBlocks(tr.content(), false);
                         blocks.add(obj(
                                 "type",
                                 "tool_result",
@@ -209,7 +202,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
         }
     }
 
-    private static List<Map<String, Object>> mapBlocks(List<Content> blocks) {
+    private static List<Map<String, Object>> mapBlocks(List<Content> blocks, boolean includeThinking) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Content c : blocks) {
             switch (c) {
@@ -223,6 +216,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                             "source",
                             Map.of("type", "base64", "media_type", img.mimeType(), "data", img.data())));
                 case Content.Thinking th -> {
+                    if (!includeThinking) break;
                     if (th.redacted() && th.signature() != null) {
                         out.add(Map.of("type", "redacted_thinking", "data", th.signature()));
                     } else if (th.signature() != null && !th.signature().isEmpty()) {

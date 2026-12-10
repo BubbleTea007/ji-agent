@@ -66,9 +66,16 @@ public record Schema(@JsonValue Map<String, Object> toMap) {
         return errors;
     }
 
-    /** Validates tool call arguments directly on the Java map without intermediate Jackson AST trees. */
+    /**
+     * Validates tool call arguments directly on the Java map without intermediate Jackson AST trees,
+     * applying lossless scalar coercion (e.g. {@code "42"} → {@code 42L}, {@code "true"} → {@code true})
+     * when the target schema unambiguously expects a numeric or boolean value.
+     */
+    @SuppressWarnings("unchecked")
     public Map<String, Object> validateToolArguments(String toolName, Map<String, Object> arguments) {
-        Map<String, Object> input = arguments == null ? Map.of() : arguments;
+        Map<String, Object> raw = arguments == null ? Map.of() : arguments;
+        Object coerced = coerceNode(toMap, raw);
+        Map<String, Object> input = coerced instanceof Map<?, ?> m ? (Map<String, Object>) m : raw;
         List<String> errors = validate(input);
         if (!errors.isEmpty()) {
             throw new JiException(
@@ -76,6 +83,104 @@ public record Schema(@JsonValue Map<String, Object> toMap) {
                     "Invalid arguments for tool '" + toolName + "': " + String.join("; ", errors));
         }
         return JsonCodec.immutableMap(input);
+    }
+
+    private static Object coerceNode(Map<?, ?> schema, Object value) {
+        if (value == null || schema == null) return value;
+        if (schema.get("anyOf") instanceof List<?> variants) {
+            for (Object variant : variants) {
+                if (variant instanceof Map<?, ?> vo) {
+                    List<String> exactCheck = new ArrayList<>();
+                    validateNode(vo, value, "$", exactCheck);
+                    if (exactCheck.isEmpty()) return value;
+                }
+            }
+            for (Object variant : variants) {
+                if (variant instanceof Map<?, ?> vo && !"null".equals(vo.get("type"))) {
+                    Object candidate = coerceNode(vo, value);
+                    if (candidate != value) {
+                        List<String> check = new ArrayList<>();
+                        validateNode(vo, candidate, "$", check);
+                        if (check.isEmpty()) return candidate;
+                    }
+                }
+            }
+            return value;
+        }
+        String type = schema.get("type") instanceof String t ? t : "";
+        return switch (type) {
+            case "integer" -> coerceInteger(value);
+            case "number" -> coerceNumber(value);
+            case "boolean" -> coerceBoolean(value);
+            case "array" -> {
+                if (value instanceof List<?> list && schema.get("items") instanceof Map<?, ?> itemSchema) {
+                    List<Object> out = null;
+                    for (int i = 0; i < list.size(); i++) {
+                        Object orig = list.get(i);
+                        Object next = coerceNode(itemSchema, orig);
+                        if (next != orig && out == null) out = new ArrayList<>(list);
+                        if (out != null) out.set(i, next);
+                    }
+                    yield out != null ? out : value;
+                }
+                yield value;
+            }
+            case "object" -> {
+                if (value instanceof Map<?, ?> map && schema.get("properties") instanceof Map<?, ?> props) {
+                    Map<String, Object> out = null;
+                    for (var e : map.entrySet()) {
+                        String key = String.valueOf(e.getKey());
+                        if (props.get(key) instanceof Map<?, ?> ps) {
+                            Object orig = e.getValue();
+                            Object next = coerceNode(ps, orig);
+                            if (next != orig && out == null) {
+                                out = new LinkedHashMap<>();
+                                for (var copy : map.entrySet()) out.put(String.valueOf(copy.getKey()), copy.getValue());
+                            }
+                            if (out != null) out.put(key, next);
+                        }
+                    }
+                    yield out != null ? out : value;
+                }
+                yield value;
+            }
+            default -> value;
+        };
+    }
+
+    private static Object coerceInteger(Object value) {
+        if (!(value instanceof String raw)) return value;
+        String s = raw.trim();
+        if (s.isEmpty()) return value;
+        try {
+            return Long.valueOf(s);
+        } catch (NumberFormatException ignored) {
+            try {
+                return new BigInteger(s);
+            } catch (NumberFormatException ignored2) {
+                return value;
+            }
+        }
+    }
+
+    private static Object coerceNumber(Object value) {
+        if (!(value instanceof String raw)) return value;
+        String s = raw.trim();
+        if (s.isEmpty()) return value;
+        try {
+            double d = Double.parseDouble(s);
+            return Double.isFinite(d) ? d : value;
+        } catch (NumberFormatException ignored) {
+            return value;
+        }
+    }
+
+    private static Object coerceBoolean(Object value) {
+        if (!(value instanceof String raw)) return value;
+        String s = raw.trim();
+        if ("true".equalsIgnoreCase(s)) return Boolean.TRUE;
+        if ("false".equalsIgnoreCase(s)) return Boolean.FALSE;
+        return value;
     }
 
     public static ObjectBuilder object() {

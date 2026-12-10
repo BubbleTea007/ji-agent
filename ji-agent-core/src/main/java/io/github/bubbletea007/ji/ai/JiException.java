@@ -12,6 +12,7 @@ public final class JiException extends RuntimeException {
         ABORTED,
         TIMEOUT,
         BUDGET_EXCEEDED,
+        GUARDRAIL,
         SESSION,
         TOOL,
         INTERNAL

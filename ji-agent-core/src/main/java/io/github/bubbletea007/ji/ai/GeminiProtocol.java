@@ -6,8 +6,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 
 import tools.jackson.databind.JsonNode;
 
@@ -19,7 +19,7 @@ import static io.github.bubbletea007.ji.ai.JsonCodec.sanitize;
 
 /**
  * Stateless, package-private Google Gemini REST streaming wire protocol ({@code v1beta}
- * {@code streamGenerateContent?alt=sse}), supporting Gemini 2.5 &amp; Gemini 3 thinking/signatures,
+ * {@code streamGenerateContent?alt=sse}), supporting {@code thinkingLevel}/{@code thoughtSignature},
  * standard JSON Schema tools ({@code parametersJsonSchema}) and structured outputs
  * ({@code responseJsonSchema}), and multimodal inputs.
  */
@@ -47,7 +47,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         if (!sys.isEmpty()) {
             body.put("systemInstruction", Map.of("parts", List.of(Map.of("text", sanitize(sys)))));
         }
-        body.put("contents", mapMessages(ctx.messages()));
+        body.put("contents", mapMessages(ctx.messages(), info.provider()));
 
         if (!ctx.tools().isEmpty()) {
             List<Map<String, Object>> decls = new ArrayList<>(ctx.tools().size());
@@ -140,7 +140,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         }
         if (part.hasNonNull("functionCall")) {
             if (thoughtSig != null && !thoughtSig.isEmpty()) {
-                // Preserve Gemini 3 functionCall thoughtSignature as a redacted marker right before the call.
+                // Preserve functionCall thoughtSignature as a redacted marker right before the call.
                 stream.redactedThinking(thoughtSig);
             }
             JsonNode fc = part.get("functionCall");
@@ -179,37 +179,21 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
     }
 
     private Map<String, Object> buildThinkingConfig(ChatOptions opts) {
-        if (opts.thinkingBudget() != null) {
-            int budget = Math.max(0, opts.thinkingBudget());
-            return budget > 0
-                    ? Map.of("includeThoughts", true, "thinkingBudget", budget)
-                    : Map.of("includeThoughts", false, "thinkingBudget", 0);
-        }
         ThinkingLevel level = opts.thinkingLevel();
         if (level == null || !info.reasoning()) return null;
         if (level == ThinkingLevel.OFF) {
-            return isGemini3(info.id())
-                    ? Map.of("includeThoughts", false, "thinkingLevel", "MINIMAL")
-                    : Map.of("includeThoughts", false, "thinkingBudget", 0);
+            return Map.of("includeThoughts", false, "thinkingLevel", "LOW");
         }
-        if (isGemini3(info.id())) {
-            String geminiLevel = switch (level) {
-                case MINIMAL -> "MINIMAL";
-                case LOW -> "LOW";
-                case MEDIUM -> "MEDIUM";
-                case HIGH, XHIGH, MAX -> "HIGH";
-                case OFF -> "MINIMAL";
-            };
-            return Map.of("includeThoughts", true, "thinkingLevel", geminiLevel);
-        }
-        return Map.of("includeThoughts", true, "thinkingBudget", level.defaultBudgetTokens());
+        String geminiLevel = switch (level) {
+            case OFF, MINIMAL, LOW -> "LOW";
+            case MEDIUM -> "MEDIUM";
+            case HIGH -> "HIGH";
+            case XHIGH, MAX -> "XHIGH";
+        };
+        return Map.of("includeThoughts", true, "thinkingLevel", geminiLevel);
     }
 
-    private static boolean isGemini3(String modelId) {
-        return modelId != null && modelId.toLowerCase(Locale.ROOT).contains("gemini-3");
-    }
-
-    private static List<Map<String, Object>> mapMessages(List<Message> messages) {
+    private static List<Map<String, Object>> mapMessages(List<Message> messages, String provider) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (int i = 0; i < messages.size(); i++) {
             switch (messages.get(i)) {
@@ -219,7 +203,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                     if (!parts.isEmpty()) appendParts(out, "user", parts);
                 }
                 case Message.Assistant a -> {
-                    List<Map<String, Object>> parts = mapAssistantBlocks(a.content());
+                    List<Map<String, Object>> parts =
+                            mapAssistantBlocks(a.content(), Objects.equals(provider, a.provider()));
                     if (!parts.isEmpty()) appendParts(out, "model", parts);
                 }
                 case Message.ToolResult ignored -> {
@@ -264,13 +249,14 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         return parts;
     }
 
-    private static List<Map<String, Object>> mapAssistantBlocks(List<Content> blocks) {
+    private static List<Map<String, Object>> mapAssistantBlocks(List<Content> blocks, boolean includeThinking) {
         List<Map<String, Object>> parts = new ArrayList<>();
         String pendingToolSig = null;
         for (int i = 0; i < blocks.size(); i++) {
             Content c = blocks.get(i);
             switch (c) {
                 case Content.Thinking th -> {
+                    if (!includeThinking) break;
                     boolean nextIsToolCall = i + 1 < blocks.size() && blocks.get(i + 1) instanceof Content.ToolCall;
                     if (th.redacted()
                             && th.signature() != null

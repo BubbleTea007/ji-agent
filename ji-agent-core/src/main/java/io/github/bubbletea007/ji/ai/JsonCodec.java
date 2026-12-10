@@ -21,6 +21,7 @@ import tools.jackson.databind.json.JsonMapper;
 public final class JsonCodec {
     private static final JsonMapper MAPPER = JsonMapper.builder()
             .changeDefaultPropertyInclusion(i -> i.withValueInclusion(JsonInclude.Include.NON_NULL))
+            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .disable(SerializationFeature.FAIL_ON_EMPTY_BEANS)
             .build();
@@ -108,14 +109,19 @@ public final class JsonCodec {
         }
     }
 
-    @SuppressWarnings("unchecked")
     static Map<String, Object> parseArguments(String rawJson) {
-        if (rawJson == null || rawJson.isBlank()) return Map.of();
+        Map<String, Object> parsed = tryParseObject(rawJson);
+        return parsed != null ? parsed : Map.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> tryParseObject(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) return null;
         try {
             Object parsed = MAPPER.readValue(rawJson, Object.class);
-            return parsed instanceof Map<?, ?> m ? Collections.unmodifiableMap((Map<String, Object>) m) : Map.of();
+            return parsed instanceof Map<?, ?> m ? Collections.unmodifiableMap((Map<String, Object>) m) : null;
         } catch (JacksonException | IllegalArgumentException ignored) {
-            return Map.of();
+            return null;
         }
     }
 

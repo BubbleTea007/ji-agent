@@ -9,7 +9,6 @@ import tools.jackson.databind.JsonNode;
 
 import io.github.bubbletea007.ji.ai.ChatOptions.ResponseFormat;
 import io.github.bubbletea007.ji.ai.ChatOptions.ToolChoice;
-import io.github.bubbletea007.ji.ai.Models.Dialect;
 
 import static io.github.bubbletea007.ji.ai.JsonCodec.obj;
 import static io.github.bubbletea007.ji.ai.JsonCodec.sanitize;
@@ -21,15 +20,15 @@ final class OpenAiProtocols {
 
     private OpenAiProtocols() {}
 
-    static HttpChatModel.Protocol chatCompletions(ModelInfo info, Dialect dialect) {
-        return new ChatCompletionsProtocol(info, dialect);
+    static HttpChatModel.Protocol chatCompletions(ModelInfo info) {
+        return new ChatCompletionsProtocol(info);
     }
 
-    static HttpChatModel.Protocol responses(ModelInfo info, Dialect dialect) {
-        return new ResponsesProtocol(info, dialect);
+    static HttpChatModel.Protocol responses(ModelInfo info) {
+        return new ResponsesProtocol(info);
     }
 
-    private record ChatCompletionsProtocol(ModelInfo info, Dialect dialect) implements HttpChatModel.Protocol {
+    private record ChatCompletionsProtocol(ModelInfo info) implements HttpChatModel.Protocol {
         @Override
         public URI endpoint(String baseUrl) {
             return URI.create(baseUrl + "/chat/completions");
@@ -39,18 +38,13 @@ final class OpenAiProtocols {
         public Map<String, Object> buildBody(ChatModel.Request request) {
             Context ctx = request.context();
             ChatOptions opts = request.options();
-            Map<String, Object> body = baseBody(info, dialect, ctx, opts, false);
-            body.put("messages", mapChatMessages(ctx, info, dialect));
-            if (dialect.supportsUsageInStreaming()) body.put("stream_options", Map.of("include_usage", true));
-            if (opts.maxTokens() != null) body.put(dialect.maxTokensField(), opts.maxTokens());
+            Map<String, Object> body = baseBody(info, ctx, opts, false);
+            body.put("messages", mapChatMessages(ctx));
+            body.put("stream_options", Map.of("include_usage", true));
+            if (opts.maxTokens() != null) body.put("max_tokens", opts.maxTokens());
             if (!opts.stopSequences().isEmpty()) body.put("stop", opts.stopSequences());
-            if (request.sessionId() != null
-                    && !request.sessionId().isBlank()
-                    && (dialect == Dialect.STANDARD || dialect == Dialect.OPENROUTER)) {
-                body.put("prompt_cache_key", request.sessionId());
-            }
-            applyThinking(body, dialect, opts.thinkingLevel());
-            return finalizeBody(body, dialect, opts);
+            body.putAll(opts.extraBody());
+            return body;
         }
 
         @Override
@@ -85,6 +79,7 @@ final class OpenAiProtocols {
                 }
                 for (JsonNode tc : d.path("tool_calls")) {
                     int idx = tc.path("index").asInt(0);
+                    stream.closeCompletedToolsBefore(idx);
                     String id = tc.path("id").asString("");
                     String name = tc.path("function").path("name").asString("");
                     String args = tc.path("function").path("arguments").asString("");
@@ -97,7 +92,7 @@ final class OpenAiProtocols {
         }
     }
 
-    private record ResponsesProtocol(ModelInfo info, Dialect dialect) implements HttpChatModel.Protocol {
+    private record ResponsesProtocol(ModelInfo info) implements HttpChatModel.Protocol {
         @Override
         public URI endpoint(String baseUrl) {
             return URI.create(baseUrl + "/responses");
@@ -107,18 +102,20 @@ final class OpenAiProtocols {
         public Map<String, Object> buildBody(ChatModel.Request request) {
             Context ctx = request.context();
             ChatOptions opts = request.options();
-            Map<String, Object> body = baseBody(info, dialect, ctx, opts, true);
-            String sys = ctx.effectiveSystemPrompt();
-            if (!sys.isEmpty()) body.put("instructions", sanitize(sys));
+            Map<String, Object> body = baseBody(info, ctx, opts, true);
             body.put("input", mapResponsesInput(ctx));
             if (opts.maxTokens() != null) body.put("max_output_tokens", opts.maxTokens());
             if (request.sessionId() != null && !request.sessionId().isBlank()) {
                 body.put("prompt_cache_key", request.sessionId());
             }
-            if (opts.thinkingLevel() != null && opts.thinkingLevel().isEnabled()) {
-                body.put("reasoning", Map.of("effort", opts.thinkingLevel().json()));
+            if (opts.thinkingLevel() != null) {
+                String effort = opts.thinkingLevel() == ThinkingLevel.OFF
+                        ? "none"
+                        : opts.thinkingLevel().json();
+                body.put("reasoning", Map.of("effort", effort));
             }
-            return finalizeBody(body, dialect, opts);
+            body.putAll(opts.extraBody());
+            return body;
         }
 
         @Override
@@ -193,15 +190,14 @@ final class OpenAiProtocols {
         }
     }
 
-    private static Map<String, Object> baseBody(
-            ModelInfo info, Dialect dialect, Context ctx, ChatOptions opts, boolean responses) {
-        boolean suppressSampling = dialect.thinkingFormat() == Dialect.ThinkingFormat.OPENAI
-                && ((opts.thinkingLevel() != null && opts.thinkingLevel().isEnabled())
-                        || isSamplingRestrictedOpenAiModel(info));
+    private static Map<String, Object> baseBody(ModelInfo info, Context ctx, ChatOptions opts, boolean responses) {
+        boolean suppressSampling = responses
+                && opts.thinkingLevel() != null
+                && opts.thinkingLevel().isEnabled();
         Map<String, Object> body = obj(
                 "model", info.id(),
                 "stream", true,
-                "store", dialect.supportsStore() ? false : null,
+                "store", responses ? false : null,
                 "temperature", suppressSampling ? null : opts.temperature(),
                 "top_p", suppressSampling ? null : opts.topP());
         if (!ctx.tools().isEmpty()) {
@@ -209,7 +205,7 @@ final class OpenAiProtocols {
                     "tools",
                     ctx.tools().stream()
                             .map(td -> {
-                                var fn = toolFunction(td, dialect, responses);
+                                var fn = toolFunction(td, responses);
                                 return responses ? fn : Map.of("type", "function", "function", fn);
                             })
                             .toList());
@@ -227,49 +223,25 @@ final class OpenAiProtocols {
                                     : Map.of("type", "function", "function", Map.of("name", s.name()));
                     });
         }
-        applyResponseFormat(body, dialect, opts.responseFormat(), responses);
+        applyResponseFormat(body, opts.responseFormat(), responses);
         return body;
     }
 
-    private static boolean isSamplingRestrictedOpenAiModel(ModelInfo info) {
-        if (!info.reasoning() || info.id() == null) return false;
-        String id = info.id().toLowerCase(java.util.Locale.ROOT);
-        int slash = id.lastIndexOf('/');
-        if (slash >= 0) id = id.substring(slash + 1);
-        return id.equals("o1")
-                || id.startsWith("o1-")
-                || id.equals("o3")
-                || id.startsWith("o3-")
-                || id.equals("o4")
-                || id.startsWith("o4-");
-    }
-
-    private static Map<String, Object> finalizeBody(Map<String, Object> body, Dialect dialect, ChatOptions opts) {
-        body.putAll(dialect.extraBody());
-        body.putAll(opts.extraBody());
-        return body;
-    }
-
-    private static Map<String, Object> toolFunction(ToolDefinition td, Dialect dialect, boolean responses) {
-        boolean strict =
-                dialect.supportsStrictTools() && td.strict() && td.parameters().strictCompatible();
+    private static Map<String, Object> toolFunction(ToolDefinition td, boolean responses) {
+        boolean strict = responses && td.strict() && td.parameters().strictCompatible();
         return obj(
                 "type", responses ? "function" : null,
                 "name", td.name(),
                 "description", td.description(),
                 "parameters", td.parameters().toMap(),
-                "strict", (responses || strict) ? strict : null);
+                "strict", responses ? strict : null);
     }
 
-    private static List<Map<String, Object>> mapChatMessages(Context ctx, ModelInfo info, Dialect dialect) {
+    private static List<Map<String, Object>> mapChatMessages(Context ctx) {
         List<Map<String, Object>> out = new ArrayList<>();
         String sys = ctx.effectiveSystemPrompt();
         if (!sys.isEmpty()) {
-            out.add(Map.of(
-                    "role",
-                    info.reasoning() && dialect.supportsDeveloperRole() ? "developer" : "system",
-                    "content",
-                    sanitize(sys)));
+            out.add(Map.of("role", "system", "content", sanitize(sys)));
         }
         List<Message> messages = ctx.messages();
         for (int i = 0; i < messages.size(); i++) {
@@ -278,10 +250,7 @@ final class OpenAiProtocols {
                 case Message.User u -> out.add(mapUser(u, false));
                 case Message.Assistant a -> {
                     String text = a.text();
-                    String reasoning = dialect.requiresReasoningContentOnAssistant()
-                                    && !a.thinking().isEmpty()
-                            ? sanitize(a.thinking())
-                            : null;
+                    String reasoning = extractReasoningContent(a);
                     if (text.isEmpty() && a.toolCalls().isEmpty() && reasoning == null) break;
                     out.add(obj(
                             "role",
@@ -318,18 +287,7 @@ final class OpenAiProtocols {
                                     .filter(Content.Image.class::isInstance)
                                     .forEach(deferredImages::add);
                         }
-                        out.add(obj(
-                                "role",
-                                "tool",
-                                "tool_call_id",
-                                tr.toolCallId(),
-                                "content",
-                                text,
-                                "name",
-                                dialect.requiresToolResultName()
-                                                && !tr.toolName().isBlank()
-                                        ? tr.toolName()
-                                        : null));
+                        out.add(Map.of("role", "tool", "tool_call_id", tr.toolCallId(), "content", text));
                         i++;
                     }
                     i--;
@@ -344,6 +302,11 @@ final class OpenAiProtocols {
 
     private static List<Map<String, Object>> mapResponsesInput(Context ctx) {
         List<Map<String, Object>> out = new ArrayList<>();
+        // Place system instructions as leading developer message for prefix KV-Cache hits (GPT-6.2+ standard).
+        String sys = ctx.effectiveSystemPrompt();
+        if (!sys.isEmpty()) {
+            out.add(Map.of("role", "developer", "content", sanitize(sys)));
+        }
         for (Message msg : ctx.messages()) {
             switch (msg) {
                 case Message.System ignored -> {}
@@ -391,27 +354,27 @@ final class OpenAiProtocols {
         return parts;
     }
 
-    private static void applyThinking(Map<String, Object> body, Dialect dialect, ThinkingLevel level) {
-        if (level == null) return;
-        switch (dialect.thinkingFormat()) {
-            case DEEPSEEK -> body.put("thinking", Map.of("type", level.isEnabled() ? "enabled" : "disabled"));
-            case OPENROUTER ->
-                body.put("reasoning", level.isEnabled() ? Map.of("effort", level.json()) : Map.of("enabled", false));
-            case OPENAI -> {
-                if (level.isEnabled()) body.put("reasoning_effort", level.json());
+    /**
+     * Automatically replays {@code reasoning_content} on Chat Completions assistant turns only when
+     * the server itself originally streamed that exact field (preventing cross-provider leakage).
+     */
+    private static String extractReasoningContent(Message.Assistant a) {
+        StringBuilder sb = null;
+        for (Content c : a.content()) {
+            if (c instanceof Content.Thinking th
+                    && "reasoning_content".equals(th.signature())
+                    && !th.thinking().isEmpty()) {
+                if (sb == null) sb = new StringBuilder();
+                sb.append(sanitize(th.thinking()));
             }
-            case NONE -> {}
         }
+        return sb == null ? null : sb.toString();
     }
 
-    private static void applyResponseFormat(
-            Map<String, Object> body, Dialect dialect, ResponseFormat fmt, boolean responses) {
-        if (fmt == null
-                || fmt instanceof ResponseFormat.Text
-                || dialect.structuredOutputMode() == Dialect.StructuredOutputMode.NONE) return;
+    private static void applyResponseFormat(Map<String, Object> body, ResponseFormat fmt, boolean responses) {
+        if (fmt == null || fmt instanceof ResponseFormat.Text) return;
         Map<String, Object> spec;
-        if (fmt instanceof ResponseFormat.JsonObject
-                || dialect.structuredOutputMode() == Dialect.StructuredOutputMode.JSON_OBJECT) {
+        if (fmt instanceof ResponseFormat.JsonObject) {
             spec = Map.of("type", "json_object");
         } else {
             ResponseFormat.JsonSchema js = (ResponseFormat.JsonSchema) fmt;

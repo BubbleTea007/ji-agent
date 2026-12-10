@@ -89,6 +89,27 @@ final class AssistantStream {
         if (slot.name.isEmpty() && name != null && !name.isEmpty()) slot.name = name;
     }
 
+    /**
+     * Seals earlier open tool slots ({@code slotIdx < index}) whose accumulated arguments already
+     * form a complete JSON object, enabling eager tool dispatch on OpenAI Chat Completions streams.
+     */
+    void closeCompletedToolsBefore(int index) {
+        List<Integer> ready = null;
+        for (var entry : tools.entrySet()) {
+            int slotIdx = entry.getKey();
+            if (slotIdx < index) {
+                ToolSlot slot = entry.getValue();
+                if (!slot.name.isEmpty() && JsonCodec.tryParseObject(slot.args.toString()) != null) {
+                    if (ready == null) ready = new ArrayList<>();
+                    ready.add(slotIdx);
+                }
+            }
+        }
+        if (ready != null) {
+            for (int slotIdx : ready) closeTool(slotIdx, null);
+        }
+    }
+
     void toolDelta(int index, String delta) {
         ToolSlot slot = tools.get(index);
         if (slot == null || delta == null || delta.isEmpty()) return;

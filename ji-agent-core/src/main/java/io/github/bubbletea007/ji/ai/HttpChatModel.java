@@ -57,13 +57,15 @@ final class HttpChatModel implements ChatModel {
             String httpProxy,
             Integer defaultMaxTokens,
             Supplier<String> apiKeySupplier,
-            List<ProviderHook> hooks) {
+            List<HttpInterceptor> interceptors,
+            Map<String, Object> extraBody) {
         Config {
             Objects.requireNonNull(info, "info");
             Objects.requireNonNull(baseUrl, "baseUrl");
             baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
             headers = headers == null ? Map.of() : Map.copyOf(headers);
-            hooks = hooks == null ? List.of() : List.copyOf(hooks);
+            interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
+            extraBody = JsonCodec.immutableMap(extraBody);
         }
     }
 
@@ -104,14 +106,17 @@ final class HttpChatModel implements ChatModel {
             ChatModel.Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
         Objects.requireNonNull(request, "request");
         ChatOptions opts = request.options();
-        if (opts.maxTokens() == null && config.defaultMaxTokens() != null) {
-            opts = opts.toBuilder().maxTokens(config.defaultMaxTokens()).build();
+        if ((opts.maxTokens() == null && config.defaultMaxTokens() != null)
+                || !config.extraBody().isEmpty()) {
+            ChatOptions defaults = new ChatOptions(
+                    config.defaultMaxTokens(), null, null, List.of(), null, null, null, config.extraBody());
+            opts = defaults.merge(opts);
         }
         ChatModel.Request req = new ChatModel.Request(config.info(), request.context(), opts, request.sessionId());
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
         Consumer<AssistantEvent> emit = onEvent == null ? e -> {} : onEvent;
 
-        ProviderHook.Call initial = new ProviderHook.Call(
+        HttpInterceptor.Call initial = new HttpInterceptor.Call(
                 req,
                 protocol.endpoint(config.baseUrl()),
                 resolveInitialHeaders(),
@@ -120,17 +125,17 @@ final class HttpChatModel implements ChatModel {
                 null,
                 null);
 
-        ProviderHook.Chain chain = call -> dispatch(call, emit);
-        List<ProviderHook> hooks = config.hooks();
-        for (int i = hooks.size() - 1; i >= 0; i--) {
-            ProviderHook hook = hooks.get(i);
-            ProviderHook.Chain next = chain;
-            chain = call -> hook.intercept(call, next);
+        HttpInterceptor.Chain chain = call -> dispatch(call, emit);
+        List<HttpInterceptor> interceptors = config.interceptors();
+        for (int i = interceptors.size() - 1; i >= 0; i--) {
+            HttpInterceptor interceptor = interceptors.get(i);
+            HttpInterceptor.Chain next = chain;
+            chain = call -> interceptor.intercept(call, next);
         }
         return chain.proceed(initial);
     }
 
-    private Message.Assistant dispatch(ProviderHook.Call call, Consumer<AssistantEvent> emit) {
+    private Message.Assistant dispatch(HttpInterceptor.Call call, Consumer<AssistantEvent> emit) {
         if (auth.required() && !hasAuthHeader(call.headers())) {
             throw new JiException(
                     JiException.Code.AUTH,
@@ -193,7 +198,7 @@ final class HttpChatModel implements ChatModel {
             HttpClient client,
             HttpRequest request,
             CancellationToken cancel,
-            ProviderHook.ResponseObserver responseObserver) {
+            HttpInterceptor.ResponseObserver responseObserver) {
         cancel.throwIfCancelled();
         CompletableFuture<HttpResponse<InputStream>> future =
                 client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
@@ -244,7 +249,7 @@ final class HttpChatModel implements ChatModel {
             CancellationToken cancel,
             AssistantStream stream,
             Protocol protocol,
-            ProviderHook.SseObserver sseObserver)
+            HttpInterceptor.SseObserver sseObserver)
             throws IOException {
         String contentType = headers.firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
         if (contentType.contains("application/json")) {
@@ -298,7 +303,7 @@ final class HttpChatModel implements ChatModel {
             String payload,
             AssistantStream stream,
             Protocol protocol,
-            ProviderHook.SseObserver sseObserver) {
+            HttpInterceptor.SseObserver sseObserver) {
         if (sseObserver != null) sseObserver.onEvent(eventType, payload);
         if (payload == null || payload.isBlank() || "[DONE]".equals(payload.trim())) return;
         protocol.onSseEvent(stream, eventType, payload);

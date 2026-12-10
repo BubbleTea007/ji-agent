@@ -12,7 +12,6 @@ public record ChatOptions(
         Double topP,
         List<String> stopSequences,
         ThinkingLevel thinkingLevel,
-        Integer thinkingBudget,
         ToolChoice toolChoice,
         ResponseFormat responseFormat,
         Map<String, Object> extraBody) {
@@ -68,7 +67,7 @@ public record ChatOptions(
     }
 
     private static final ChatOptions DEFAULTS =
-            new ChatOptions(null, null, null, List.of(), null, null, null, null, Map.of());
+            new ChatOptions(null, null, null, List.of(), null, null, null, Map.of());
 
     public ChatOptions {
         stopSequences = stopSequences == null ? List.of() : List.copyOf(stopSequences);
@@ -95,14 +94,13 @@ public record ChatOptions(
                 pick(override.topP, topP),
                 override.stopSequences.isEmpty() ? stopSequences : override.stopSequences,
                 pick(override.thinkingLevel, thinkingLevel),
-                pick(override.thinkingBudget, thinkingBudget),
                 pick(override.toolChoice, toolChoice),
                 pick(override.responseFormat, responseFormat),
                 mergeMap(extraBody, override.extraBody));
     }
 
     public static final class Builder {
-        private Integer maxTokens, thinkingBudget;
+        private Integer maxTokens;
         private Double temperature, topP;
         private List<String> stopSequences;
         private ThinkingLevel thinkingLevel;
@@ -116,7 +114,6 @@ public record ChatOptions(
             topP = s.topP;
             stopSequences = s.stopSequences;
             thinkingLevel = s.thinkingLevel;
-            thinkingBudget = s.thinkingBudget;
             toolChoice = s.toolChoice;
             responseFormat = s.responseFormat;
             extraBody.putAll(s.extraBody);
@@ -147,11 +144,6 @@ public record ChatOptions(
             return this;
         }
 
-        public Builder thinkingBudget(Integer v) {
-            thinkingBudget = v;
-            return this;
-        }
-
         public Builder toolChoice(ToolChoice v) {
             toolChoice = v;
             return this;
@@ -162,25 +154,22 @@ public record ChatOptions(
             return this;
         }
 
-        public Builder extra(String k, Object v) {
-            if (k != null) {
-                if (v == null) extraBody.remove(k);
-                else extraBody.put(k, v);
+        public Builder extraBody(String key, Object value) {
+            if (key != null) {
+                if (value == null) extraBody.remove(key);
+                else extraBody.put(key, value);
             }
+            return this;
+        }
+
+        public Builder extraBody(Map<String, Object> values) {
+            if (values != null) values.forEach(this::extraBody);
             return this;
         }
 
         public ChatOptions build() {
             return new ChatOptions(
-                    maxTokens,
-                    temperature,
-                    topP,
-                    stopSequences,
-                    thinkingLevel,
-                    thinkingBudget,
-                    toolChoice,
-                    responseFormat,
-                    extraBody);
+                    maxTokens, temperature, topP, stopSequences, thinkingLevel, toolChoice, responseFormat, extraBody);
         }
     }
 

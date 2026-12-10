@@ -7,20 +7,18 @@ import com.fasterxml.jackson.annotation.JsonValue;
 
 /** Reasoning/thinking effort level requested from a chat model. */
 public enum ThinkingLevel {
-    OFF("off", 0),
-    MINIMAL("minimal", 1_024),
-    LOW("low", 2_048),
-    MEDIUM("medium", 8_192),
-    HIGH("high", 16_384),
-    XHIGH("xhigh", 32_768),
-    MAX("max", 65_536);
+    OFF("off"),
+    MINIMAL("minimal"),
+    LOW("low"),
+    MEDIUM("medium"),
+    HIGH("high"),
+    XHIGH("xhigh"),
+    MAX("max");
 
     private final String json;
-    private final int defaultBudgetTokens;
 
-    ThinkingLevel(String json, int defaultBudgetTokens) {
+    ThinkingLevel(String json) {
         this.json = json;
-        this.defaultBudgetTokens = defaultBudgetTokens;
     }
 
     @JsonValue
@@ -30,10 +28,6 @@ public enum ThinkingLevel {
 
     public boolean isEnabled() {
         return this != OFF;
-    }
-
-    public int defaultBudgetTokens() {
-        return defaultBudgetTokens;
     }
 
     @JsonCreator

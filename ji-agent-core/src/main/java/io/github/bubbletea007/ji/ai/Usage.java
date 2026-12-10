@@ -18,6 +18,12 @@ public record Usage(long input, long output, long cacheRead, long cacheWrite, lo
                 totalTokens + other.totalTokens);
     }
 
+    /** Fraction of prompt tokens served from provider KV-cache in {@code [0.0, 1.0]}. */
+    public double cacheHitRate() {
+        long promptTokens = input + cacheRead + cacheWrite;
+        return promptTokens <= 0 ? 0.0 : (double) cacheRead / promptTokens;
+    }
+
     /** Aggregates token usage across all {@link Message.Assistant} turns in {@code messages}. */
     public static Usage sum(List<Message> messages) {
         Usage total = ZERO;
