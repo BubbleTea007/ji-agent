@@ -16,7 +16,40 @@ public record AgentResponse(
         List<Message> allMessages,
         Usage usage,
         int turns,
-        Duration duration) {
+        Duration duration,
+        Metrics metrics) {
+
+    /**
+     * Zero-dependency kernel execution telemetry captured across an agent run.
+     *
+     * @param firstTokenMs time to first streamed assistant event in milliseconds ({@code -1} if none)
+     * @param modelDurationMs cumulative wall-clock time spent in model calls
+     * @param toolDurationMs cumulative wall-clock time spent executing tools
+     * @param toolCalls total tool calls executed (including errors)
+     * @param toolErrors total tool calls that returned an error
+     * @param eagerToolHits read-only idempotent tool calls overlapped during model streaming
+     */
+    public record Metrics(
+            long firstTokenMs,
+            long modelDurationMs,
+            long toolDurationMs,
+            int toolCalls,
+            int toolErrors,
+            int eagerToolHits) {
+        public static final Metrics EMPTY = new Metrics(-1, 0, 0, 0, 0, 0);
+
+        public Metrics plus(Metrics other) {
+            if (other == null) return this;
+            long ttft = firstTokenMs >= 0 ? firstTokenMs : other.firstTokenMs;
+            return new Metrics(
+                    ttft,
+                    modelDurationMs + other.modelDurationMs,
+                    toolDurationMs + other.toolDurationMs,
+                    toolCalls + other.toolCalls,
+                    toolErrors + other.toolErrors,
+                    eagerToolHits + other.eagerToolHits);
+        }
+    }
 
     /** Typed structured-output result paired with the full {@link AgentResponse}. */
     public record Structured<T>(T value, AgentResponse response) {
@@ -30,6 +63,11 @@ public record AgentResponse(
         allMessages = allMessages == null ? List.of() : List.copyOf(allMessages);
         usage = usage == null ? Usage.ZERO : usage;
         duration = duration == null ? Duration.ZERO : duration;
+        metrics = metrics == null ? Metrics.EMPTY : metrics;
+    }
+
+    public double cacheHitRate() {
+        return usage.cacheHitRate();
     }
 
     public String text() {

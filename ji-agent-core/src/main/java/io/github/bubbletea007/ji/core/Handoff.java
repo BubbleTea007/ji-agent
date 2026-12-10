@@ -257,6 +257,7 @@ public final class Handoff {
                 List<Message> legInput = initialInput;
                 List<Message> aggregatedNew = new ArrayList<>();
                 Usage totalUsage = Usage.ZERO;
+                AgentResponse.Metrics totalMetrics = AgentResponse.Metrics.EMPTY;
                 int totalTurns = 0;
                 int handoffs = 0;
                 Message.Assistant finalMessage = null;
@@ -308,6 +309,7 @@ public final class Handoff {
                     finalMessage = legResponse.finalMessage();
                     aggregatedNew.addAll(legResponse.newMessages());
                     totalUsage = totalUsage.plus(legResponse.usage());
+                    totalMetrics = totalMetrics.plus(legResponse.metrics());
                     totalTurns += legResponse.turns();
 
                     Transfer transfer = capturedTransfer.get();
@@ -336,7 +338,8 @@ public final class Handoff {
                         history.snapshot(),
                         totalUsage,
                         totalTurns,
-                        Duration.between(started, Instant.now()));
+                        Duration.between(started, Instant.now()),
+                        totalMetrics);
                 outerEvents.accept(new AgentEvent.AgentEnd(response));
                 return response;
             } catch (RuntimeException | Error error) {

@@ -99,6 +99,12 @@ final class Run {
     private String runPromptBase;
     private String runPromptOverride;
     private Usage totalUsage = Usage.ZERO;
+    private long firstTokenMs = -1;
+    private long modelDurationMs;
+    private long toolDurationMs;
+    private int toolCalls;
+    private int toolErrors;
+    private int eagerToolHits;
 
     Run(AgentSession session, Config config) {
         this.agent = session.agent();
@@ -268,7 +274,14 @@ final class Run {
             }
 
             return new AgentResponse(
-                    last, newMessages, history, totalUsage, turn, Duration.between(started, Instant.now()));
+                    last,
+                    newMessages,
+                    history,
+                    totalUsage,
+                    turn,
+                    Duration.between(started, Instant.now()),
+                    new AgentResponse.Metrics(
+                            firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits));
         } catch (JiException e) {
             JiException normalized = normalizeTimeout(e);
             throw normalized != null ? normalized : e;
@@ -283,6 +296,7 @@ final class Run {
                 new AtomicReference<>(effState.model().info());
         List<Message.ToolResult> turnToolResults = new ArrayList<>();
         AtomicBoolean modelStarted = new AtomicBoolean();
+        AtomicReference<ToolBatch.EagerDispatcher> eagerRef = new AtomicReference<>();
         Message.Assistant turnReply = null;
 
         tracker.started = true;
@@ -299,7 +313,7 @@ final class Run {
             resolveTools(effState, declared, callable);
 
             Message.Assistant reply =
-                    invokeModel(tc.turn(), effState, declared, callable, modelStarted, activeModelInfo);
+                    invokeModel(tc.turn(), effState, declared, callable, modelStarted, activeModelInfo, eagerRef);
             turnReply = reply;
             tracker.reply = reply;
             totalUsage = totalUsage.plus(reply.usage());
@@ -309,44 +323,57 @@ final class Run {
             tracker.hadToolCalls = !calls.isEmpty();
             if (!calls.isEmpty()) {
                 if (cancel.isCancelled() || timedOut.get()) {
+                    discardEager(eagerRef);
                     commitSkippedToolCalls(calls, turnToolResults);
                     checkAbortOrTimeout();
                 }
                 if (reply.stopReason() == StopReason.LENGTH) {
+                    discardEager(eagerRef);
                     List<Message.ToolResult> truncated = failTruncatedToolCalls(calls);
                     turnToolResults.addAll(truncated);
                     commit(truncated, true);
                 } else {
-                    ToolBatch.Batch batch = new ToolBatch(
-                                    interceptors,
-                                    session.id(),
-                                    tc.turn(),
-                                    declared,
-                                    callable,
-                                    cancel,
-                                    session.signals(),
-                                    emit)
-                            .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
-                                Message.ToolResult msg = entry.msg();
-                                turnToolResults.add(msg);
-                                commitOne(msg, true);
-                                if (entry.usage() != null && entry.usage().totalTokens() > 0) {
-                                    String provider = null;
-                                    String modelId = null;
-                                    if (entry.result().details() instanceof AgentResponse sub
-                                            && sub.finalMessage() != null) {
-                                        provider = sub.finalMessage().provider();
-                                        modelId = sub.finalMessage().model();
+                    long toolT0 = System.nanoTime();
+                    ToolBatch.Batch batch;
+                    try (ToolBatch.EagerDispatcher eager = eagerRef.getAndSet(null)) {
+                        batch = new ToolBatch(
+                                        interceptors,
+                                        session.id(),
+                                        tc.turn(),
+                                        declared,
+                                        callable,
+                                        cancel,
+                                        session.signals(),
+                                        emit)
+                                .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), eager, entry -> {
+                                    Message.ToolResult msg = entry.msg();
+                                    toolCalls++;
+                                    if (msg.isError()) toolErrors++;
+                                    turnToolResults.add(msg);
+                                    commitOne(msg, true);
+                                    if (entry.usage() != null && entry.usage().totalTokens() > 0) {
+                                        String provider = null;
+                                        String modelId = null;
+                                        if (entry.result().details() instanceof AgentResponse sub
+                                                && sub.finalMessage() != null) {
+                                            provider = sub.finalMessage().provider();
+                                            modelId = sub.finalMessage().model();
+                                        }
+                                        session.history()
+                                                .appendUsage(
+                                                        "tool:" + msg.toolName(), provider, modelId, entry.usage());
                                     }
-                                    session.history()
-                                            .appendUsage("tool:" + msg.toolName(), provider, modelId, entry.usage());
-                                }
-                            });
+                                });
+                    } finally {
+                        toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
+                    }
                     totalUsage = totalUsage.plus(batch.usage());
+                    eagerToolHits += batch.eagerHits();
                     tracker.batchTerminated = batch.terminated();
                     if (batch.terminalError() != null) throw batch.terminalError();
                 }
             } else {
+                discardEager(eagerRef);
                 checkAbortOrTimeout();
             }
 
@@ -362,6 +389,7 @@ final class Run {
                     TurnOutcome.Action.DEFAULT,
                     List.of());
         } catch (RuntimeException | Error error) {
+            discardEager(eagerRef);
             livePartial = null;
             JiException normalized = normalizeTimeout(error);
             if (turnReply == null) {
@@ -401,6 +429,8 @@ final class Run {
             ToolResult err = ToolResult.error(reason);
             emit.accept(new AgentEvent.ToolExecutionEnd(call, err, 0, parentId));
             Message.ToolResult msg = Message.toolResult(call.id(), call.name(), err.content(), true);
+            toolCalls++;
+            toolErrors++;
             out.add(msg);
             commitOne(msg, true);
         }
@@ -466,9 +496,16 @@ final class Run {
                     + "\" was not executed: the response hit the output token limit, so its arguments may be "
                     + "truncated. Re-issue the tool call with complete arguments.");
             emit.accept(new AgentEvent.ToolExecutionEnd(call, err, 0, parentId));
+            toolCalls++;
+            toolErrors++;
             results.add(Message.toolResult(call.id(), call.name(), err.content(), true));
         }
         return List.copyOf(results);
+    }
+
+    private static void discardEager(AtomicReference<ToolBatch.EagerDispatcher> ref) {
+        ToolBatch.EagerDispatcher existing = ref.getAndSet(null);
+        if (existing != null) existing.discardAll();
     }
 
     private Message.Assistant invokeModel(
@@ -477,7 +514,8 @@ final class Run {
             Map<String, AgentTool<?>> declared,
             Map<String, AgentTool<?>> callable,
             AtomicBoolean modelStarted,
-            AtomicReference<ModelInfo> activeModelInfo) {
+            AtomicReference<ModelInfo> activeModelInfo,
+            AtomicReference<ToolBatch.EagerDispatcher> eagerRef) {
         List<AgentTool<?>> initialTools = List.copyOf(declared.values());
         String initialPrompt = assembleSystemPrompt(state.systemPrompt(), initialTools);
         var req = new ChatModel.Request(
@@ -528,12 +566,36 @@ final class Run {
                         if (modelStarted.compareAndSet(false, true)) {
                             emit.accept(new AgentEvent.MessageStart(partial.snapshot()));
                         }
+                        discardEager(eagerRef);
+                        ToolBatch.EagerDispatcher eager = agent.toolExecutionMode() == Agent.ToolExecutionMode.PARALLEL
+                                ? new ToolBatch.EagerDispatcher(
+                                        interceptors,
+                                        session.id(),
+                                        turn,
+                                        Map.copyOf(declared),
+                                        Map.copyOf(callable),
+                                        c.cancellation(),
+                                        session.signals(),
+                                        config.parentToolCallId())
+                                : null;
+                        eagerRef.set(eager);
+                        long modelT0 = System.nanoTime();
                         try {
                             return c.model().chat(finalReq, c.cancellation(), ev -> {
+                                if (firstTokenMs < 0) {
+                                    firstTokenMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
+                                }
                                 partial.apply(ev);
                                 emit.accept(new AgentEvent.MessageUpdate(partial.snapshot(), ev));
+                                if (eager != null && ev instanceof AssistantEvent.ToolCallEnd(var tc)) {
+                                    eager.onToolCallEnd(tc);
+                                }
                             });
+                        } catch (RuntimeException | Error err) {
+                            discardEager(eagerRef);
+                            throw err;
                         } finally {
+                            modelDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
                             livePartial = null;
                         }
                     })

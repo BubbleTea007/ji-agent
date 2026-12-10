@@ -62,7 +62,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         Optional<List<Message>> compact(Compaction compaction);
 
         /**
-         * Lazy compaction entrypoint allowing {@code SessionHook}s to veto or override before the
+         * Lazy compaction entrypoint allowing {@code SessionInterceptor}s to veto or override before the
          * default summarizer runs.
          */
         default Optional<List<Message>> compact(Compaction.Request request, Supplier<Compaction> summarizer) {
@@ -76,7 +76,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         /** Records auxiliary model usage (e.g. subagent tool calls) outside main assistant messages. */
         default void appendUsage(String source, String provider, String modelId, Usage usage) {}
 
-        /** Resets history; returns {@code false} if vetoed by a {@code SessionHook}. */
+        /** Resets history; returns {@code false} if vetoed by a {@code SessionInterceptor}. */
         default boolean reset() {
             return true;
         }
@@ -313,7 +313,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (current != null) current.awaitDone();
     }
 
-    /** Resets conversation history and queues unless vetoed by a {@code SessionHook}. */
+    /** Resets conversation history and queues unless vetoed by a {@code SessionInterceptor}. */
     public boolean reset() {
         stateLock.lock();
         try {

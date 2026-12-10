@@ -20,7 +20,7 @@ public record Compaction(
         OVERFLOW
     }
 
-    /** Metadata describing why a compaction was triggered, passed to {@code SessionHook} prior to summarization. */
+    /** Metadata describing why a compaction was triggered, passed to {@code SessionInterceptor} prior to summarization. */
     public record Request(Reason reason, boolean willRetry, CancellationToken cancellation) {
         public Request {
             reason = reason == null ? Reason.MANUAL : reason;
