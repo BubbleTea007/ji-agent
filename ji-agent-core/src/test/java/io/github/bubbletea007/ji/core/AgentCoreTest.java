@@ -434,4 +434,84 @@ class AgentCoreTest {
                         && r.isError()
                         && r.text().contains("Loop guard"));
     }
+
+    @Test
+    void handoffTransfersControlWithStickySessionCyclicGraphInputFilterAndBudgetGuard() {
+        FauxChatModel triageModel =
+                new FauxChatModel().enqueueToolCall("h1", "transfer_to_billing", Map.of("reason", "duplicate charge"));
+        FauxChatModel billingModel =
+                new FauxChatModel().enqueueText("Please share your invoice ID.").enqueueText("Refunded invoice #42.");
+
+        AtomicReference<Agent> triageRef = new AtomicReference<>();
+        Agent billing = Agent.builder(billingModel)
+                .systemPrompt("Billing specialist")
+                .tool(Handoff.to("transfer_to_triage", "Return to triage", triageRef::get))
+                .build();
+        Agent triage = Agent.builder(triageModel)
+                .systemPrompt("Triage desk")
+                .tool(Handoff.builder("transfer_to_billing", "Route to billing", billing)
+                        .inputFilter(msgs -> msgs.subList(Math.max(0, msgs.size() - 3), msgs.size()))
+                        .build())
+                .build();
+        triageRef.set(triage);
+
+        List<Handoff.Event> handoffs = new ArrayList<>();
+        List<AgentEvent> observed = new ArrayList<>();
+        Handoff.Runner runner = Handoff.from(triage).onHandoff(handoffs::add);
+
+        try (Handoff.Session session = runner.newSession("ho-1")) {
+            // Turn 1: triage transfers control to billing within a single unified AgentResponse.
+            AgentResponse turn1 =
+                    session.stream("I was charged twice").onEvent(observed::add).complete();
+            assertThat(turn1.text()).isEqualTo("Please share your invoice ID.");
+            assertThat(turn1.turns()).isEqualTo(2);
+            assertThat(session.currentAgent()).isSameAs(billing);
+            assertThat(handoffs).singleElement().satisfies(e -> {
+                assertThat(e.from()).isSameAs(triage);
+                assertThat(e.to()).isSameAs(billing);
+                assertThat(e.reason()).isEqualTo("duplicate charge");
+                assertThat(e.handoffCount()).isEqualTo(1);
+            });
+            // Single outer AgentStart & single outer AgentEnd contract.
+            assertThat(observed.stream()
+                            .filter(AgentEvent.AgentStart.class::isInstance)
+                            .count())
+                    .isEqualTo(1);
+            assertThat(observed.stream()
+                            .filter(AgentEvent.AgentEnd.class::isInstance)
+                            .count())
+                    .isEqualTo(1);
+
+            // Turn 2: sticky routing goes directly to billing without hitting triage again.
+            AgentResponse turn2 = session.run("Invoice #42");
+            assertThat(turn2.text()).isEqualTo("Refunded invoice #42.");
+            assertThat(triageModel.requests()).hasSize(1);
+            assertThat(billingModel.requests()).hasSize(2);
+
+            // Reset restores entry agent back to triage.
+            assertThat(session.reset()).isTrue();
+            assertThat(session.currentAgent()).isSameAs(triage);
+        }
+
+        // Ping-pong loop exceeds maxHandoffs and throws BUDGET_EXCEEDED.
+        FauxChatModel pingA = new FauxChatModel()
+                .onRequest((c, o) -> new FauxChatModel()
+                        .enqueueToolCall("a", "to_b", Map.of())
+                        .complete(c, o));
+        FauxChatModel pingB = new FauxChatModel()
+                .onRequest((c, o) -> new FauxChatModel()
+                        .enqueueToolCall("b", "to_a", Map.of())
+                        .complete(c, o));
+        AtomicReference<Agent> aRef = new AtomicReference<>();
+        Agent agentB =
+                Agent.builder(pingB).tool(Handoff.to("to_a", "To A", aRef::get)).build();
+        Agent agentA =
+                Agent.builder(pingA).tool(Handoff.to("to_b", "To B", agentB)).build();
+        aRef.set(agentA);
+
+        assertThatThrownBy(() -> Handoff.from(agentA).maxHandoffs(2).run("ping"))
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.BUDGET_EXCEEDED);
+    }
 }
