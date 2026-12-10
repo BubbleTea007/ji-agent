@@ -26,10 +26,11 @@
 
 * **Single runtime dependency in core**: `ji-agent-core` depends **only** on `tools.jackson.core:jackson-databind` (Jackson 3) — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, zero file/process I/O.
 * **Native Java 21**: built directly on `java.net.http.HttpClient` HTTP/2 SSE streaming, Virtual Threads, `sealed interface`s, and `record`s.
-* **Pi-inspired agent primitives**:
-  * **Unified `Agent` & `AgentSession`**: immutable thread-safe `Agent` blueprint, stateful `AgentSession` with `steer()` / `followUp()` queues, cancellation, token/turn/timeout guardrails, and composable subagents (`agent.asTool(...)`).
-  * **4-stage stack-scoped `AgentInterceptor`**: symmetric `Run → Turn → Model → Tool` around-interception for request/response mutation, guardrails, human-in-the-loop `Approval` + `SignalBus`, and lazy compaction.
-  * **Append-only session tree (`SessionManager`)**: crash-resilient JSONL journal with branch navigation (`navigateWithSummary`), `fork`, `ContextEdit`, `label`, `rename`, non-destructive `Compactor` (threshold + overflow auto-recovery), and `SessionHook`.
+* **Pi-inspired agent kernel primitives**:
+  * **KV-cache-first protocol & streaming execution**: canonical sorted JSON serialization across all providers, automatic Anthropic sliding multi-turn cache breakpoints (≤ 4), automatic eager streaming tool dispatch for `.readOnly()` tools under `PARALLEL` mode (with read-after-write barrier), and zero-dependency `AgentResponse.Metrics` (`firstTokenMs`, `modelDurationMs`, `toolDurationMs`, `eagerToolHits`, `cacheHitRate()`).
+  * **Unified `Agent`, `AgentSession` & `Handoff`**: immutable thread-safe `Agent` blueprint, stateful `AgentSession` with `steer()` / `followUp()` queues, cancellation, token/turn/timeout guardrails, subagent tools (`agent.asTool(...)`), peer-to-peer `Handoff`, and zero-cache-busting progressive `ToolSearch` for large MCP/tool catalogs.
+  * **4-stage stack-scoped `AgentInterceptor` & `Interceptors`**: symmetric `Run → Turn → Model → Tool` around-interception paired with zero-dependency built-in middleware (`Interceptors.dynamicContext`, `parallelGuard`, `offloadToolOutput`, `truncateToolOutput`, `cacheReadOnlyTools`, `loopGuard`, `toolPolicy` / `requireBefore`, `softLanding`, `verifyBeforeFinish`, `limitToolConcurrency`, `escalateModel`), human-in-the-loop `Approval` + `SignalBus`, and lazy compaction.
+  * **Append-only session tree (`SessionManager`)**: crash-resilient JSONL journal with branch navigation (`navigateWithSummary`), `fork`, `ContextEdit`, `label`, `rename`, non-destructive CJK-aware `Compactor` (threshold + overflow auto-recovery + failure preservation), and `SessionInterceptor`.
 * **Architecture purity enforced by ArchUnit**: 3 flat cycle-free core packages (`ji.ai`, `ji.core`, `ji.session`), zero `internal` package, zero Jackson/MCP type leakage in public APIs (including generic signatures).
 
 ---
@@ -39,10 +40,10 @@
 | Module | Artifact | Description |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | Standalone Bill of Materials aligning all `ji-*` versions |
-| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Chat/Responses), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, `Models`, `ProviderHook`, `ModelRegistry`, `Agent`, `AgentSession`, `Handoff`, `@Tool`, structured outputs, `AgentInterceptor`, `Approval`, `SignalBus`, `SessionManager`, `Compactor` |
+| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Chat/Responses), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, canonical JSON & KV-cache breakpoints, eager read-only tool dispatch, `Models`, `HttpInterceptor`, `ModelRegistry`, `Agent`, `AgentSession`, `Handoff`, `ToolSearch`, `@Tool`, structured outputs, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`, `SessionManager`, `SessionInterceptor`, `Compactor` |
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
 | **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
-| **Eval & Testing** | `io.github.bubbletea007:ji-eval` | Zero-extra-dependency agent testing & CI evaluation (`MockChatModel`, `RecordingChatModel` VCR JSONL record/replay, `Grader` trajectory & LLM-as-a-Judge, concurrent `Eval` suites) |
+| **Eval & Testing** | `io.github.bubbletea007:ji-eval` | Zero-extra-dependency agent testing & CI evaluation (`MockChatModel`, `RecordingChatModel` & `RecordingTools` VCR JSONL record/replay, `Grader` trajectory & LLM-as-a-Judge, concurrent `Eval` suites) |
 | **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans (OpenAI/Anthropic/Gemini), `ModelRegistry`, `Workspace`, `SessionManager`, `Compactor`, declarative `McpPlugin` (`ji.mcp.servers.*`), event listeners, and proxy-safe `@Tool` discovery |
 
 ---
@@ -107,7 +108,7 @@
 ### 1. Two-Line Agent
 
 ```java
-Agent agent = Agent.of(Models.openai("gpt-5-mini").build(), "You are a concise Java assistant.");
+Agent agent = Agent.of(Models.openai("gpt-6.2-sol").build(), "You are a concise Java assistant.");
 System.out.println(agent.run("Explain Java 21 virtual threads in 2 sentences.").text());
 ```
 
@@ -121,7 +122,7 @@ public final class WeatherService {
     }
 }
 
-Agent agent = Agent.builder(Models.openai("gpt-5-mini").build())
+Agent agent = Agent.builder(Models.openai("gpt-6.2-sol").build())
         .systemPrompt("You are a helpful Java assistant.")
         .toolsFrom(new WeatherService())
         .build();
@@ -134,12 +135,12 @@ AgentResponse response = agent.stream("What's the weather in Hangzhou?")
 ### 3. OpenAI-Compatible Provider (DeepSeek / OpenRouter), Retry & Fallback
 
 ```java
-ChatModel resilient = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
+ChatModel resilient = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
         .provider("deepseek")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
-        .dialect(Models.Dialect.DEEPSEEK)
-        .hook(ProviderHook.mutateBody((body, req) -> body.put("custom_param", true)))
+        .extraBody("thinking", Map.of("type", "enabled"))
+        .interceptor(HttpInterceptor.beforeRequest(call -> call.withBody("custom_param", true)))
         .build()
         .withRetry(3)
         .withFallback(backupModel);
@@ -178,15 +179,17 @@ ji:
       provider: deepseek
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-reasoner
-      dialect: deepseek
+      model: deepseek-v4-pro
+      extra-body:
+        thinking:
+          type: enabled
       reasoning: true
       max-retries: 2
       primary: true
     claude:
       type: anthropic
       api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-4-6
+      model: claude-sonnet-5-5
   agent:
     system-prompt: "You are Ji."
   workspace:
@@ -202,7 +205,7 @@ ji:
 
 * **[Complete Integration Guide (English)](docs/integration-guide.md)** — Models, tools, structured outputs, interceptors, HITL approvals, append-only session tree, compaction, workspace sandboxing, MCP, Spring Boot 4, and production checklist.
 * **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** — 从零到生产的完整中文接入指南。
-* **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `DeepSeekDialectExample`, `AcpStdioExample`).
+* **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `CompatibleProviderExample`, `AcpStdioExample`).
 
 ---
 

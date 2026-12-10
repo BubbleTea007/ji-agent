@@ -10,7 +10,7 @@
 
 1. [环境要求与模块选型](#1-环境要求与模块选型)
 2. [Maven 依赖引入](#2-maven-依赖引入)
-3. [模型接入、协议方言与容错路由 (`ji.ai`)](#3-模型接入协议方言与容错路由-jiai)
+3. [模型接入与容错路由 (`ji.ai`)](#3-模型接入与容错路由-jiai)
 4. [构建 Agent、工具开发与结构化输出 (`ji.core`)](#4-构建-agent工具开发与结构化输出-jicore)
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
@@ -37,11 +37,11 @@
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、Schema、流式事件、取消令牌与异常。
-* `ji.core`：不可变 `Agent`、`AgentSession`、`Handoff`、`AgentTool`、`AgentInterceptor`、`Approval`、`SignalBus`。
-* `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionHook`、`Compactor`。
+* `ji.core`：不可变 `Agent`、`AgentSession`、`Handoff`、`ToolSearch`、`AgentTool`、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`。
+* `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionInterceptor`、`Compactor`。
 * `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
-* `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`RecordingChatModel`、`Grader`、`Eval`）。
+* `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
 * `ji.spring`：Spring Boot 4 自动配置与 `@ConfigurationProperties`。
 
 ---
@@ -104,62 +104,54 @@
 
 ---
 
-## 3. 模型接入、协议方言与容错路由 (`ji.ai`)
+## 3. 模型接入与容错路由 (`ji.ai`)
 
 ### 3.1 官方 OpenAI / Anthropic / Google Gemini 与兼容端点
 
 `Models` 直接基于 JDK 21 `java.net.http.HttpClient` HTTP/2 SSE 实现，不依赖任何第三方 AI SDK。
 
 ```java
-// 1) OpenAI Chat Completions（未显式传 apiKey 时自动读取环境变量 OPENAI_API_KEY）
-ChatModel gpt = Models.openai("gpt-5-mini").build();
+// 1) OpenAI（官方端点默认走 Responses API；未显式传 apiKey 时自动读取 OPENAI_API_KEY）
+ChatModel gpt = Models.openai("gpt-6.2-sol").build();
 
-// 2) OpenAI Responses API
-ChatModel responsesModel = Models.openai("gpt-5-mini")
+// 2) OpenAI 旗舰（apiMode 可选：官方端点默认 RESPONSES，兼容端点默认 CHAT_COMPLETIONS）
+ChatModel astra = Models.openai("gpt-6.2-astra")
         .apiMode(Models.ApiMode.RESPONSES)
         .build();
 
-// 3) Anthropic Messages API（未显式传 apiKey 时自动读取环境变量 ANTHROPIC_API_KEY）
-ChatModel claude = Models.anthropic("claude-sonnet-4-6")
-        .cacheControl(true)
+// 3) Anthropic Messages API（自动读取 ANTHROPIC_API_KEY；自适应思考 + 顶层自动缓存）
+ChatModel claude = Models.anthropic("claude-sonnet-5-5")
+        .extraBody("cache_control", Map.of("type", "ephemeral", "ttl", "1h")) // 可选覆盖默认 5m 自动缓存
         .build();
 
-// 4) Google Gemini 原生流式 API（未显式传 apiKey 时在官方端点读取 GEMINI_API_KEY；
-//    原生支持 Gemini 2.5 thinkingBudget、Gemini 3 thinkingLevel + thoughtSignature 与标准 JSON Schema）
-ChatModel gemini = Models.gemini("gemini-2.5-pro").build();
+// 4) Google Gemini 原生流式 API（官方端点读取 GEMINI_API_KEY；
+//    原生支持 thinkingLevel + thoughtSignature 与标准 JSON Schema）
+ChatModel gemini = Models.gemini("gemini-4-neon").build();
 
-// 5) OpenAI 兼容厂商（compatible() 不会隐式回退读取 OPENAI_API_KEY）
-ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
+// 5) OpenAI 兼容厂商（默认 Chat Completions；若服务端回传 reasoning_content 自动原样回放；
+//    厂商扩展参数统一走 extraBody，按请求动态映射走 HttpInterceptor）
+ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
         .provider("deepseek")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
-        .dialect(Models.Dialect.DEEPSEEK)
+        .extraBody("thinking", Map.of("type", "enabled"))
         .timeout(Duration.ofSeconds(60))
         .build();
 ```
 
-内置 `Models.Dialect` 预设：
+`Models.Builder` 同时支持 `.apiKeySupplier(Supplier<String>)`（动态密钥）、`.httpProxy("http://host:port")`、`.defaultMaxTokens(...)`、`.contextWindow(...)`、`.extraBody(key, value)`（所有厂商通用的模型级顶层 JSON 扩展参数，优先级低于单次请求 `ChatOptions.Builder.extraBody(...)`）与 `.interceptor(HttpInterceptor)`。
 
-| 预设 | `maxTokensField` | `thinkingFormat` | `structuredOutputMode` | 适用说明 |
-|---|---|---|---|---|
-| `Dialect.STANDARD` | `max_completion_tokens` | `OPENAI` | `JSON_SCHEMA` | OpenAI 官方端点（支持 `developer` 角色、`store: false`、strict tools） |
-| `Dialect.COMPATIBLE` | `max_tokens` | `NONE` | `JSON_OBJECT` | 通用 OpenAI 兼容网关 |
-| `Dialect.DEEPSEEK` | `max_tokens` | `DEEPSEEK` | `JSON_OBJECT` | DeepSeek（助手消息回传 `reasoning_content`） |
-| `Dialect.OPENROUTER` | `max_tokens` | `OPENROUTER` | `JSON_SCHEMA` | OpenRouter 兼容端点 |
+### 3.2 `HttpInterceptor` 传输层拦截
 
-`Models.Builder` 同时支持 `.apiKeySupplier(Supplier<String>)`（动态密钥）、`.httpProxy("http://host:port")`、`.defaultMaxTokens(...)`、`.contextWindow(...)` 与 `.hook(ProviderHook)`。
-
-### 3.2 `ProviderHook` 传输层拦截
-
-`ProviderHook` 环绕整个 HTTP + SSE 请求生命周期，认证头校验在 `ProviderHook` 链执行之后触发，因此可在 Hook 中动态注入自定义认证头或修改请求体：
+`HttpInterceptor` 环绕整个 HTTP + SSE 请求生命周期，认证头校验在拦截器链执行之后触发，因此可在拦截器中动态注入自定义认证头或修改请求体：
 
 ```java
 ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model")
-        .hook(ProviderHook.beforeRequest(call -> call
+        .interceptor(HttpInterceptor.beforeRequest(call -> call
                 .withHeader("Authorization", "Bearer " + fetchDynamicToken())
+                .withBody("trace_id", call.request().sessionId())
                 .onResponse((status, headers) -> {/* 观测响应状态与响应头 */})
                 .onSseEvent((eventType, data) -> {/* 观测原始 SSE 帧 */})))
-        .hook(ProviderHook.mutateBody((body, req) -> body.put("trace_id", req.sessionId())))
         .build();
 ```
 
@@ -322,11 +314,12 @@ AgentResponse response = agent.stream("分析当前架构")
 CompletableFuture<AgentResponse> future = agent.stream("后台任务").completeAsync();
 ```
 
-### 5.2 运行护栏与工具并发模式
+### 5.2 运行护栏、流式提前派发、`ToolSearch` 与内核指标
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 或 SEQUENTIAL
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 默认值；.readOnly() 幂等工具在流式块闭合时自动提前派发
+        .plugin(ToolSearch.of(manyMcpTools))                 // 将海量工具标为 DEFERRED，仅暴露固定 search_tools/invoke_tool（保 KV-Cache）
         .maxTurns(20)                                        // 0 表示不限制
         .runTimeout(Duration.ofSeconds(60))                  // 单次运行总超时
         .maxTotalTokens(100_000)                             // 单次运行累计 Token 上限，超限抛 BUDGET_EXCEEDED
@@ -336,44 +329,58 @@ Agent agent = Agent.builder(model)
         })
         .build();
 
+AgentResponse res = agent.run("排查故障原因");
+AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits
+double cacheHitRate = res.cacheHitRate();
+
 // 从共享单例 Agent 无副作用派生变体
 Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTurns(5).build();
 ```
 
-> 默认 `thinkingLevel` 为 `null`（不强制下发 thinking/reasoning 字段，遵循模型自身默认行为）。仅当你显式调用 `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` 时才按协议下发对应字段。
+> **内核级性能与准确率保障**：
+> * `JsonCodec` 默认强制按字典序规范化序列化所有 Map 键，彻底避免三家协议、`loopGuard` 与 VCR 指纹的隐式缓存击穿；OpenAI Responses 将系统提示词前置为 `developer` 消息吃满前缀缓存；`AnthropicProtocol` 默认启用顶层自动 `cache_control`（可通过 `extraBody` 覆盖为 `ttl: "1h"` 等任意扩展参数）。
+> * `ToolExecutionMode.PARALLEL` 下，标记 `.readOnly()`（`readOnly = true, idempotent = true`）的工具会在全部 4 种流式协议（OpenAI Chat Completions / Responses / Anthropic / Gemini）的 `ToolCallEnd` 闭合瞬间提前在虚拟线程起跑并施加写后读（RAW）屏障；包含 `.sequential()` 工具的混合批次采用分段屏障调度，不再整批退化为串行。
+> * `ToolSearch` 内置零依赖驼峰/蛇形分词 + CJK 二元 Bigram 与 BM25 IDF 打分，并支持通过 `ToolSearch.Builder.retriever(...)` 插拔自定义检索器。
+> * `Schema.validateToolArguments` 校验前自动执行无损标量强转（`"42"` → `42L`、`"3.5"` → `3.5`、`"true"` → `true`），未知工具调用按编辑距离自动提示最接近工具名（`Did you mean: "..."?`）。
+> * 默认 `thinkingLevel` 为 `null`（遵循模型自身默认行为）；显式调用 `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` 才会覆盖下发。
 
 ---
 
 ## 6. 生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)
 
-### 6.1 四阶段栈式拦截器（`AgentInterceptor`）
+### 6.1 四阶段栈式拦截器（`AgentInterceptor` 与 `Interceptors`）
 
-执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，每个阶段都提供函数式便捷工厂：
+执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，`AgentInterceptor` 保持纯粹的四阶段 SPI 与函数式适配器，所有开箱即用的生产运行时中间件统一收口在 `Interceptors` 中：
 
 ```java
-// 1) 运行前动态追加系统提示或注入上下文消息
-AgentInterceptor injectCtx = AgentInterceptor.beforeRun(call -> call
-        .appendSystemPrompt("当前用户角色：只读访客")
-        .injectContext(Message.user("背景信息：仅回答公开文档内容")));
+// 1) 动静上下文物理隔离：仅在当次模型调用尾部挂载易变状态，不改 systemPrompt（保 KV-Cache）且不写入历史
+AgentInterceptor dynamicCtx = Interceptors.dynamicContext(call ->
+        "当前 UTC 时间：" + Instant.now() + " | 第 " + call.turn() + " 轮");
 
-// 2) 内置生产防爆护栏（工具输出截断 + 重复调用死循环熔断）与自定义守卫短路
-AgentInterceptor guardrails = AgentInterceptor.truncateToolOutput(32_000)
-        .andThen(AgentInterceptor.loopGuard(3))
+// 2) 并行输入护栏与写前屏障（正常请求零延迟，触发即刻取消在途流并抛 JiException.Code.GUARDRAIL）
+AgentInterceptor inputGuard = Interceptors.parallelGuard(call ->
+        call.inputMessages().toString().contains("DROP TABLE") ? "拦截高危 SQL 请求" : null);
+
+// 3) 可逆产物卸载 / 只读工具按会话隔离 TTL 缓存 / 时序前置策略守卫（FSM）/ 死循环熔断
+AgentInterceptor guardrails = Interceptors.offloadToolOutput(32_000, (call, fullText) -> artifactStore.put(fullText))
+        // 使用 ji-agent Workspace 时可直接用 workspace.offloadToolOutput(32_000) 落盘到 .ji/artifacts/
+        // 也可使用 Interceptors.truncateToolOutput(32_000) 做纯内存头尾截断
+        .andThen(Interceptors.cacheReadOnlyTools(Duration.ofSeconds(30), 128))
+        .andThen(Interceptors.requireBefore("refund", "lookup_order")) // 或 Interceptors.toolPolicy(...)
+        .andThen(Interceptors.loopGuard(3))
         .andThen(AgentInterceptor.guardTool(call ->
                 "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
                         ? ToolResult.error("禁止执行危险删除命令")
                         : null));
 
-// 3) 环绕模型调用（统计耗时、改写请求、自定义重试或惰性压缩）
-AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
-    long start = System.nanoTime();
-    Message.Assistant reply = next.proceed(call);
-    long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-    return reply;
-});
+// 4) 预算软着陆、完成前确定性验证闭环（Gather->Act->Verify）、工具并发度限流与连续报错升级强模型
+AgentInterceptor budgetAndRouting = Interceptors.softLanding(15, Duration.ofSeconds(45))
+        .andThen(Interceptors.verifyBeforeFinish(2, outcome -> checkTestsPass(outcome)))
+        .andThen(Interceptors.limitToolConcurrency(8))
+        .andThen(Interceptors.escalateModel(strongModel, 2));
 
-Agent agent = Agent.builder(model)
-        .interceptor(injectCtx.andThen(guardrails).andThen(timer))
+Agent agent = Agent.builder(fastModel)
+        .interceptor(dynamicCtx.andThen(inputGuard).andThen(guardrails).andThen(budgetAndRouting))
         .build();
 ```
 
@@ -438,7 +445,7 @@ SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
 try (SessionManager sessions = SessionManager.builder(agent, store)
                 .cwd(Path.of(".").toAbsolutePath().toString())
                 .modelRegistry(ModelRegistry.of(primaryModel, fastModel))
-                .hook(SessionHook.onCompact((call, next) -> {
+                .interceptor(SessionInterceptor.aroundCompact((call, next) -> {
                     // 在调用摘要模型之前触发：返回 Optional.empty() 可取消压缩，
                     // 或通过 call.withCompaction(custom) 替换自定义摘要
                     return next.proceed(call);
@@ -468,7 +475,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     sessions.rename(session, "认证模块设计讨论");
     sessions.appendContextEdit("session-1", checkpoint, null); // null 表示在后续上下文中隐藏该条
     sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
-    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5-mini", new Usage(120, 20, 0, 0, 0, 140));
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-6-luna", new Usage(120, 20, 0, 0, 0, 140));
     Usage total = sessions.totalUsage("session-1"); // 自动汇总主对话、压缩、分支摘要、子代理及 appendUsage 用量
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
@@ -476,7 +483,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
 
 ### 7.3 自动与手动无损上下文压缩（`Compactor`）
 
-`Compactor` 实现了 `AgentInterceptor`，具备双重触发机制：
+`Compactor` 实现了 `AgentInterceptor`，内置中文/CJK 精准 Token 估算、摘要输入标注 `TOOL_ERROR` 以保留失败现场、摘要调用默认关闭长思考（`ThinkingLevel.OFF`，可通过 `withSummarizerOptions` 覆盖），并具备双重触发机制：
 1. **阈值预防压缩**：当估算 Token（含系统提示词、工具声明和历史消息）达到 `contextWindow - reserveTokens` 时自动压缩旧消息。
 2. **上下文溢出恢复**：当模型返回上下文超长错误时，自动执行强制推进压缩（含超大 `ToolResult` 尾部）并无感重试当轮请求。
 
@@ -521,8 +528,8 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 ```
 
 `StandardTools` 工具清单：
-* **只读工具（`READ_ONLY`）**：`read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤）、`grep`（流式正则搜索，上限保护）。
-* **读写与命令工具（`ALL` 额外包含）**：`write`、`edit`（精确文本替换）、`bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀）。
+* **只读工具（`READ_ONLY`）**：`read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
+* **读写与命令工具（`ALL` 额外包含）**：`write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff）、`bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀）。
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
@@ -534,7 +541,7 @@ try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
                         .stateless()) // 可选：直连无状态 MCP 2026-07-28（默认 AUTO 自动协商）
         .prefixToolNames(true)
-        .withMaxOutputChars(20_000)) {
+        .maxOutputChars(20_000)) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -571,9 +578,10 @@ AcpServer.builder(sessionManager)
 引入可选模块 `io.github.bubbletea007:ji-eval`（除 `ji-agent-core` 外零新增运行时依赖，不绑定任何测试框架），即可在单元测试与 CI 中运行确定性回放与多维度评估门禁：
 
 * **`MockChatModel`**：线程安全的可编排 `ChatModel`（`enqueueText`、`enqueueThinking`、`enqueueToolCall`、`enqueueStructured`、`enqueueError`、`onRequest`），自动记录全部请求（`requests()`、`callCount()`、`lastRequest()`）。
-* **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），支持按请求 SHA-256 指纹匹配（`MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`MatchMode.SEQUENTIAL`）。
+* **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），冻结模型响应，支持按请求 SHA-256 指纹匹配（`MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`MatchMode.SEQUENTIAL`）。
+* **`RecordingTools`**：与 `RecordingChatModel` 镜像对称的工具级 VCR 拦截器（`record`、`replay`、`auto`、`.onlyTools(...)`、`.excludeTools(...)`），冻结外部工具 I/O，用同一份生产快照离线回归新 Prompt、新模型或新压缩策略。
 * **`Grader`**：可组合 `@FunctionalInterface`，内置输出检查（`contains`、`matches`、`exactMatch`）、工具轨迹检查（`calledTool`、`notCalledTool`、`calledToolsInOrder`、`toolArgumentsMatch`、`noToolErrors`）、预算检查（`withinTurns`、`withinTokens`、`withinDuration`）以及结构化大模型裁判（`llmJudge(judgeModel, rubric, passThreshold)`）。
-* **`Eval`**：基于虚拟线程的并发数据集执行器，生成带可读 `summary()` 汇总表与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
+* **`Eval`**：基于虚拟线程的并发数据集执行器（支持 `.target(AgentRunner)` 或自定义 `.task(Function<Eval.Case, AgentResponse>)`），生成带可读 `summary()`（含 `cacheHit%`）与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
 
 ```java
 Eval.Report report = Eval.suite("support-eval")
@@ -604,12 +612,14 @@ ji:
       provider: deepseek                   # 逻辑 provider 名（用于 ModelRegistry 键）
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-reasoner             # 必填
-      api-mode: chat-completions           # chat-completions（默认） | responses
-      dialect: deepseek                    # standard | compatible | deepseek | openrouter
+      model: deepseek-v4-pro               # 必填
+      api-mode: chat-completions           # 可选：responses（OpenAI 官方端点默认） | chat-completions（兼容端点默认）
+      extra-body:
+        thinking:
+          type: enabled
       reasoning: true
       default-max-tokens: 8192
-      context-window: 128000
+      context-window: 1000000
       timeout: 60s
       http-proxy: ""                       # 可选 HTTP 代理，如 http://127.0.0.1:7890
       max-retries: 2                       # 最大重试次数（0 表示不重试）
@@ -617,8 +627,11 @@ ji:
     claude:
       type: anthropic
       api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-4-6
-      cache-control: true                  # 默认 true
+      model: claude-sonnet-5-5
+      extra-body:                          # 可选：模型级顶层 JSON 扩展字段（适用于所有厂商）
+        cache_control:
+          type: ephemeral
+          ttl: 1h
   agent:
     model: reasoner                        # 指定主模型 Bean 名或 provider/modelId（多模型且无 primary 时必填）
     system-prompt: "你是一个严谨的工程助手。"
@@ -657,10 +670,10 @@ ji:
 
 ### 9.2 自动装配与扩展点说明
 
-1. **多模型 Bean 与 `ModelRegistry`**：`ji.models.<name>` 会注册名为 `<name>` 的 `ChatModel` Bean，并自动汇聚到 `ModelRegistry` Bean；全局 `ProviderHook` Bean 会自动按 `@Order` 注入所有托管模型。
+1. **多模型 Bean 与 `ModelRegistry`**：`ji.models.<name>` 会注册名为 `<name>` 的 `ChatModel` Bean，并自动汇聚到 `ModelRegistry` Bean；全局 `HttpInterceptor` Bean 会自动按 `@Order` 注入所有托管模型。
 2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时自动注册的 `Compactor`）、`AgentPlugin`（含自动创建的 `Workspace` 与配置 `ji.mcp.servers.*` 时自动连接的 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
    * **避免循环依赖**：如果一个声明了 `@Tool` 的 Spring Bean 同时需要注入 `Agent`，请对该依赖添加 `@Lazy Agent`，或关闭 `ji.agent.scan-tool-beans=false` 改为显式注册 `@Bean AgentTool<?>`。
-3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionHook` 与 `SessionEvent.Listener` Bean。
+3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionInterceptor` 与 `SessionEvent.Listener` Bean。
 4. **条件退让**：未引入可选依赖 `ji-agent` 或 MCP SDK 时，Starter 自动跳过 `Workspace`、`JsonlSessionStore` 与 `McpPlugin`，仅装配核心 `ChatModel` / `Agent` / `Compactor` / `ModelRegistry`。
 
 ---
@@ -675,7 +688,8 @@ ji:
 | `PROVIDER` | 模型服务端 HTTP 4xx/5xx、网络故障或协议错误 | 429/5xx/网络抖动为 `true`，携带 `retryAfter()` |
 | `TIMEOUT` | HTTP 或单次 Run 超时 | 传输超时在未输出前可重试/降级 |
 | `ABORTED` | 被 `CancellationToken` 或 `session.abort()` 取消 | 否 |
-| `BUDGET_EXCEEDED` | 超过 `maxTotalTokens` 预算 | 否 |
+| `BUDGET_EXCEEDED` | 超过 `maxTurns`、`maxTotalTokens` 或 `maxHandoffs` 预算 | 否 |
+| `GUARDRAIL` | 触发并行输入护栏熔断（`Interceptors.parallelGuard`） | 否 |
 | `INVALID_JSON` | JSON 序列化/反序列化或结构化输出解析失败 | 否 |
 | `INVALID_CONFIG` | 模型/构建器配置非法 | 否 |
 | `TOOL` | 工具参数校验、路径越狱或工具内部错误 | 否 |

@@ -10,7 +10,7 @@
 
 1. [Requirements & Module Selection](#1-requirements--module-selection)
 2. [Maven Dependencies](#2-maven-dependencies)
-3. [Models, Dialects & Resilient Routing (`ji.ai`)](#3-models-dialects--resilient-routing-jiai)
+3. [Models & Resilient Routing (`ji.ai`)](#3-models--resilient-routing-jiai)
 4. [Building Agents, Tools & Structured Outputs (`ji.core`)](#4-building-agents-tools--structured-outputs-jicore)
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
@@ -37,11 +37,11 @@
 
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
-* `ji.core`: immutable `Agent`, `AgentSession`, `Handoff`, `AgentTool`, `AgentInterceptor`, `Approval`, `SignalBus`.
-* `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionHook`, `Compactor`.
+* `ji.core`: immutable `Agent`, `AgentSession`, `Handoff`, `ToolSearch`, `AgentTool`, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`.
+* `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionInterceptor`, `Compactor`.
 * `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
-* `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `RecordingChatModel`, `Grader`, `Eval`).
+* `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
 * `ji.spring`: Spring Boot 4 auto-configuration and `@ConfigurationProperties`.
 
 ---
@@ -104,62 +104,54 @@ Strict cycle-free package layering (enforced by ArchUnit):
 
 ---
 
-## 3. Models, Dialects & Resilient Routing (`ji.ai`)
+## 3. Models & Resilient Routing (`ji.ai`)
 
 ### 3.1 OpenAI, Anthropic, Google Gemini & OpenAI-Compatible Endpoints
 
 `Models` uses JDK 21's `java.net.http.HttpClient` over HTTP/2 SSE directly with zero vendor AI SDKs.
 
 ```java
-// 1) OpenAI Chat Completions (falls back to OPENAI_API_KEY when apiKey is omitted on the official host)
-ChatModel gpt = Models.openai("gpt-5-mini").build();
+// 1) OpenAI (defaults to Responses API on the official host; falls back to OPENAI_API_KEY)
+ChatModel gpt = Models.openai("gpt-6.2-sol").build();
 
-// 2) OpenAI Responses API
-ChatModel responsesModel = Models.openai("gpt-5-mini")
+// 2) OpenAI flagship (explicit apiMode optional: RESPONSES default on official host, CHAT_COMPLETIONS on compatible hosts)
+ChatModel astra = Models.openai("gpt-6.2-astra")
         .apiMode(Models.ApiMode.RESPONSES)
         .build();
 
-// 3) Anthropic Messages API (falls back to ANTHROPIC_API_KEY on the official host)
-ChatModel claude = Models.anthropic("claude-sonnet-4-6")
-        .cacheControl(true)
+// 3) Anthropic Messages API (falls back to ANTHROPIC_API_KEY; adaptive thinking + top-level automatic caching)
+ChatModel claude = Models.anthropic("claude-sonnet-5-5")
+        .extraBody("cache_control", Map.of("type", "ephemeral", "ttl", "1h")) // optional override (default: 5m ephemeral)
         .build();
 
-// 4) Google Gemini REST streaming API (falls back to GEMINI_API_KEY on the official host;
-//    supports Gemini 2.5 thinkingBudget, Gemini 3 thinkingLevel + thoughtSignature, and JSON Schema)
-ChatModel gemini = Models.gemini("gemini-2.5-pro").build();
+// 4) Google Gemini REST streaming API (falls back to GEMINI_API_KEY;
+//    supports thinkingLevel + thoughtSignature and standard JSON Schema)
+ChatModel gemini = Models.gemini("gemini-4-neon").build();
 
-// 5) OpenAI-compatible vendors (compatible() never leaks OPENAI_API_KEY to custom hosts)
-ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-reasoner")
+// 5) OpenAI-compatible vendors (Chat Completions by default; automatically replays reasoning_content when streamed;
+//    pass vendor-specific top-level fields via extraBody, or dynamic per-request transforms via HttpInterceptor)
+ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
         .provider("deepseek")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
-        .dialect(Models.Dialect.DEEPSEEK)
+        .extraBody("thinking", Map.of("type", "enabled"))
         .timeout(Duration.ofSeconds(60))
         .build();
 ```
 
-Built-in `Models.Dialect` presets:
+`Models.Builder` also supports `.apiKeySupplier(Supplier<String>)`, `.httpProxy("http://host:port")`, `.defaultMaxTokens(...)`, `.contextWindow(...)`, `.extraBody(key, value)` (model-level top-level JSON fields merged beneath per-request `ChatOptions.Builder.extraBody(...)`), and `.interceptor(HttpInterceptor)`.
 
-| Preset | `maxTokensField` | `thinkingFormat` | `structuredOutputMode` | Notes |
-|---|---|---|---|---|
-| `Dialect.STANDARD` | `max_completion_tokens` | `OPENAI` | `JSON_SCHEMA` | Official OpenAI (`developer` role, `store: false`, strict tools) |
-| `Dialect.COMPATIBLE` | `max_tokens` | `NONE` | `JSON_OBJECT` | Generic OpenAI-compatible gateways |
-| `Dialect.DEEPSEEK` | `max_tokens` | `DEEPSEEK` | `JSON_OBJECT` | DeepSeek (replays `reasoning_content` on assistant turns) |
-| `Dialect.OPENROUTER` | `max_tokens` | `OPENROUTER` | `JSON_SCHEMA` | OpenRouter endpoints |
+### 3.2 Transport Interception via `HttpInterceptor`
 
-`Models.Builder` also supports `.apiKeySupplier(Supplier<String>)`, `.httpProxy("http://host:port")`, `.defaultMaxTokens(...)`, `.contextWindow(...)`, and `.hook(ProviderHook)`.
-
-### 3.2 Transport Interception via `ProviderHook`
-
-`ProviderHook` wraps the entire HTTP + SSE call stack. Auth header validation runs *after* hooks execute, allowing dynamic token headers or custom request-body fields:
+`HttpInterceptor` wraps the entire HTTP + SSE call stack. Auth header validation runs *after* interceptors execute, allowing dynamic token headers or custom request-body fields:
 
 ```java
 ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model")
-        .hook(ProviderHook.beforeRequest(call -> call
+        .interceptor(HttpInterceptor.beforeRequest(call -> call
                 .withHeader("Authorization", "Bearer " + fetchDynamicToken())
+                .withBody("trace_id", call.request().sessionId())
                 .onResponse((status, headers) -> {/* observe HTTP status and headers */})
                 .onSseEvent((eventType, data) -> {/* observe raw SSE frames */})))
-        .hook(ProviderHook.mutateBody((body, req) -> body.put("trace_id", req.sessionId())))
         .build();
 ```
 
@@ -322,11 +314,12 @@ AgentResponse response = agent.stream("Analyze the architecture")
 CompletableFuture<AgentResponse> future = agent.stream("Background task").completeAsync();
 ```
 
-### 5.2 Guardrails & Tool Execution Mode
+### 5.2 Guardrails, Eager Dispatch, ToolSearch & Kernel Metrics
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // or SEQUENTIAL
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // default; readOnly()+idempotent tools dispatch eagerly during streaming
+        .plugin(ToolSearch.of(manyMcpTools))                 // mounts catalog as DEFERRED + fixed search_tools/invoke_tool (KV-cache stable)
         .maxTurns(20)                                        // 0 = unlimited
         .runTimeout(Duration.ofSeconds(60))                  // per-run wall-clock timeout
         .maxTotalTokens(100_000)                             // throws BUDGET_EXCEEDED when exceeded
@@ -337,44 +330,58 @@ Agent agent = Agent.builder(model)
         })
         .build();
 
+AgentResponse res = agent.run("Analyze the incident");
+AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits
+double cacheHitRate = res.cacheHitRate();
+
 // Derive an immutable variant from a shared singleton Agent via toBuilder()
 Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTurns(5).build();
 ```
 
-> By default `thinkingLevel` is `null` (no thinking/reasoning parameter is forced on the wire, preserving each model's native default). Set `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` explicitly when you want to override it.
+> **Runtime performance & accuracy guarantees**:
+> * `JsonCodec` enforces deterministic sorted map keys across all outbound provider payloads, `loopGuard` keys, and VCR fingerprints; OpenAI Responses places system instructions as the leading `developer` message for prefix cache hits; `AnthropicProtocol` enables top-level automatic `cache_control` by default (overridable via `extraBody`, e.g. `ttl: "1h"`).
+> * Under `ToolExecutionMode.PARALLEL`, tools annotated `.readOnly()` (`readOnly = true, idempotent = true`) dispatch eagerly on virtual threads as soon as their streaming `ToolCallEnd` seals across all 4 wire protocols (OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini), enforcing a read-after-write barrier; mixed batches with `.sequential()` tools use segmented barrier scheduling instead of degrading the entire batch to sequential.
+> * `ToolSearch` ranks deferred tools with zero-dependency camelCase/snake_case + CJK bigram tokenization and BM25 IDF scoring (plus an optional pluggable `ToolSearch.Retriever`).
+> * `Schema.validateToolArguments` applies lossless scalar coercion (`"42"` → `42L`, `"3.5"` → `3.5`, `"true"` → `true`) before validation, and unknown tool calls suggest closest visible names via edit distance (`Did you mean: "..."?`).
+> * By default `thinkingLevel` is `null` (preserving each model's native default). Set `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` explicitly to override.
 
 ---
 
 ## 6. Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)
 
-### 6.1 Four-Stage Stack-Scoped Interceptors (`AgentInterceptor`)
+### 6.1 Four-Stage Stack-Scoped Interceptors (`AgentInterceptor` & `Interceptors`)
 
-Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`:
+Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`. Built-in production middleware is collected in `Interceptors`:
 
 ```java
-// 1) Append system prompt or inject context messages before a run
-AgentInterceptor injectCtx = AgentInterceptor.beforeRun(call -> call
-        .appendSystemPrompt("User role: read-only guest")
-        .injectContext(Message.user("Context: answer strictly from public docs.")));
+// 1) Ephemeral dynamic tail context (preserves static systemPrompt KV-cache & does not pollute history)
+AgentInterceptor dynamicCtx = Interceptors.dynamicContext(call ->
+        "Current UTC time: " + Instant.now() + " | Turn: " + call.turn());
 
-// 2) Built-in production guardrails & custom tool short-circuiting
-AgentInterceptor guardrails = AgentInterceptor.truncateToolOutput(32_000)
-        .andThen(AgentInterceptor.loopGuard(3))
+// 2) Parallel input guardrail with side-effect barrier (zero latency on safe inputs, trips with GUARDRAIL)
+AgentInterceptor inputGuard = Interceptors.parallelGuard(call ->
+        call.inputMessages().toString().contains("DROP TABLE") ? "Blocked unsafe SQL request" : null);
+
+// 3) Output offloading/truncation, session-scoped read-only tool TTL cache, FSM prerequisite policy, loop guard
+AgentInterceptor guardrails = Interceptors.offloadToolOutput(32_000, (call, fullText) -> artifactStore.put(fullText))
+        // Or workspace.offloadToolOutput(32_000) when using ji-agent Workspace (.ji/artifacts/<tool>-<id>.txt)
+        // Or Interceptors.truncateToolOutput(32_000) for in-memory head+tail truncation
+        .andThen(Interceptors.cacheReadOnlyTools(Duration.ofSeconds(30), 128))
+        .andThen(Interceptors.requireBefore("refund", "lookup_order")) // or Interceptors.toolPolicy(...)
+        .andThen(Interceptors.loopGuard(3))
         .andThen(AgentInterceptor.guardTool(call ->
                 "bash".equals(call.toolCall().name()) && String.valueOf(call.arguments().get("command")).contains("rm -rf")
                         ? ToolResult.error("Destructive rm -rf command is blocked")
                         : null));
 
-// 3) Wrap model invocations (timing, mutation, or lazy compaction)
-AgentInterceptor timer = AgentInterceptor.aroundModel((call, next) -> {
-    long start = System.nanoTime();
-    Message.Assistant reply = next.proceed(call);
-    long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-    return reply;
-});
+// 4) Graceful budget soft-landing, Gather->Act->Verify finish gate, concurrency cap & model escalation
+AgentInterceptor budgetAndRouting = Interceptors.softLanding(15, Duration.ofSeconds(45))
+        .andThen(Interceptors.verifyBeforeFinish(2, outcome -> checkTestsPass(outcome)))
+        .andThen(Interceptors.limitToolConcurrency(8))
+        .andThen(Interceptors.escalateModel(strongModel, 2));
 
-Agent agent = Agent.builder(model)
-        .interceptor(injectCtx.andThen(guardrails).andThen(timer))
+Agent agent = Agent.builder(fastModel)
+        .interceptor(dynamicCtx.andThen(inputGuard).andThen(guardrails).andThen(budgetAndRouting))
         .build();
 ```
 
@@ -438,7 +445,7 @@ SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
 try (SessionManager sessions = SessionManager.builder(agent, store)
                 .cwd(Path.of(".").toAbsolutePath().toString())
                 .modelRegistry(ModelRegistry.of(primaryModel, fastModel))
-                .hook(SessionHook.onCompact((call, next) -> {
+                .interceptor(SessionInterceptor.aroundCompact((call, next) -> {
                     // Runs before the default summarizer LLM: return Optional.empty() to veto,
                     // or call.withCompaction(custom) to supply a custom summary
                     return next.proceed(call);
@@ -468,7 +475,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     sessions.rename(session, "Auth module design");
     sessions.appendContextEdit("session-1", checkpoint, null); // null hides target entry from model context
     sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
-    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5-mini", new Usage(120, 20, 0, 0, 0, 140));
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-6-luna", new Usage(120, 20, 0, 0, 0, 140));
     Usage total = sessions.totalUsage("session-1"); // aggregates turns, compactions, branch summaries, subagents & appendUsage
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
@@ -476,7 +483,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
 
 ### 7.3 Automatic & Manual Compaction (`Compactor`)
 
-`Compactor` implements `AgentInterceptor` with two automatic triggers:
+`Compactor` implements `AgentInterceptor` with CJK/non-ASCII-aware token estimation, explicit `TOOL_ERROR` preservation in summary prompts, `ThinkingLevel.OFF` by default on summarizer calls (overridable via `withSummarizerOptions`), and two automatic triggers:
 1. **Threshold compaction**: compacts older turns when estimated tokens (including system prompt, tool declarations, and history) reach `contextWindow - reserveTokens`.
 2. **Overflow recovery**: catches provider context-overflow errors, forces progress (including giant trailing `ToolResult` turns), and retries the turn seamlessly.
 
@@ -521,8 +528,8 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 ```
 
 `StandardTools` summary:
-* **`READ_ONLY`**: `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching), `grep` (streaming regex search with output bounds).
-* **`ALL`** (adds write & shell tools): `write`, `edit` (exact string replacement), `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill).
+* **`READ_ONLY`**: `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
+* **`ALL`** (adds write & shell tools): `write`, `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill).
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
@@ -534,7 +541,7 @@ try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
                         .stateless()) // optional: direct stateless MCP 2026-07-28 (default AUTO negotiates)
         .prefixToolNames(true)
-        .withMaxOutputChars(20_000)) {
+        .maxOutputChars(20_000)) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -571,9 +578,10 @@ See [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji
 Add the optional `io.github.bubbletea007:ji-eval` module (zero extra runtime dependencies beyond `ji-agent-core`, JUnit-agnostic) for deterministic tests and CI deployment gates:
 
 * **`MockChatModel`**: thread-safe scripted `ChatModel` (`enqueueText`, `enqueueThinking`, `enqueueToolCall`, `enqueueStructured`, `enqueueError`, `onRequest`) with request recording (`requests()`, `callCount()`, `lastRequest()`).
-* **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) with `MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `MatchMode.SEQUENTIAL`.
+* **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) freezing LLM replies with `MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `MatchMode.SEQUENTIAL`.
+* **`RecordingTools`**: symmetric VCR-style `AgentInterceptor` (`record`, `replay`, `auto`, `.onlyTools(...)`, `.excludeTools(...)`) freezing external tool I/O so new prompts, models, or compaction policies can be evaluated offline against identical real-world snapshots.
 * **`Grader`**: composable `@FunctionalInterface` with built-in output graders (`contains`, `matches`, `exactMatch`), tool trajectory graders (`calledTool`, `notCalledTool`, `calledToolsInOrder`, `toolArgumentsMatch`, `noToolErrors`), budget graders (`withinTurns`, `withinTokens`, `withinDuration`), and structured LLM-as-a-Judge (`llmJudge(judgeModel, rubric, passThreshold)`).
-* **`Eval`**: concurrent virtual-thread dataset runner producing `Eval.Report` with ASCII `summary()` and `assertPassRate(double)` / `assertAllPassed()`.
+* **`Eval`**: concurrent virtual-thread dataset runner (`.target(AgentRunner)` or custom `.task(Function<Eval.Case, AgentResponse>)`) producing `Eval.Report` with ASCII `summary()` (including `cacheHit%`) and `assertPassRate(double)` / `assertAllPassed()`.
 
 ```java
 Eval.Report report = Eval.suite("support-eval")
@@ -604,12 +612,14 @@ ji:
       provider: deepseek                   # logical provider name for ModelRegistry keys
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-reasoner             # required
-      api-mode: chat-completions           # chat-completions (default) | responses
-      dialect: deepseek                    # standard | compatible | deepseek | openrouter
+      model: deepseek-v4-pro               # required
+      api-mode: chat-completions           # optional: responses (default on official OpenAI) | chat-completions (default on compatible hosts)
+      extra-body:
+        thinking:
+          type: enabled
       reasoning: true
       default-max-tokens: 8192
-      context-window: 128000
+      context-window: 1000000
       timeout: 60s
       http-proxy: ""                       # optional HTTP proxy, e.g. http://127.0.0.1:7890
       max-retries: 2                       # max retry attempts (0 disables retries)
@@ -617,8 +627,11 @@ ji:
     claude:
       type: anthropic
       api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-4-6
-      cache-control: true                  # default true
+      model: claude-sonnet-5-5
+      extra-body:                          # optional model-level top-level JSON fields for any provider
+        cache_control:
+          type: ephemeral
+          ttl: 1h
   agent:
     model: reasoner                        # bean name or provider/modelId (required if multiple models & no primary)
     system-prompt: "You are Ji."
@@ -657,10 +670,10 @@ ji:
 
 ### 9.2 Auto-Wiring & Extension Points
 
-1. **Named `ChatModel` beans & `ModelRegistry`**: each `ji.models.<name>` entry registers a `ChatModel` bean named `<name>` (failing fast on bean-name collisions), aggregates all `ChatModel` beans into `ModelRegistry`, and injects ordered `ProviderHook` beans into all managed models.
+1. **Named `ChatModel` beans & `ModelRegistry`**: each `ji.models.<name>` entry registers a `ChatModel` bean named `<name>` (failing fast on bean-name collisions), aggregates all `ChatModel` beans into `ModelRegistry`, and injects ordered `HttpInterceptor` beans into all managed models.
 2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true`), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
    * **Avoiding circular dependencies**: if a `@Tool`-annotated Spring bean injects `Agent`, mark the injection `@Lazy Agent`, or set `ji.agent.scan-tool-beans=false` and register explicit `@Bean AgentTool<?>` beans.
-3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionHook` and `SessionEvent.Listener` beans.
+3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionInterceptor` and `SessionEvent.Listener` beans.
 4. **Clean back-off**: when the optional `ji-agent` module or MCP SDK is absent from the classpath, `Workspace`, `JsonlSessionStore`, and `McpPlugin` auto-configurations back off cleanly while `ChatModel`, `Agent`, `Compactor`, and `ModelRegistry` continue working.
 
 ---
@@ -675,7 +688,8 @@ ji:
 | `PROVIDER` | Provider HTTP 4xx/5xx, transport failure, or protocol error | `true` for 429/5xx/transient I/O, carries `retryAfter()` |
 | `TIMEOUT` | HTTP or per-run timeout | Transport timeout is retryable/fallback-eligible before first delta |
 | `ABORTED` | Cancelled via `CancellationToken` or `session.abort()` | No |
-| `BUDGET_EXCEEDED` | Exceeded `maxTotalTokens` budget | No |
+| `BUDGET_EXCEEDED` | Exceeded `maxTurns`, `maxTotalTokens`, or `maxHandoffs` budget | No |
+| `GUARDRAIL` | Cancelled by a parallel input guardrail tripwire (`Interceptors.parallelGuard`) | No |
 | `INVALID_JSON` | JSON serialization/deserialization or structured output parse failure | No |
 | `INVALID_CONFIG` | Invalid model or builder configuration | No |
 | `TOOL` | Tool argument validation, path escape, or execution failure | No |

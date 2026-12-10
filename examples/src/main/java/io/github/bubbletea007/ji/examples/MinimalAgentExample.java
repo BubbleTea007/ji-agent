@@ -31,7 +31,7 @@ public final class MinimalAgentExample {
     }
 
     public static void main(String[] args) {
-        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-5-mini"))
+        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-6.2-sol"))
                 .build();
         Agent agent = Agent.builder(model)
                 .systemPrompt("You are a concise Java assistant.")
