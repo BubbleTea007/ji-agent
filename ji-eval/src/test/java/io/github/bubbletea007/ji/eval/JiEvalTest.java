@@ -1,0 +1,167 @@
+package io.github.bubbletea007.ji.eval;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import io.github.bubbletea007.ji.ai.Context;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.Handoff;
+import io.github.bubbletea007.ji.core.ToolResult;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JiEvalTest {
+
+    record VerdictDto(String label, int score) {}
+
+    @Test
+    void mockChatModelScriptsThinkingToolsStructuredErrorsAndRecordsRequests() {
+        MockChatModel model = MockChatModel.create()
+                .enqueueThinking("reasoning...", "hello ")
+                .enqueueStructured(new VerdictDto("ok", 95))
+                .enqueueError(new JiException(JiException.Code.PROVIDER, "simulated 503"));
+
+        List<String> deltas = new ArrayList<>();
+        Message.Assistant first =
+                model.chat(Context.of("Hi"), io.github.bubbletea007.ji.ai.ChatOptions.defaults(), ev -> {
+                    if (ev instanceof io.github.bubbletea007.ji.ai.AssistantEvent.TextDelta(var t)) deltas.add(t);
+                    if (ev instanceof io.github.bubbletea007.ji.ai.AssistantEvent.ThinkingDelta(var t)) deltas.add(t);
+                });
+        assertThat(first.thinking()).isEqualTo("reasoning...");
+        assertThat(first.text()).isEqualTo("hello ");
+        assertThat(deltas).containsExactly("reasoning...", "hello ");
+
+        VerdictDto structured = model.complete(Context.of("Classify"), VerdictDto.class);
+        assertThat(structured).isEqualTo(new VerdictDto("ok", 95));
+
+        assertThatThrownBy(() -> model.complete(Context.of("Boom")))
+                .isInstanceOf(JiException.class)
+                .hasMessageContaining("503");
+        assertThat(model.callCount()).isEqualTo(3);
+    }
+
+    @Test
+    void recordingChatModelRecordsAndReplaysConcurrentlyWithoutNetwork(@TempDir Path tempDir) {
+        Path cassette = tempDir.resolve("eval-cassette.jsonl");
+        AtomicInteger liveCalls = new AtomicInteger();
+
+        MockChatModel live = MockChatModel.create().onRequest((ctx, opts) -> {
+            liveCalls.incrementAndGet();
+            String last = ((Message.User) ctx.messages().getLast()).text();
+            return Message.assistant("echo:" + last);
+        });
+
+        // 1) AUTO mode records when cassette does not exist.
+        RecordingChatModel recorder = RecordingChatModel.auto(live, cassette);
+        assertThat(recorder.effectiveMode()).isEqualTo(RecordingChatModel.Mode.RECORD);
+        Eval.suite("record-run")
+                .target(Agent.of(recorder))
+                .addCase("c1", "alpha", Grader.exactMatch("echo:alpha"))
+                .addCase("c2", "beta", Grader.exactMatch("echo:beta"))
+                .addCase("c3", "gamma", Grader.exactMatch("echo:gamma"))
+                .concurrency(3)
+                .run()
+                .assertAllPassed();
+        assertThat(liveCalls.get()).isEqualTo(3);
+        assertThat(cassette).exists();
+
+        // 2) REPLAY mode requires zero delegate / network and handles out-of-order concurrent requests by fingerprint.
+        RecordingChatModel replayer = RecordingChatModel.replay(cassette);
+        Eval.suite("replay-run")
+                .target(Agent.of(replayer))
+                .addCase("c3", "gamma", Grader.exactMatch("echo:gamma"))
+                .addCase("c1", "alpha", Grader.exactMatch("echo:alpha"))
+                .addCase("c2", "beta", Grader.exactMatch("echo:beta"))
+                .concurrency(3)
+                .run()
+                .assertAllPassed();
+        assertThat(liveCalls.get()).isEqualTo(3);
+
+        // 3) Unrecorded request fails fast with JiException.
+        assertThatThrownBy(() -> replayer.complete(Context.of("never-recorded")))
+                .isInstanceOf(JiException.class)
+                .hasMessageContaining("No recorded reply");
+    }
+
+    @Test
+    void evalSuiteRunsConcurrentTrajectoryLlmJudgeAndEnforcesPassRateGate() {
+        AgentTool<Map<String, Object>> lookup = AgentTool.ofMap(
+                "lookup_order",
+                "Lookup order",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> ToolResult.text("Order " + args.get("id") + ": duplicate charge"));
+        AgentTool<Map<String, Object>> refund = AgentTool.ofMap(
+                "refund",
+                "Issue refund",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> ToolResult.text("Refunded " + args.get("id")));
+
+        MockChatModel judge = MockChatModel.create()
+                .onRequest((ctx, opts) -> Message.assistant("{\"score\":0.92,\"reason\":\"Clear and accurate\"}"));
+
+        Eval.Report report = Eval.suite("support-agent")
+                .task(evalCase -> {
+                    if ("refund".equals(evalCase.name())) {
+                        MockChatModel triageModel = MockChatModel.create()
+                                .enqueueToolCall("h1", "transfer_to_billing", Map.of("reason", "refund"));
+                        MockChatModel billingModel = MockChatModel.create()
+                                .enqueueToolCall("t1", "lookup_order", Map.of("id", "42"))
+                                .enqueueToolCall("t2", "refund", Map.of("id", "42"))
+                                .enqueueText("Order #42 has been refunded.");
+                        Agent billing = Agent.builder(billingModel)
+                                .tools(lookup, refund)
+                                .build();
+                        Agent triage = Agent.builder(triageModel)
+                                .tool(Handoff.to("transfer_to_billing", "Transfer to billing", billing))
+                                .build();
+                        return Handoff.from(triage).run(evalCase.input());
+                    }
+                    MockChatModel faqModel = MockChatModel.create().enqueueText("You can return items within 7 days.");
+                    return Agent.of(faqModel).run(evalCase.input());
+                })
+                .grader(Grader.noToolErrors())
+                .grader(Grader.withinTurns(5))
+                .grader(Grader.withinTokens(1_000))
+                .grader(Grader.withinDuration(Duration.ofSeconds(5)))
+                .grader(Grader.llmJudge(judge, "Response is concise and directly answers the customer"))
+                .addCase(
+                        "refund",
+                        "Order #42 was charged twice",
+                        "Refund confirmed for order #42",
+                        Grader.calledToolsInOrder("transfer_to_billing", "lookup_order", "refund"),
+                        Grader.toolArgumentsMatch("refund", args -> "42".equals(args.get("id"))),
+                        Grader.contains("refunded"))
+                .addCase("faq", "What is the return window?", Grader.contains("7 days"), Grader.notCalledTool("refund"))
+                .concurrency(2)
+                .run()
+                .assertAllPassed();
+
+        assertThat(report.total()).isEqualTo(2);
+        assertThat(report.passRate()).isEqualTo(1.0);
+        assertThat(report.averageScore()).isGreaterThan(0.9);
+        assertThat(report.summary()).contains("support-agent").contains("[PASS]");
+
+        // Verify assertPassRate fails with readable summary when below threshold.
+        Eval.Report failing = Eval.suite("gate-check")
+                .target(Agent.of(MockChatModel.create().enqueueText("wrong")))
+                .addCase("fail-case", "Say ok", Grader.contains("ok"))
+                .run();
+        assertThatThrownBy(() -> failing.assertPassRate(0.9))
+                .isInstanceOf(AssertionError.class)
+                .hasMessageContaining("gate-check")
+                .hasMessageContaining("[FAIL]")
+                .hasMessageContaining("Expected output to contain \"ok\"");
+    }
+}

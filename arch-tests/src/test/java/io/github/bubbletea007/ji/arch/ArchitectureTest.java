@@ -104,6 +104,7 @@ class ArchitectureTest {
                         "io.github.bubbletea007.ji.mcp..",
                         "io.github.bubbletea007.ji.agent..",
                         "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..")
                 .check(classes);
 
@@ -154,6 +155,7 @@ class ArchitectureTest {
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.agent..",
                         "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..")
                 .check(classes);
 
@@ -166,6 +168,7 @@ class ArchitectureTest {
                         "io.github.bubbletea007.ji.mcp..",
                         "io.modelcontextprotocol..",
                         "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..")
                 .check(classes);
 
@@ -178,8 +181,24 @@ class ArchitectureTest {
                         "io.github.bubbletea007.ji.agent..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.modelcontextprotocol..",
+                        "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..",
                         "org.slf4j..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji.eval..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.mcp..",
+                        "io.modelcontextprotocol..",
+                        "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.spring..",
+                        "org.slf4j..",
+                        "org.junit..")
                 .check(classes);
     }
 
