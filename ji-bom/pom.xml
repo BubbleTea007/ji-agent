@@ -7,7 +7,7 @@
   <!-- Standalone BOM (no parent) so importers only inherit ji-* versions, never test/build deps. -->
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-bom</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <packaging>pom</packaging>
 
   <name>ji-bom</name>

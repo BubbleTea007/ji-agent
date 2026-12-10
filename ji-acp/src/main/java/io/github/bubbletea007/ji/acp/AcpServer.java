@@ -209,7 +209,7 @@ public final class AcpServer {
         private static String defaultVersion() {
             Package pkg = AcpServer.class.getPackage();
             String v = pkg != null ? pkg.getImplementationVersion() : null;
-            return (v == null || v.isBlank()) ? "0.2.0" : v;
+            return (v == null || v.isBlank()) ? "0.3.0" : v;
         }
     }
 
