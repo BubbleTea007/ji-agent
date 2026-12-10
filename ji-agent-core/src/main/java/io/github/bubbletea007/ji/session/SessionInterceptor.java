@@ -14,23 +14,18 @@ import io.github.bubbletea007.ji.core.Compaction;
 
 /**
  * Stack-scoped around-interceptor for {@link SessionManager} operations (compact, tree navigate,
- * fork, reset), unified with {@link io.github.bubbletea007.ji.ai.ProviderHook} and
+ * fork, reset), symmetric with {@link io.github.bubbletea007.ji.ai.HttpInterceptor} and
  * {@link io.github.bubbletea007.ji.core.AgentInterceptor}.
  *
  * <p>For automatic compaction, {@link #interceptCompact} runs <em>before</em> the default LLM
  * summarizer ({@link CompactCall#compaction()} is {@code null} unless supplied manually or by an
- * upstream hook), so vetoing or overriding avoids unnecessary summarizer calls.
+ * upstream interceptor), so vetoing or overriding avoids unnecessary summarizer calls.
  */
-public interface SessionHook {
+public interface SessionInterceptor {
 
     @FunctionalInterface
     interface Chain<C, R> {
         R proceed(C call);
-    }
-
-    @FunctionalInterface
-    interface Invoker<C, R> {
-        R invoke(SessionHook hook, C call, Chain<C, R> next);
     }
 
     record CompactCall(
@@ -96,10 +91,10 @@ public interface SessionHook {
     }
 
     /** Composes {@code this} (outer) around {@code after} (inner) across all four stages. */
-    default SessionHook andThen(SessionHook after) {
+    default SessionInterceptor andThen(SessionInterceptor after) {
         Objects.requireNonNull(after, "after");
-        SessionHook outer = this;
-        return new SessionHook() {
+        SessionInterceptor outer = this;
+        return new SessionInterceptor() {
             @Override
             public Optional<List<Message>> interceptCompact(
                     CompactCall call, Chain<CompactCall, Optional<List<Message>>> next) {
@@ -123,10 +118,10 @@ public interface SessionHook {
         };
     }
 
-    static SessionHook onCompact(
+    static SessionInterceptor aroundCompact(
             BiFunction<CompactCall, Chain<CompactCall, Optional<List<Message>>>, Optional<List<Message>>> fn) {
         Objects.requireNonNull(fn, "fn");
-        return new SessionHook() {
+        return new SessionInterceptor() {
             @Override
             public Optional<List<Message>> interceptCompact(
                     CompactCall call, Chain<CompactCall, Optional<List<Message>>> next) {
@@ -136,9 +131,9 @@ public interface SessionHook {
         };
     }
 
-    static SessionHook onNavigate(BiFunction<NavigateCall, Chain<NavigateCall, Boolean>, Boolean> fn) {
+    static SessionInterceptor aroundNavigate(BiFunction<NavigateCall, Chain<NavigateCall, Boolean>, Boolean> fn) {
         Objects.requireNonNull(fn, "fn");
-        return new SessionHook() {
+        return new SessionInterceptor() {
             @Override
             public boolean interceptNavigate(NavigateCall call, Chain<NavigateCall, Boolean> next) {
                 return Boolean.TRUE.equals(fn.apply(call, next));
@@ -146,9 +141,9 @@ public interface SessionHook {
         };
     }
 
-    static SessionHook onFork(BiFunction<ForkCall, Chain<ForkCall, AgentSession>, AgentSession> fn) {
+    static SessionInterceptor aroundFork(BiFunction<ForkCall, Chain<ForkCall, AgentSession>, AgentSession> fn) {
         Objects.requireNonNull(fn, "fn");
-        return new SessionHook() {
+        return new SessionInterceptor() {
             @Override
             public AgentSession interceptFork(ForkCall call, Chain<ForkCall, AgentSession> next) {
                 return fn.apply(call, next);
@@ -156,23 +151,13 @@ public interface SessionHook {
         };
     }
 
-    static SessionHook onReset(BiFunction<ResetCall, Chain<ResetCall, Boolean>, Boolean> fn) {
+    static SessionInterceptor aroundReset(BiFunction<ResetCall, Chain<ResetCall, Boolean>, Boolean> fn) {
         Objects.requireNonNull(fn, "fn");
-        return new SessionHook() {
+        return new SessionInterceptor() {
             @Override
             public boolean interceptReset(ResetCall call, Chain<ResetCall, Boolean> next) {
                 return Boolean.TRUE.equals(fn.apply(call, next));
             }
         };
-    }
-
-    static <C, R> Chain<C, R> chain(List<SessionHook> hooks, Invoker<C, R> invoker, Chain<C, R> terminal) {
-        Chain<C, R> cur = terminal;
-        for (int i = hooks.size() - 1; i >= 0; i--) {
-            SessionHook hook = hooks.get(i);
-            Chain<C, R> next = cur;
-            cur = call -> invoker.invoke(hook, call, next);
-        }
-        return cur;
     }
 }

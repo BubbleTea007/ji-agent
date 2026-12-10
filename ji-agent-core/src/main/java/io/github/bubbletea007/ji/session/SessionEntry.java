@@ -84,7 +84,7 @@ public sealed interface SessionEntry
             Usage usage,
             Map<String, Object> details,
             SessionState.Snapshot state,
-            boolean fromHook)
+            boolean fromInterceptor)
             implements SessionEntry {
         public Compaction {
             Objects.requireNonNull(id, "id");
@@ -106,7 +106,7 @@ public sealed interface SessionEntry
             String summary,
             Usage usage,
             Map<String, Object> details,
-            boolean fromHook)
+            boolean fromInterceptor)
             implements SessionEntry {
         public BranchSummary {
             Objects.requireNonNull(id, "id");

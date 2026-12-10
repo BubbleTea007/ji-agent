@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JiSessionTest {
 
     @Test
-    void appendOnlyTreeStateRestorationBranchingLabelsForkAndSessionHooks() {
+    void appendOnlyTreeStateRestorationBranchingLabelsForkAndSessionInterceptors() {
         FauxChatModel modelA = new FauxChatModel(ModelInfo.of("test", "model-a")).enqueueText("A1");
         FauxChatModel modelB = new FauxChatModel(ModelInfo.of("test", "model-b"))
                 .enqueueText("B1")
@@ -38,14 +38,15 @@ class JiSessionTest {
         List<String> events = new ArrayList<>();
         AtomicBoolean vetoFirstReset = new AtomicBoolean(true);
 
-        SessionHook hooks = SessionHook.onNavigate((call, next) -> next.proceed(
+        SessionInterceptor interceptors = SessionInterceptor.aroundNavigate((call, next) -> next.proceed(
                         call.withSummary("Hook branch summary", null).withDetails(Map.of("src", "hook"))))
-                .andThen(SessionHook.onReset((call, next) -> !vetoFirstReset.getAndSet(false) && next.proceed(call)));
+                .andThen(SessionInterceptor.aroundReset(
+                        (call, next) -> !vetoFirstReset.getAndSet(false) && next.proceed(call)));
 
         Agent agent = Agent.of(modelA, "Prompt A");
         try (SessionManager manager = SessionManager.builder(agent, store)
                 .modelRegistry(ModelRegistry.of(modelA, modelB))
-                .hook(hooks)
+                .interceptor(interceptors)
                 .onEvent(e -> {
                     switch (e) {
                         case SessionEvent.Started(var s, var r) -> events.add("start:" + s.id() + ":" + r);
@@ -81,12 +82,12 @@ class JiSessionTest {
                     assertThat(manager.label("s1-fork", checkpoint)).contains("cp-1");
                 }
 
-                // Navigate records BranchSummary with fromId, fromHook, details and restores branch state
+                // Navigate records BranchSummary with fromId, fromInterceptor, details and restores branch state
                 assertThat(manager.navigate(s, checkpoint)).isTrue();
                 SessionEntry.BranchSummary bs =
                         (SessionEntry.BranchSummary) manager.entries("s1").getLast();
                 assertThat(bs.fromId()).isNotBlank();
-                assertThat(bs.fromHook()).isTrue();
+                assertThat(bs.fromInterceptor()).isTrue();
                 assertThat(bs.details()).containsEntry("src", "hook");
                 assertThat(s.model()).isSameAs(modelA);
 
@@ -113,15 +114,15 @@ class JiSessionTest {
     }
 
     @Test
-    void compactorRunsSessionHookBeforeSummarizerEmitsCompactFailedAndRecoversOverflow() {
-        // 1. Vetoing SessionHook prevents summarizer LLM call completely
+    void compactorRunsSessionInterceptorBeforeSummarizerEmitsCompactFailedAndRecoversOverflow() {
+        // 1. Vetoing SessionInterceptor prevents summarizer LLM call completely
         FauxChatModel vetoSummarizer = new FauxChatModel().enqueueText("Should never be called");
         FauxChatModel main1 = new FauxChatModel().enqueueText("R1").enqueueText("R2");
         Agent agent1 = Agent.builder(main1)
                 .interceptor(Compactor.of(vetoSummarizer, 10, 20).withContextWindow(40))
                 .build();
         try (SessionManager mgr = SessionManager.builder(agent1, SessionStore.inMemory())
-                        .hook(SessionHook.onCompact((call, next) -> Optional.empty()))
+                        .interceptor(SessionInterceptor.aroundCompact((call, next) -> Optional.empty()))
                         .build();
                 AgentSession s = mgr.open("veto-compact")) {
             s.run("A".repeat(120));
@@ -179,6 +180,28 @@ class JiSessionTest {
         assertThat(Compactor.isContextOverflow(
                         new JiException(JiException.Code.PROVIDER, "decoded body exceeds 50331648 bytes")))
                 .isTrue();
+
+        // CJK-aware token estimation, TOOL_ERROR preservation in summary prompt, and ThinkingLevel.OFF on summarizer
+        assertThat(Compactor.estimateTextTokens("你好世界测试文本")).isGreaterThan(Compactor.estimateTextTokens("abcdefgh"));
+        FauxChatModel captureSummarizer = new FauxChatModel().enqueueText("Kept error context.");
+        Compactor comp = Compactor.of(captureSummarizer, 10, 5);
+        List<Message> withErr = List.of(
+                Message.user("run deploy"),
+                new Message.Assistant(
+                        List.of(Content.toolCall("tc1", "deploy", Map.of())),
+                        "test",
+                        "m",
+                        Usage.ZERO,
+                        io.github.bubbletea007.ji.ai.StopReason.TOOL_USE,
+                        null),
+                Message.toolResult("tc1", "deploy", "permission denied", true),
+                Message.user("try again"));
+        comp.compact(withErr);
+        assertThat(captureSummarizer.requests()).singleElement().satisfies(req -> {
+            assertThat(req.options().thinkingLevel()).isEqualTo(ThinkingLevel.OFF);
+            assertThat(((Message.User) req.context().messages().getFirst()).text())
+                    .contains("TOOL_ERROR deploy: permission denied");
+        });
     }
 
     @Test

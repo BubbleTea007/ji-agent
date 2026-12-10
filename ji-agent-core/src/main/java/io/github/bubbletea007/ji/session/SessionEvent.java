@@ -80,12 +80,13 @@ public sealed interface SessionEvent
     record StateChanged(String sessionId, SessionState previous, SessionState current, StateSource source)
             implements SessionEvent {}
 
-    record Compacted(String sessionId, SessionEntry.Compaction entry, Compaction compaction, boolean fromHook)
+    record Compacted(String sessionId, SessionEntry.Compaction entry, Compaction compaction, boolean fromInterceptor)
             implements SessionEvent {}
 
-    record CompactFailed(String sessionId, Throwable error, boolean fromHook) implements SessionEvent {}
+    record CompactFailed(String sessionId, Throwable error, boolean fromInterceptor) implements SessionEvent {}
 
-    record TreeNavigated(AgentSession session, String oldLeafId, String newLeafId, String summary, boolean fromHook)
+    record TreeNavigated(
+            AgentSession session, String oldLeafId, String newLeafId, String summary, boolean fromInterceptor)
             implements SessionEvent {}
 
     record Forked(AgentSession source, AgentSession forked, String fromEntryId) implements SessionEvent {}

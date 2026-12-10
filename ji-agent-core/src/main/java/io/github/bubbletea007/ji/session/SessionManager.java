@@ -31,7 +31,7 @@ import io.github.bubbletea007.ji.core.SessionState;
  * Manages append-only {@link SessionEntry} trees backed by a {@link SessionStore} with a single
  * source of truth ({@link SessionLog}), atomic {@link SessionState} persistence via
  * {@link AgentSession.History#persistState}, {@link SessionHeader} metadata, around-interceptable
- * {@link SessionHook} policies, and a read-only {@link SessionEvent} stream.
+ * {@link SessionInterceptor} policies, and a read-only {@link SessionEvent} stream.
  */
 public final class SessionManager implements AutoCloseable {
     private static final int LOCK_STRIPES = 64;
@@ -42,7 +42,7 @@ public final class SessionManager implements AutoCloseable {
 
     private final Agent agent;
     private final SessionStore store;
-    private final List<SessionHook> hooks;
+    private final List<SessionInterceptor> interceptors;
     private final SessionEvent.Listener eventListener;
     private final ModelRegistry modelRegistry;
     private final String cwd;
@@ -59,13 +59,13 @@ public final class SessionManager implements AutoCloseable {
     private SessionManager(
             Agent agent,
             SessionStore store,
-            List<SessionHook> hooks,
+            List<SessionInterceptor> interceptors,
             List<SessionEvent.Listener> eventListeners,
             ModelRegistry modelRegistry,
             String cwd) {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.store = Objects.requireNonNull(store, "store");
-        this.hooks = hooks == null ? List.of() : List.copyOf(hooks);
+        this.interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
         SessionEvent.Listener combined = SessionEvent.Listener.NONE;
         if (eventListeners != null) {
             for (SessionEvent.Listener listener : eventListeners) combined = combined.andThen(listener);
@@ -148,8 +148,8 @@ public final class SessionManager implements AutoCloseable {
         String targetId = (newSessionId == null || newSessionId.isBlank())
                 ? UUID.randomUUID().toString()
                 : newSessionId;
-        var initial = new SessionHook.ForkCall(source, fromEntryId, targetId);
-        AgentSession forked = SessionHook.chain(hooks, SessionHook::interceptFork, call -> {
+        var initial = new SessionInterceptor.ForkCall(source, fromEntryId, targetId);
+        AgentSession forked = SessionLog.chain(interceptors, SessionInterceptor::interceptFork, call -> {
                     String tid = Objects.requireNonNull(call.targetSessionId(), "targetSessionId");
                     ReentrantLock lock = lockFor(tid);
                     lock.lock();
@@ -213,9 +213,10 @@ public final class SessionManager implements AutoCloseable {
             throw new IllegalStateException("Cannot navigate while session is running");
         }
         SessionLog log = resolveLog(session.id());
-        var initial = new SessionHook.NavigateCall(session, log.leafId(), targetEntryId, summary, usage, null, null);
-        return SessionHook.chain(hooks, SessionHook::interceptNavigate, call -> {
-                    boolean fromHook = !Objects.equals(call.summary(), summary)
+        var initial =
+                new SessionInterceptor.NavigateCall(session, log.leafId(), targetEntryId, summary, usage, null, null);
+        return SessionLog.chain(interceptors, SessionInterceptor::interceptNavigate, call -> {
+                    boolean fromInterceptor = !Objects.equals(call.summary(), summary)
                             || !Objects.equals(call.usage(), usage)
                             || !call.details().isEmpty();
                     ReentrantLock lock = lockFor(session.id());
@@ -225,7 +226,7 @@ public final class SessionManager implements AutoCloseable {
                     SessionState branchState;
                     try {
                         leaves = log.navigate(
-                                call.targetEntryId(), call.summary(), call.usage(), call.details(), fromHook);
+                                call.targetEntryId(), call.summary(), call.usage(), call.details(), fromInterceptor);
                         if (call.label() != null) {
                             log.appendEntry((id, parent, ts) ->
                                     new SessionEntry.Label(id, parent, ts, leaves[1], call.label()));
@@ -240,8 +241,8 @@ public final class SessionManager implements AutoCloseable {
                         eventListener.accept(new SessionEvent.StateChanged(
                                 session.id(), previousState, branchState, SessionEvent.StateSource.RESTORE));
                     }
-                    eventListener.accept(
-                            new SessionEvent.TreeNavigated(session, leaves[0], leaves[1], call.summary(), fromHook));
+                    eventListener.accept(new SessionEvent.TreeNavigated(
+                            session, leaves[0], leaves[1], call.summary(), fromInterceptor));
                     return true;
                 })
                 .proceed(initial);
@@ -336,7 +337,7 @@ public final class SessionManager implements AutoCloseable {
         return loaded.isEmpty() ? null : loaded.getLast().id();
     }
 
-    public List<SessionEntry> getBranch(String sessionId, String fromLeafId) {
+    public List<SessionEntry> branch(String sessionId, String fromLeafId) {
         return resolveLog(sessionId).branch(fromLeafId);
     }
 
@@ -448,7 +449,7 @@ public final class SessionManager implements AutoCloseable {
                 store,
                 pendingHeader,
                 initial,
-                hooks,
+                interceptors,
                 eventListener,
                 () -> {
                     ActiveSession hit = active.get(sessionId);
@@ -474,7 +475,7 @@ public final class SessionManager implements AutoCloseable {
     public static final class Builder {
         private final Agent agent;
         private final SessionStore store;
-        private final List<SessionHook> hooks = new ArrayList<>();
+        private final List<SessionInterceptor> interceptors = new ArrayList<>();
         private final List<SessionEvent.Listener> eventListeners = new ArrayList<>();
         private ModelRegistry modelRegistry;
         private String cwd;
@@ -484,13 +485,13 @@ public final class SessionManager implements AutoCloseable {
             this.store = Objects.requireNonNull(store, "store");
         }
 
-        public Builder hook(SessionHook hook) {
-            this.hooks.add(Objects.requireNonNull(hook, "hook"));
+        public Builder interceptor(SessionInterceptor interceptor) {
+            this.interceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
             return this;
         }
 
-        public Builder hooks(Collection<? extends SessionHook> hooks) {
-            if (hooks != null) hooks.forEach(this::hook);
+        public Builder interceptors(Collection<? extends SessionInterceptor> interceptors) {
+            if (interceptors != null) interceptors.forEach(this::interceptor);
             return this;
         }
 
@@ -515,7 +516,7 @@ public final class SessionManager implements AutoCloseable {
         }
 
         public SessionManager build() {
-            return new SessionManager(agent, store, hooks, eventListeners, modelRegistry, cwd);
+            return new SessionManager(agent, store, interceptors, eventListeners, modelRegistry, cwd);
         }
     }
 }

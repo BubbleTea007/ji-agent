@@ -27,9 +27,27 @@ final class SessionLog implements AgentSession.History {
         SessionEntry create(String id, String parentId, Instant timestamp);
     }
 
+    @FunctionalInterface
+    interface InterceptorInvoker<C, R> {
+        R invoke(SessionInterceptor interceptor, C call, SessionInterceptor.Chain<C, R> next);
+    }
+
+    static <C, R> SessionInterceptor.Chain<C, R> chain(
+            List<SessionInterceptor> interceptors,
+            InterceptorInvoker<C, R> invoker,
+            SessionInterceptor.Chain<C, R> terminal) {
+        SessionInterceptor.Chain<C, R> cur = terminal;
+        for (int i = interceptors.size() - 1; i >= 0; i--) {
+            SessionInterceptor interceptor = interceptors.get(i);
+            SessionInterceptor.Chain<C, R> next = cur;
+            cur = call -> invoker.invoke(interceptor, call, next);
+        }
+        return cur;
+    }
+
     private final String sessionId;
     private final SessionStore store;
-    private final List<SessionHook> hooks;
+    private final List<SessionInterceptor> interceptors;
     private final SessionEvent.Listener emit;
     private final Supplier<SessionState> stateSupplier;
     private final Runnable onClose;
@@ -42,14 +60,14 @@ final class SessionLog implements AgentSession.History {
             SessionStore store,
             SessionHeader pendingHeader,
             List<SessionEntry> initial,
-            List<SessionHook> hooks,
+            List<SessionInterceptor> interceptors,
             SessionEvent.Listener emit,
             Supplier<SessionState> stateSupplier,
             Runnable onClose) {
         this.sessionId = sessionId;
         this.store = store;
         this.pendingHeader = pendingHeader;
-        this.hooks = hooks == null ? List.of() : hooks;
+        this.interceptors = interceptors == null ? List.of() : interceptors;
         this.emit = SessionEvent.Listener.safe(emit);
         this.stateSupplier = stateSupplier;
         this.onClose = onClose;
@@ -124,9 +142,9 @@ final class SessionLog implements AgentSession.History {
     private Optional<List<Message>> runCompact(
             Compaction.Request request, Compaction initialCompaction, Supplier<Compaction> summarizer) {
         List<SessionEntry> currentBranch = branch(null);
-        var initial = new SessionHook.CompactCall(sessionId, request, initialCompaction, currentBranch);
-        return SessionHook.chain(hooks, SessionHook::interceptCompact, call -> {
-                    boolean fromHook =
+        var initial = new SessionInterceptor.CompactCall(sessionId, request, initialCompaction, currentBranch);
+        return chain(interceptors, SessionInterceptor::interceptCompact, call -> {
+                    boolean fromInterceptor =
                             call.compaction() != null && !Objects.equals(call.compaction(), initialCompaction);
                     try {
                         Compaction effective = call.compaction() != null ? call.compaction() : summarizer.get();
@@ -152,14 +170,14 @@ final class SessionLog implements AgentSession.History {
                                     effective.usage(),
                                     effective.details(),
                                     curState != null ? curState.snapshot() : null,
-                                    fromHook);
+                                    fromInterceptor);
                             persistAtomic(entry);
                             compactedSnapshot = snapshot();
                         }
-                        emit.accept(new SessionEvent.Compacted(sessionId, entry, effective, fromHook));
+                        emit.accept(new SessionEvent.Compacted(sessionId, entry, effective, fromInterceptor));
                         return Optional.of(compactedSnapshot);
                     } catch (RuntimeException | Error error) {
-                        emit.accept(new SessionEvent.CompactFailed(sessionId, error, fromHook));
+                        emit.accept(new SessionEvent.CompactFailed(sessionId, error, fromInterceptor));
                         throw error;
                     }
                 })
@@ -178,7 +196,7 @@ final class SessionLog implements AgentSession.History {
 
     @Override
     public boolean reset() {
-        boolean proceeded = SessionHook.chain(hooks, SessionHook::interceptReset, call -> {
+        boolean proceeded = chain(interceptors, SessionInterceptor::interceptReset, call -> {
                     synchronized (this) {
                         navigate(null, "", null, null, false);
                         SessionState curState = stateSupplier != null ? stateSupplier.get() : null;
@@ -186,7 +204,7 @@ final class SessionLog implements AgentSession.History {
                     }
                     return true;
                 })
-                .proceed(new SessionHook.ResetCall(sessionId));
+                .proceed(new SessionInterceptor.ResetCall(sessionId));
         if (proceeded) emit.accept(new SessionEvent.Reset(sessionId));
         return proceeded;
     }
@@ -248,7 +266,7 @@ final class SessionLog implements AgentSession.History {
     }
 
     synchronized String[] navigate(
-            String targetEntryId, String summary, Usage usage, Map<String, Object> details, boolean fromHook) {
+            String targetEntryId, String summary, Usage usage, Map<String, Object> details, boolean fromInterceptor) {
         if (targetEntryId != null && !entries.containsKey(targetEntryId)) {
             throw new IllegalArgumentException("Entry not found: " + targetEntryId);
         }
@@ -261,7 +279,7 @@ final class SessionLog implements AgentSession.History {
                 summary == null ? "" : summary,
                 usage,
                 details,
-                fromHook);
+                fromInterceptor);
         persistAtomic(entry);
         return new String[] {oldLeaf, entry.id()};
     }
