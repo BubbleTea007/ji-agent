@@ -28,10 +28,10 @@ import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.HttpInterceptor;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
-import io.github.bubbletea007.ji.ai.ProviderHook;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
@@ -77,16 +77,18 @@ class JiAutoConfigurationTest {
 
     @Test
     void configuresMultipleNamedModelsViaAotFactoryMethodAndFailsFastOnAmbiguity() {
-        ProviderHook hook = ProviderHook.mutateBody((body, req) -> body.put("x", 1));
+        HttpInterceptor interceptor = HttpInterceptor.beforeRequest(call -> call.withBody("x", 1));
         runner.withPropertyValues(
                         "ji.models.deepseek.provider=deepseek",
                         "ji.models.deepseek.base-url=https://api.deepseek.com/v1",
-                        "ji.models.deepseek.dialect=deepseek",
-                        "ji.models.deepseek.model=deepseek-chat",
+                        "ji.models.deepseek.extra-body.thinking.type=enabled",
+                        "ji.models.deepseek.model=deepseek-v4-pro",
                         "ji.models.deepseek.api-key=test-ds-key",
                         "ji.models.claude.type=anthropic",
-                        "ji.models.claude.model=claude-sonnet-4-6",
+                        "ji.models.claude.model=claude-sonnet-5-5",
                         "ji.models.claude.api-key=test-ant-key",
+                        "ji.models.claude.extra-body.cache_control.type=ephemeral",
+                        "ji.models.claude.extra-body.cache_control.ttl=1h",
                         "ji.models.claude.primary=true",
                         "ji.models.gemini.type=gemini",
                         "ji.models.gemini.model=gemini-2.5-pro",
@@ -96,7 +98,7 @@ class JiAutoConfigurationTest {
                         "ji.session.compaction.reserve-tokens=4096",
                         "ji.agent.system-prompt=You are Ji.",
                         "ji.agent.max-turns=12")
-                .withBean(ProviderHook.class, () -> hook)
+                .withBean(HttpInterceptor.class, () -> interceptor)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx.getBeansOfType(ChatModel.class)).containsOnlyKeys("deepseek", "claude", "gemini");
@@ -109,8 +111,11 @@ class JiAutoConfigurationTest {
                     assertThat(agent.maxTurns()).isEqualTo(12);
                     assertThat(agent.interceptors()).anyMatch(Compactor.class::isInstance);
                     ModelRegistry registry = ctx.getBean(ModelRegistry.class);
-                    assertThat(registry.find("deepseek", "deepseek-chat")).isPresent();
-                    assertThat(registry.find("anthropic", "claude-sonnet-4-6")).isPresent();
+                    assertThat(registry.find("deepseek", "deepseek-v4-pro")).isPresent();
+                    assertThat(registry.find("anthropic", "claude-sonnet-5-5")).isPresent();
+                    JiProperties props = ctx.getBean(JiProperties.class);
+                    assertThat(props.models().get("claude").extraBody())
+                            .containsEntry("cache_control", Map.of("type", "ephemeral", "ttl", "1h"));
                     assertThat(registry.find("gemini", "gemini-2.5-pro")).isPresent();
                 });
 

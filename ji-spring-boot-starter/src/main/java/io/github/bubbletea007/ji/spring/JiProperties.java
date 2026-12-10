@@ -1,6 +1,8 @@
 package io.github.bubbletea007.ji.spring;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -36,22 +38,6 @@ public record JiProperties(
         GEMINI
     }
 
-    public enum DialectPreset {
-        STANDARD,
-        COMPATIBLE,
-        DEEPSEEK,
-        OPENROUTER;
-
-        Models.Dialect toDialect() {
-            return switch (this) {
-                case STANDARD -> Models.Dialect.STANDARD;
-                case COMPATIBLE -> Models.Dialect.COMPATIBLE;
-                case DEEPSEEK -> Models.Dialect.DEEPSEEK;
-                case OPENROUTER -> Models.Dialect.OPENROUTER;
-            };
-        }
-    }
-
     public enum WorkspaceToolsMode {
         NONE,
         READ_ONLY,
@@ -85,12 +71,11 @@ public record JiProperties(
      * @param apiKey Explicit API key; falls back to provider env var only for official OpenAI/Anthropic/Gemini hosts.
      * @param baseUrl Custom endpoint base URL for proxies or OpenAI-compatible vendors.
      * @param model Provider model identifier (required).
-     * @param apiMode OpenAI wire API mode ({@code CHAT_COMPLETIONS} or {@code RESPONSES}).
-     * @param dialect Optional OpenAI-compatible dialect preset.
+     * @param apiMode Optional OpenAI wire API mode ({@code RESPONSES} default on official OpenAI host; {@code CHAT_COMPLETIONS} default on custom/compatible hosts).
      * @param reasoning Whether the model supports reasoning/thinking blocks.
      * @param defaultMaxTokens Fallback max output tokens when not set per request.
      * @param contextWindow Model context window size in tokens.
-     * @param cacheControl Enables Anthropic prompt caching headers/markers.
+     * @param extraBody Optional model-level top-level JSON request fields merged before per-request {@code ChatOptions.extraBody}.
      * @param timeout Per-request HTTP timeout.
      * @param httpProxy Optional HTTP proxy URL (e.g. {@code http://proxy:8080}).
      * @param maxRetries Maximum stream-safe retry attempts ({@code 0} disables retries).
@@ -102,19 +87,18 @@ public record JiProperties(
             String apiKey,
             String baseUrl,
             String model,
-            @DefaultValue("CHAT_COMPLETIONS") Models.ApiMode apiMode,
-            DialectPreset dialect,
+            Models.ApiMode apiMode,
             Boolean reasoning,
             Integer defaultMaxTokens,
             Integer contextWindow,
-            @DefaultValue("true") boolean cacheControl,
+            Map<String, Object> extraBody,
             Duration timeout,
             String httpProxy,
             @DefaultValue("0") int maxRetries,
             @DefaultValue("false") boolean primary) {
         public ModelProps {
             type = type == null ? ModelType.OPENAI : type;
-            apiMode = apiMode == null ? Models.ApiMode.CHAT_COMPLETIONS : apiMode;
+            extraBody = extraBody == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(extraBody));
             if (maxRetries < 0) throw new IllegalArgumentException("ji.models.*.max-retries must be >= 0");
         }
     }

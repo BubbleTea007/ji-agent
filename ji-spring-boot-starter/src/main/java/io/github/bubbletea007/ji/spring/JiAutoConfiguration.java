@@ -37,9 +37,9 @@ import io.github.bubbletea007.ji.agent.JsonlSessionStore;
 import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.HttpInterceptor;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.Models;
-import io.github.bubbletea007.ji.ai.ProviderHook;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
@@ -50,7 +50,7 @@ import io.github.bubbletea007.ji.mcp.McpConnection;
 import io.github.bubbletea007.ji.mcp.McpPlugin;
 import io.github.bubbletea007.ji.session.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
-import io.github.bubbletea007.ji.session.SessionHook;
+import io.github.bubbletea007.ji.session.SessionInterceptor;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
 
@@ -131,11 +131,11 @@ public class JiAutoConfiguration {
                 SessionStore store,
                 ModelRegistry modelRegistry,
                 JiProperties properties,
-                ObjectProvider<SessionHook> hooks,
+                ObjectProvider<SessionInterceptor> interceptors,
                 ObjectProvider<SessionEvent.Listener> listeners) {
             SessionManager.Builder builder = SessionManager.builder(agent, store)
                     .modelRegistry(modelRegistry)
-                    .hooks(hooks.orderedStream().toList())
+                    .interceptors(interceptors.orderedStream().toList())
                     .listeners(listeners.orderedStream().toList());
             String cwd = properties.session().cwd();
             if (cwd == null || cwd.isBlank()) cwd = properties.workspace().path();
@@ -206,7 +206,7 @@ public class JiAutoConfiguration {
             mcp.servers().forEach((name, s) -> configs.add(toServerConfig(name, s)));
             McpPlugin plugin = McpPlugin.connect(configs.toArray(McpConnection.ServerConfig[]::new));
             if (mcp.prefixToolNames() != null) plugin = plugin.prefixToolNames(mcp.prefixToolNames());
-            if (mcp.maxOutputChars() > 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
+            if (mcp.maxOutputChars() > 0) plugin = plugin.maxOutputChars(mcp.maxOutputChars());
             return plugin;
         }
 
@@ -282,17 +282,18 @@ public class JiAutoConfiguration {
     }
 
     /** Static factory method referenced by AOT-safe {@link ModelsRegistrar} bean definitions. */
-    public static ChatModel createModel(JiProperties.ModelProps props, ObjectProvider<ProviderHook> hooks) {
+    public static ChatModel createModel(JiProperties.ModelProps props, ObjectProvider<HttpInterceptor> interceptors) {
         Models.Builder<?> builder = switch (props.type()) {
-            case ANTHROPIC -> Models.anthropic(props.model()).cacheControl(props.cacheControl());
+            case ANTHROPIC -> Models.anthropic(props.model());
             case GEMINI -> Models.gemini(props.model());
             case OPENAI -> {
-                Models.OpenAiBuilder oai = Models.openai(props.model()).apiMode(props.apiMode());
-                if (props.dialect() != null) oai.dialect(props.dialect().toDialect());
+                Models.OpenAiBuilder oai = Models.openai(props.model());
+                if (props.apiMode() != null) oai.apiMode(props.apiMode());
                 yield oai;
             }
         };
-        builder.hooks(hooks.orderedStream().toList());
+        builder.interceptors(interceptors.orderedStream().toList());
+        if (!props.extraBody().isEmpty()) builder.extraBody(props.extraBody());
         if (props.provider() != null && !props.provider().isBlank()) builder.provider(props.provider());
         if (props.apiKey() != null && !props.apiKey().isBlank()) builder.apiKey(props.apiKey());
         if (props.baseUrl() != null && !props.baseUrl().isBlank()) builder.baseUrl(props.baseUrl());
