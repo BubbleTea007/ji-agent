@@ -67,7 +67,7 @@ class JiMcpTest {
             }
         };
 
-        McpPlugin plugin = McpPlugin.of(true, fakeConn).withMaxOutputChars(100);
+        McpPlugin plugin = McpPlugin.of(true, fakeConn).maxOutputChars(100);
         ModelInfo info = new ModelInfo("stub", "stub-1", 128_000, false);
         Queue<Message.Assistant> replies = new ArrayDeque<>(List.of(
                 new Message.Assistant(

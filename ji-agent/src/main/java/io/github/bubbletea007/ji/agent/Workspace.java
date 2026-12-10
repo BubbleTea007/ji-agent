@@ -1,10 +1,14 @@
 package io.github.bubbletea007.ji.agent;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
 
 import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
+import io.github.bubbletea007.ji.core.Interceptors;
 import io.github.bubbletea007.ji.session.SessionManager;
 
 /**
@@ -114,6 +118,29 @@ public final class Workspace implements AgentPlugin {
     public SessionManager.Builder sessions(Agent agent) {
         return SessionManager.builder(Objects.requireNonNull(agent, "agent"), sessionStore())
                 .cwd(path.toString());
+    }
+
+    /**
+     * Returns an {@link AgentInterceptor} that offloads oversized text tool outputs under
+     * {@code .ji/artifacts/} inside this workspace and returns the workspace-relative path so
+     * {@code read_file}/{@code grep} can inspect them directly.
+     */
+    public AgentInterceptor offloadToolOutput(int maxChars) {
+        Path artifactsDir = path.resolve(".ji/artifacts");
+        return Interceptors.offloadToolOutput(maxChars, (call, fullText) -> {
+            Files.createDirectories(artifactsDir);
+            String tool = sanitizeFilename(call.toolCall().name());
+            String id = sanitizeFilename(call.toolCall().id());
+            Path file = artifactsDir.resolve(tool + "-" + id + ".txt");
+            Files.writeString(file, fullText, StandardCharsets.UTF_8);
+            return path.relativize(file).toString().replace('\\', '/');
+        });
+    }
+
+    private static String sanitizeFilename(String raw) {
+        if (raw == null || raw.isBlank()) return "output";
+        String cleaned = raw.replaceAll("[^a-zA-Z0-9._-]", "_");
+        return cleaned.length() <= 64 ? cleaned : cleaned.substring(0, 64);
     }
 
     @Override

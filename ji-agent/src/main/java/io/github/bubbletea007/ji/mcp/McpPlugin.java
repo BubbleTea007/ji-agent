@@ -59,7 +59,7 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
         return new McpPlugin(connections, value, closeConnections, maxOutputChars);
     }
 
-    public McpPlugin withMaxOutputChars(int maxOutputChars) {
+    public McpPlugin maxOutputChars(int maxOutputChars) {
         return new McpPlugin(connections, prefixToolNames, closeConnections, maxOutputChars);
     }
 

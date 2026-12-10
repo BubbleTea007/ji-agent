@@ -7,6 +7,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.function.Consumer;
@@ -43,13 +44,52 @@ class JiAgentTest {
         var writer = new StandardTools.WriteToolset(workspace, true);
         var reader = new StandardTools.ReadOnlyToolset(workspace, true);
 
-        // Text CRUD + grep + ls + multimodal image read
-        assertThat(writer.write("hello.txt", "hello world\nline 2").isError()).isFalse();
-        assertThat(writer.edit("hello.txt", "world", "ji-agent").isError()).isFalse();
+        // Text CRUD + whitespace-tolerant edit with unified diff + grep(glob, contextLines) + ignored build dirs
+        assertThat(writer.write("hello.txt", "line 0\n    hello world\nline 2").isError())
+                .isFalse();
+        ToolResult editRes = writer.edit("hello.txt", "  hello world\n  line 2", "    hello ji-agent\nline 2");
+        assertThat(editRes.isError()).isFalse();
+        assertThat(editRes.text())
+                .contains("Edited hello.txt")
+                .contains("@@ -2,2 +2,2 @@")
+                .contains("+    hello ji-agent");
         assertThat(reader.read("hello.txt", Optional.empty(), Optional.empty()).text())
-                .contains("1: hello ji-agent");
-        assertThat(reader.grep("ji-agent", Optional.empty()).text()).contains("hello.txt:1:hello ji-agent");
+                .contains("2:     hello ji-agent");
+        assertThat(reader.grep("ji-agent", Optional.empty(), Optional.of("*.txt"), Optional.of(1))
+                        .text())
+                .contains("hello.txt-1-line 0")
+                .contains("hello.txt:2:    hello ji-agent")
+                .contains("hello.txt-3-line 2");
         assertThat(reader.ls(Optional.empty()).text()).contains("hello.txt");
+
+        // Hierarchical .gitignore / .ignore rules (dir-only, glob, negation, nested, ancestor) are honored
+        // automatically
+        Files.writeString(workspace.resolve(".gitignore"), "target/\n*.log\n!keep.log\n");
+        Files.createDirectories(workspace.resolve("target/classes"));
+        Files.writeString(workspace.resolve("target/classes/gen.txt"), "ignored-build-noise");
+        Files.writeString(workspace.resolve("debug.log"), "ignored-log-noise");
+        Files.writeString(workspace.resolve("keep.log"), "kept-important-log");
+        Files.createDirectories(workspace.resolve("sub"));
+        Files.writeString(workspace.resolve("sub/.gitignore"), "local_tmp.txt\n");
+        Files.writeString(workspace.resolve("sub/local_tmp.txt"), "nested-ignored-noise");
+        Files.writeString(workspace.resolve("sub/real.txt"), "nested-real-code");
+
+        String found = reader.find(Optional.empty(), Optional.empty()).text();
+        assertThat(found)
+                .contains("keep.log")
+                .contains("sub/real.txt")
+                .doesNotContain("target")
+                .doesNotContain("debug.log")
+                .doesNotContain("local_tmp.txt");
+        assertThat(reader.grep("noise", Optional.empty(), Optional.empty(), Optional.empty())
+                        .text())
+                .isEmpty();
+        assertThat(reader.grep("kept-important-log", Optional.empty(), Optional.empty(), Optional.empty())
+                        .text())
+                .contains("keep.log:1:kept-important-log");
+        assertThat(reader.find(Optional.of("sub"), Optional.empty()).text())
+                .contains("real.txt")
+                .doesNotContain("local_tmp.txt");
 
         byte[] pngBytes = new byte[] {(byte) 0x89, 0x50, 0x4E, 0x47};
         Files.write(workspace.resolve("logo.png"), pngBytes);
@@ -79,7 +119,9 @@ class JiAgentTest {
             assertThatThrownBy(() -> reader.read("leak.txt", Optional.empty(), Optional.empty()))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("escapes workspace");
-            assertThat(reader.grep("TOP_SECRET_VALUE", Optional.empty()).text()).doesNotContain("TOP_SECRET_VALUE");
+            assertThat(reader.grep("TOP_SECRET_VALUE", Optional.empty(), Optional.empty(), Optional.empty())
+                            .text())
+                    .doesNotContain("TOP_SECRET_VALUE");
             assertThatThrownBy(() -> writer.write("dangling.txt", "pwned"))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("escapes workspace");
@@ -120,6 +162,16 @@ class JiAgentTest {
         Workspace nested = ws.resolve("sub");
         assertThat(nested.path()).isEqualTo(childDir.resolve("sub"));
         assertThatThrownBy(() -> ws.resolve("../escape")).isInstanceOf(IllegalArgumentException.class);
+
+        // Workspace.offloadToolOutput writes to .ji/artifacts/ and returns a workspace-relative path.
+        String bigLog = "HEAD-" + "Z".repeat(300) + "-TAIL";
+        var offloadInterceptor = ws.offloadToolOutput(100);
+        var tc = new io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall(
+                "s1", 1, null, Content.toolCall("call_1", "logs", Map.of()), null, Map.of(), null);
+        var offloaded = offloadInterceptor.interceptTool(tc, c -> ToolResult.text(bigLog));
+        assertThat(offloaded.text()).contains(".ji/artifacts/logs-call_1.txt");
+        assertThat(Files.readString(childDir.resolve(".ji/artifacts/logs-call_1.txt")))
+                .isEqualTo(bigLog);
     }
 
     @Test
