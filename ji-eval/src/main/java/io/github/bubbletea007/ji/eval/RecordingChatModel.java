@@ -1,29 +1,18 @@
 package io.github.bubbletea007.ji.eval;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
-import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
@@ -59,26 +48,28 @@ public final class RecordingChatModel implements ChatModel {
     private final Mode effectiveMode;
     private final MatchMode matchMode;
     private final ModelInfo info;
-    private final ReentrantLock ioLock = new ReentrantLock();
+    private final CassetteIo.Appender appender;
     private final AtomicInteger sequentialCursor = new AtomicInteger();
     private final ConcurrentHashMap<String, AtomicInteger> occurrenceCounters = new ConcurrentHashMap<>();
     private final List<CassetteEntry> replayEntries;
     private final Map<String, Message.Assistant> replayByKey;
-    private boolean recordInitialized;
 
     private RecordingChatModel(ChatModel delegate, Path cassette, Mode requestedMode, MatchMode matchMode) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
         Objects.requireNonNull(requestedMode, "requestedMode");
         this.matchMode = matchMode == null ? MatchMode.BY_REQUEST : matchMode;
-        this.effectiveMode = resolveMode(requestedMode, this.cassette);
+        this.effectiveMode = requestedMode == Mode.AUTO
+                ? (CassetteIo.hasContent(this.cassette) ? Mode.REPLAY : Mode.RECORD)
+                : requestedMode;
         if (this.effectiveMode == Mode.RECORD && delegate == null) {
             throw new IllegalArgumentException(
                     "Delegate ChatModel is required for RECORD/AUTO mode when cassette is absent");
         }
         this.delegate = delegate;
+        this.appender = new CassetteIo.Appender(this.cassette);
         if (this.effectiveMode == Mode.REPLAY) {
-            this.replayEntries = loadCassette(this.cassette);
+            this.replayEntries = CassetteIo.load(this.cassette, CassetteEntry.class);
             Map<String, Message.Assistant> indexed = new LinkedHashMap<>(replayEntries.size());
             for (CassetteEntry e : replayEntries) {
                 indexed.put(e.key() + "#" + e.occurrence(), e.reply());
@@ -143,7 +134,7 @@ public final class RecordingChatModel implements ChatModel {
         }
 
         Message.Assistant reply = delegate.chat(request, cancellation, onEvent);
-        appendEntry(new CassetteEntry(key, occurrence, reply));
+        appender.append(new CassetteEntry(key, occurrence, reply));
         return reply;
     }
 
@@ -165,57 +156,6 @@ public final class RecordingChatModel implements ChatModel {
         return hit;
     }
 
-    private void appendEntry(CassetteEntry entry) {
-        ioLock.lock();
-        try {
-            if (!recordInitialized) {
-                Path parent = cassette.getParent();
-                if (parent != null) Files.createDirectories(parent);
-                Files.writeString(
-                        cassette,
-                        "",
-                        StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING);
-                recordInitialized = true;
-            }
-            String line = JsonCodec.write(entry) + "\n";
-            Files.writeString(
-                    cassette, line, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed writing cassette " + cassette, e);
-        } finally {
-            ioLock.unlock();
-        }
-    }
-
-    private static Mode resolveMode(Mode requested, Path cassette) {
-        if (requested != Mode.AUTO) return requested;
-        try {
-            return (Files.isRegularFile(cassette) && Files.size(cassette) > 0) ? Mode.REPLAY : Mode.RECORD;
-        } catch (IOException e) {
-            return Mode.RECORD;
-        }
-    }
-
-    private static List<CassetteEntry> loadCassette(Path cassette) {
-        if (!Files.isRegularFile(cassette)) {
-            throw new JiException(JiException.Code.INVALID_CONFIG, "Cassette file not found: " + cassette);
-        }
-        try {
-            List<String> lines = Files.readAllLines(cassette, StandardCharsets.UTF_8);
-            List<CassetteEntry> out = new ArrayList<>();
-            for (String line : lines) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty()) continue;
-                out.add(JsonCodec.read(trimmed, CassetteEntry.class));
-            }
-            return List.copyOf(out);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed reading cassette " + cassette, e);
-        }
-    }
-
     private static ModelInfo inferModelInfo(List<CassetteEntry> entries) {
         for (CassetteEntry e : entries) {
             Message.Assistant r = e.reply();
@@ -233,12 +173,6 @@ public final class RecordingChatModel implements ChatModel {
         canonical.put(
                 "tools",
                 request.context().tools().stream().map(ToolDefinition::name).toList());
-        String payload = JsonCodec.write(canonical);
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest, 0, 12);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        return CassetteIo.fingerprint(canonical);
     }
 }

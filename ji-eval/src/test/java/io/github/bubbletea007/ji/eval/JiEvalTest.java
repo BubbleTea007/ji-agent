@@ -164,4 +164,61 @@ class JiEvalTest {
                 .hasMessageContaining("[FAIL]")
                 .hasMessageContaining("Expected output to contain \"ok\"");
     }
+
+    @Test
+    void recordingToolsRecordsExternalIoAndReplaysAgainstNewPromptWithoutCallingLiveTool(@TempDir Path tempDir) {
+        Path cassette = tempDir.resolve("tools-cassette.jsonl");
+        AtomicInteger externalApiCalls = new AtomicInteger();
+        AtomicInteger localHelperCalls = new AtomicInteger();
+
+        AgentTool<Map<String, Object>> externalApi = AgentTool.ofMap(
+                "fetch_order",
+                "External order API",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> {
+                    externalApiCalls.incrementAndGet();
+                    return ToolResult.text("Order#" + args.get("id") + ":PAID");
+                });
+        AgentTool<Map<String, Object>> localHelper = AgentTool.ofMap(
+                "local_format",
+                "Pure local helper",
+                Schema.object().required("v", Schema.string()).build(),
+                (args, ctx) -> {
+                    localHelperCalls.incrementAndGet();
+                    return ToolResult.text("[" + args.get("v") + "]");
+                });
+
+        // 1) AUTO mode records live external tool executions (excluding local_format).
+        RecordingTools recorder = RecordingTools.auto(cassette).excludeTools("local_format");
+        assertThat(recorder.effectiveMode()).isEqualTo(RecordingTools.Mode.RECORD);
+        Agent v1 = Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))
+                        .enqueueToolCall("t2", "local_format", Map.of("v", "PAID"))
+                        .enqueueText("v1-ok"))
+                .systemPrompt("Prompt V1")
+                .tools(externalApi, localHelper)
+                .interceptor(recorder)
+                .build();
+        assertThat(v1.run("check 99").text()).isEqualTo("v1-ok");
+        assertThat(externalApiCalls.get()).isEqualTo(1);
+        assertThat(localHelperCalls.get()).isEqualTo(1);
+
+        // 2) REPLAY mode replays frozen external tool snapshot against a BRAND NEW Prompt V2 & model.
+        RecordingTools replayer = RecordingTools.auto(cassette).excludeTools("local_format");
+        assertThat(replayer.effectiveMode()).isEqualTo(RecordingTools.Mode.REPLAY);
+        Agent v2 = Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))
+                        .enqueueToolCall("t2", "local_format", Map.of("v", "PAID"))
+                        .enqueueText("v2-improved"))
+                .systemPrompt("Prompt V2 (completely rewritten)")
+                .tools(externalApi, localHelper)
+                .interceptor(replayer)
+                .build();
+        var resV2 = v2.run("check 99");
+        assertThat(resV2.text()).isEqualTo("v2-improved");
+        assertThat(resV2.newMessages())
+                .anyMatch(m -> m instanceof Message.ToolResult tr && tr.text().equals("Order#99:PAID"));
+        assertThat(externalApiCalls.get()).isEqualTo(1); // External API was NEVER called again!
+        assertThat(localHelperCalls.get()).isEqualTo(2); // Excluded local helper still ran live!
+    }
 }

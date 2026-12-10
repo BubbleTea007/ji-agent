@@ -2,7 +2,6 @@ package io.github.bubbletea007.ji.eval;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -270,18 +269,5 @@ public interface Grader {
 
     static List<String> toolCallNames(AgentResponse response) {
         return toolCalls(response).stream().map(Content.ToolCall::name).toList();
-    }
-
-    static List<Grader> combine(List<Grader> global, List<Grader> perCase) {
-        List<Grader> all = new ArrayList<>(global.size() + perCase.size());
-        all.addAll(global);
-        all.addAll(perCase);
-        return all;
-    }
-
-    static List<Grader> listOf(Grader... graders) {
-        return graders == null || graders.length == 0
-                ? List.of()
-                : Arrays.stream(graders).filter(Objects::nonNull).toList();
     }
 }

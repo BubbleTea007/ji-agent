@@ -3,6 +3,7 @@ package io.github.bubbletea007.ji.eval;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -38,11 +39,11 @@ public final class Eval {
         }
 
         public static Case of(String name, String input, Grader... graders) {
-            return new Case(name, input, null, Map.of(), Grader.listOf(graders));
+            return new Case(name, input, null, Map.of(), graderList(graders));
         }
 
         public static Case of(String name, String input, String expected, Grader... graders) {
-            return new Case(name, input, expected, Map.of(), Grader.listOf(graders));
+            return new Case(name, input, expected, Map.of(), graderList(graders));
         }
 
         public Case withMetadata(Map<String, Object> extra) {
@@ -50,7 +51,7 @@ public final class Eval {
         }
 
         public Case withGraders(Grader... extra) {
-            return new Case(name, input, expected, metadata, Grader.combine(graders, Grader.listOf(extra)));
+            return new Case(name, input, expected, metadata, combineGraders(graders, graderList(extra)));
         }
     }
 
@@ -135,16 +136,18 @@ public final class Eval {
 
         /** Renders a compact, CI-log-friendly summary table of every case and failure reason. */
         public String summary() {
+            Usage usage = totalUsage();
             StringBuilder sb = new StringBuilder();
             sb.append(String.format(
                     Locale.ROOT,
-                    "Eval '%s': %d/%d passed (%.1f%%), avgScore=%.2f, tokens=%d, elapsed=%dms%n",
+                    "Eval '%s': %d/%d passed (%.1f%%), avgScore=%.2f, tokens=%d, cacheHit=%.1f%%, elapsed=%dms%n",
                     suiteName,
                     passedCount(),
                     total(),
                     passRate() * 100.0,
                     averageScore(),
-                    totalUsage().totalTokens(),
+                    usage.totalTokens(),
+                    usage.cacheHitRate() * 100.0,
                     totalDuration.toMillis()));
             for (CaseResult r : results) {
                 String status = r.passed() ? "PASS" : "FAIL";
@@ -206,7 +209,7 @@ public final class Eval {
         }
 
         public SuiteBuilder grader(Grader... graders) {
-            globalGraders.addAll(Grader.listOf(graders));
+            globalGraders.addAll(graderList(graders));
             return this;
         }
 
@@ -283,7 +286,7 @@ public final class Eval {
             try {
                 AgentResponse response = Objects.requireNonNull(
                         executor.apply(c), "Eval target returned null AgentResponse for case: " + c.name());
-                List<Grader> allGraders = Grader.combine(sharedGraders, c.graders());
+                List<Grader> allGraders = combineGraders(sharedGraders, c.graders());
                 List<Grader.Result> grades = new ArrayList<>(allGraders.size());
                 for (Grader g : allGraders) {
                     try {
@@ -299,5 +302,18 @@ public final class Eval {
                 return new CaseResult(c, null, List.of(), error, Duration.between(started, Instant.now()));
             }
         }
+    }
+
+    private static List<Grader> combineGraders(List<Grader> global, List<Grader> perCase) {
+        List<Grader> all = new ArrayList<>(global.size() + perCase.size());
+        all.addAll(global);
+        all.addAll(perCase);
+        return all;
+    }
+
+    private static List<Grader> graderList(Grader... graders) {
+        return graders == null || graders.length == 0
+                ? List.of()
+                : Arrays.stream(graders).filter(Objects::nonNull).toList();
     }
 }
