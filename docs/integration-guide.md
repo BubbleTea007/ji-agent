@@ -2,7 +2,7 @@
 
 **English** | [简体中文](integration-guide.zh-CN.md) | [Back to README](../README.md)
 
-> The agent execution loop, append-only session tree, non-destructive compaction, and composable hook architecture of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi). Every API, configuration property, and behavior documented below corresponds strictly to the current implementation in this repository.
+> The agent execution loop, append-only session tree, non-destructive compaction, and composable interceptor architecture of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi). Every API, configuration property, and behavior documented below corresponds strictly to the current implementation in this repository.
 
 ---
 

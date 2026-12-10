@@ -18,7 +18,7 @@
 
 </div>
 
-> **设计灵感致谢**：`ji-agent` 的核心架构理念、Agent 执行循环、追加式树形会话（Append-Only Session Tree）、无损上下文压缩（Non-Destructive Compaction）以及可组合钩子体系，**逻辑灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)**，并基于 **Java 21** 与 **Spring Boot 4** 最佳实践从零原生重构。
+> **设计灵感致谢**：`ji-agent` 的核心架构理念、Agent 执行循环、追加式树形会话（Append-Only Session Tree）、无损上下文压缩（Non-Destructive Compaction）以及可组合拦截器体系，**逻辑灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)**，并基于 **Java 21** 与 **Spring Boot 4** 最佳实践从零原生重构。
 
 ---
 
@@ -27,7 +27,7 @@
 * **核心模块仅 1 个运行时依赖**：`ji-agent-core` 仅依赖 `tools.jackson.core:jackson-databind`（Jackson 3）——零厂商 AI SDK、零 OkHttp、零 Kotlin、零 Reactor、零 SLF4J、零文件/进程 I/O。
 * **原生 Java 21 实现**：直接基于 JDK `java.net.http.HttpClient` HTTP/2 SSE 流式传输、虚拟线程（Virtual Threads）、`sealed interface` 与 `record`。
 * **源自 Pi 的微内核 Agent 原语**：
-  * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、Anthropic 多轮滑动缓存断点（≤ 4 断点）、`PARALLEL` 模式下 `.readOnly()` 幂等工具流式块闭合自动提前派发（含写后读 RAW 屏障），以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`eagerToolHits`、`cacheHitRate()`）。
+  * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、OpenAI Responses 前置 `developer` 缓存与 Anthropic 顶层自动缓存、`PARALLEL` 模式下 `.readOnly()` 幂等工具流式块闭合自动提前派发（含写后读 RAW 屏障），以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`eagerToolHits`、`cacheHitRate()`）。
   * **统一 `Agent`、`AgentSession` 与 `Handoff`**：不可变线程安全的 `Agent` 蓝图，有状态 `AgentSession` 支持运行中 `steer()` 转向与 `followUp()` 追问队列、取消信号、轮次/超时/Token 预算护栏、`agent.asTool(...)` 子代理、对等 `Handoff` 交接，以及面向海量工具的零缓存击穿 `ToolSearch` 渐进式工具发现。
   * **四阶段栈式 `AgentInterceptor` 与 `Interceptors`**：对称的 `Run → Turn → Model → Tool` 环绕拦截链，配套零依赖内置运行时中间件（`Interceptors.dynamicContext`、`parallelGuard`、`offloadToolOutput`、`truncateToolOutput`、`cacheReadOnlyTools`、`loopGuard`、`toolPolicy` / `requireBefore`、`softLanding`、`verifyBeforeFinish`、`limitToolConcurrency`、`escalateModel`）、人机协同审批（`Approval` + `SignalBus`）与惰性压缩。
   * **追加式树形会话（`SessionManager`）**：崩溃自愈 JSONL 持久化，支持 `navigateWithSummary` 分支跳转、`fork` 分叉、`ContextEdit` 上下文编辑、`label` 标签、`rename` 重命名、支持中文/CJK 精准估算与错误现场保留的无损 `Compactor` 以及 `SessionInterceptor`。
@@ -40,7 +40,7 @@
 | 模块 | Maven 坐标 | 职责说明 |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | 独立无父依赖的物料清单，统一对齐所有 `ji-*` 模块版本 |
-| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Chat/Responses）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、规范化键序与 KV-Cache 断点、只读工具流式提前派发、`Models`、`HttpInterceptor`、`ModelRegistry`、`Agent`、`AgentSession`、`Handoff`、`ToolSearch`、`@Tool`、结构化输出、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`、`SessionManager`、`SessionInterceptor`、`Compactor` |
+| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Responses/Chat）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、规范化键序与自动 KV-Cache、只读工具流式提前派发、`Models`、`HttpInterceptor`、`ModelRegistry`、`Agent`、`AgentSession`、`Handoff`、`ToolSearch`、`@Tool`、结构化输出、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`、`SessionManager`、`SessionInterceptor`、`Compactor` |
 | **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（`StandardTools` 沙箱化文件/命令工具、`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
 | **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
@@ -203,7 +203,7 @@ ji:
 
 ## 文档导航
 
-* **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** —— 涵盖依赖选型、多模型接入、工具与结构化输出、四阶段拦截器、人机审批、树形会话与无损压缩、工作区安全沙箱、MCP 集成、Spring Boot 4 完整配置与生产检查清单。
+* **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** —— 涵盖依赖选型、多模型接入、工具与结构化输出、四阶段拦截器、人机审批、树形会话与无损压缩、工作区安全沙箱、MCP / ACP / Eval、Spring Boot 4 完整配置、错误码与 ArchUnit 架构边界。
 * **[Complete Integration Guide (English)](docs/integration-guide.md)** —— Complete English integration manual.
 * **可运行示例**：[`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples)（`MinimalAgentExample`、`CompatibleProviderExample`、`AcpStdioExample`）。
 

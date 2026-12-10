@@ -2,7 +2,7 @@
 
 [English](integration-guide.md) | **简体中文** | [返回 README](../README.zh-CN.md)
 
-> `ji-agent` 的 Agent 执行循环、追加式树形会话、无损压缩与钩子体系设计灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)，本文档所有接口、配置项与行为均严格对应当前仓库的实际实现。
+> `ji-agent` 的 Agent 执行循环、追加式树形会话、无损压缩与拦截器体系设计灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)，本文档所有接口、配置项与行为均严格对应当前仓库的实际实现。
 
 ---
 

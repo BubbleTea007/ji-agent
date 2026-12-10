@@ -18,7 +18,7 @@
 
 </div>
 
-> **Inspiration & Credit**: The core runtime architecture, execution loop, append-only session tree, non-destructive compaction, and composable hook philosophy of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi), re-engineered from first principles in idiomatic **Java 21** and **Spring Boot 4**.
+> **Inspiration & Credit**: The core runtime architecture, execution loop, append-only session tree, non-destructive compaction, and composable interceptor philosophy of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi), re-engineered from first principles in idiomatic **Java 21** and **Spring Boot 4**.
 
 ---
 
@@ -27,7 +27,7 @@
 * **Single runtime dependency in core**: `ji-agent-core` depends **only** on `tools.jackson.core:jackson-databind` (Jackson 3) — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, zero file/process I/O.
 * **Native Java 21**: built directly on `java.net.http.HttpClient` HTTP/2 SSE streaming, Virtual Threads, `sealed interface`s, and `record`s.
 * **Pi-inspired agent kernel primitives**:
-  * **KV-cache-first protocol & streaming execution**: canonical sorted JSON serialization across all providers, automatic Anthropic sliding multi-turn cache breakpoints (≤ 4), automatic eager streaming tool dispatch for `.readOnly()` tools under `PARALLEL` mode (with read-after-write barrier), and zero-dependency `AgentResponse.Metrics` (`firstTokenMs`, `modelDurationMs`, `toolDurationMs`, `eagerToolHits`, `cacheHitRate()`).
+  * **KV-cache-first protocol & streaming execution**: canonical sorted JSON serialization across all providers, OpenAI Responses leading `developer` prefix caching & Anthropic top-level automatic caching, automatic eager streaming tool dispatch for `.readOnly()` tools under `PARALLEL` mode (with read-after-write barrier), and zero-dependency `AgentResponse.Metrics` (`firstTokenMs`, `modelDurationMs`, `toolDurationMs`, `eagerToolHits`, `cacheHitRate()`).
   * **Unified `Agent`, `AgentSession` & `Handoff`**: immutable thread-safe `Agent` blueprint, stateful `AgentSession` with `steer()` / `followUp()` queues, cancellation, token/turn/timeout guardrails, subagent tools (`agent.asTool(...)`), peer-to-peer `Handoff`, and zero-cache-busting progressive `ToolSearch` for large MCP/tool catalogs.
   * **4-stage stack-scoped `AgentInterceptor` & `Interceptors`**: symmetric `Run → Turn → Model → Tool` around-interception paired with zero-dependency built-in middleware (`Interceptors.dynamicContext`, `parallelGuard`, `offloadToolOutput`, `truncateToolOutput`, `cacheReadOnlyTools`, `loopGuard`, `toolPolicy` / `requireBefore`, `softLanding`, `verifyBeforeFinish`, `limitToolConcurrency`, `escalateModel`), human-in-the-loop `Approval` + `SignalBus`, and lazy compaction.
   * **Append-only session tree (`SessionManager`)**: crash-resilient JSONL journal with branch navigation (`navigateWithSummary`), `fork`, `ContextEdit`, `label`, `rename`, non-destructive CJK-aware `Compactor` (threshold + overflow auto-recovery + failure preservation), and `SessionInterceptor`.
@@ -40,7 +40,7 @@
 | Module | Artifact | Description |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | Standalone Bill of Materials aligning all `ji-*` versions |
-| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Chat/Responses), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, canonical JSON & KV-cache breakpoints, eager read-only tool dispatch, `Models`, `HttpInterceptor`, `ModelRegistry`, `Agent`, `AgentSession`, `Handoff`, `ToolSearch`, `@Tool`, structured outputs, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`, `SessionManager`, `SessionInterceptor`, `Compactor` |
+| **Core** | `io.github.bubbletea007:ji-agent-core` | Pure core SDK (zero file/process I/O): native OpenAI (Responses/Chat), Anthropic & Google Gemini HTTP/2 SSE `ChatModel`, canonical JSON & automatic KV-caching, eager read-only tool dispatch, `Models`, `HttpInterceptor`, `ModelRegistry`, `Agent`, `AgentSession`, `Handoff`, `ToolSearch`, `@Tool`, structured outputs, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`, `SessionManager`, `SessionInterceptor`, `Compactor` |
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (`StandardTools`: sandboxed `read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
 | **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
 | **Eval & Testing** | `io.github.bubbletea007:ji-eval` | Zero-extra-dependency agent testing & CI evaluation (`MockChatModel`, `RecordingChatModel` & `RecordingTools` VCR JSONL record/replay, `Grader` trajectory & LLM-as-a-Judge, concurrent `Eval` suites) |
@@ -203,7 +203,7 @@ ji:
 
 ## Documentation
 
-* **[Complete Integration Guide (English)](docs/integration-guide.md)** — Models, tools, structured outputs, interceptors, HITL approvals, append-only session tree, compaction, workspace sandboxing, MCP, Spring Boot 4, and production checklist.
+* **[Complete Integration Guide (English)](docs/integration-guide.md)** — Models, tools, structured outputs, interceptors, HITL approvals, append-only session tree, compaction, workspace sandboxing, MCP, ACP v1, Eval, Spring Boot 4, error codes, and ArchUnit boundaries.
 * **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** — 从零到生产的完整中文接入指南。
 * **Runnable Examples**: [`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples) (`MinimalAgentExample`, `CompatibleProviderExample`, `AcpStdioExample`).
 
