@@ -10,10 +10,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import io.github.bubbletea007.ji.ai.Context;
+import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Handoff;
@@ -35,7 +39,7 @@ class JiEvalTest {
 
         List<String> deltas = new ArrayList<>();
         Message.Assistant first =
-                model.chat(Context.of("Hi"), io.github.bubbletea007.ji.ai.ChatOptions.defaults(), ev -> {
+                model.chat(Prompt.of("Hi"), io.github.bubbletea007.ji.ai.ChatOptions.defaults(), ev -> {
                     if (ev instanceof io.github.bubbletea007.ji.ai.AssistantEvent.TextDelta(var t)) deltas.add(t);
                     if (ev instanceof io.github.bubbletea007.ji.ai.AssistantEvent.ThinkingDelta(var t)) deltas.add(t);
                 });
@@ -43,10 +47,10 @@ class JiEvalTest {
         assertThat(first.text()).isEqualTo("hello ");
         assertThat(deltas).containsExactly("reasoning...", "hello ");
 
-        VerdictDto structured = model.complete(Context.of("Classify"), VerdictDto.class);
+        VerdictDto structured = model.complete(Prompt.of("Classify"), VerdictDto.class);
         assertThat(structured).isEqualTo(new VerdictDto("ok", 95));
 
-        assertThatThrownBy(() -> model.complete(Context.of("Boom")))
+        assertThatThrownBy(() -> model.complete(Prompt.of("Boom")))
                 .isInstanceOf(JiException.class)
                 .hasMessageContaining("503");
         assertThat(model.callCount()).isEqualTo(3);
@@ -65,7 +69,7 @@ class JiEvalTest {
 
         // 1) AUTO mode records when cassette does not exist.
         RecordingChatModel recorder = RecordingChatModel.auto(live, cassette);
-        assertThat(recorder.effectiveMode()).isEqualTo(RecordingChatModel.Mode.RECORD);
+        assertThat(recorder.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
         Eval.suite("record-run")
                 .target(Agent.of(recorder))
                 .addCase("c1", "alpha", Grader.exactMatch("echo:alpha"))
@@ -76,6 +80,10 @@ class JiEvalTest {
                 .assertAllPassed();
         assertThat(liveCalls.get()).isEqualTo(3);
         assertThat(cassette).exists();
+
+        // withMatchMode preserves requested AUTO mode (re-evaluates cassette existence cleanly).
+        assertThat(recorder.withMatchMode(Vcr.MatchMode.SEQUENTIAL).effectiveMode())
+                .isEqualTo(Vcr.Mode.REPLAY);
 
         // 2) REPLAY mode requires zero delegate / network and handles out-of-order concurrent requests by fingerprint.
         RecordingChatModel replayer = RecordingChatModel.replay(cassette);
@@ -90,9 +98,42 @@ class JiEvalTest {
         assertThat(liveCalls.get()).isEqualTo(3);
 
         // 3) Unrecorded request fails fast with JiException.
-        assertThatThrownBy(() -> replayer.complete(Context.of("never-recorded")))
+        assertThatThrownBy(() -> replayer.complete(Prompt.of("never-recorded")))
                 .isInstanceOf(JiException.class)
-                .hasMessageContaining("No recorded reply");
+                .hasMessageContaining("No recorded entry");
+
+        // 4) Fingerprint distinguishes model, sampling, responseFormat, thinkingLevel, and tool schemas.
+        ModelInfo info = ModelInfo.of("test", "m");
+        ModelInfo otherModel = ModelInfo.of("test", "m2");
+        Prompt ctx = Prompt.of("same");
+        String fpDefault = RecordingChatModel.fingerprint(new ChatModel.Request(info, ctx, ChatOptions.defaults()));
+        String fpOtherModel =
+                RecordingChatModel.fingerprint(new ChatModel.Request(otherModel, ctx, ChatOptions.defaults()));
+        String fpTemp = RecordingChatModel.fingerprint(new ChatModel.Request(
+                info, ctx, ChatOptions.builder().temperature(0.7).build()));
+        String fpStop = RecordingChatModel.fingerprint(new ChatModel.Request(
+                info, ctx, ChatOptions.builder().stopSequences(List.of("END")).build()));
+        String fpText = RecordingChatModel.fingerprint(new ChatModel.Request(
+                info,
+                ctx,
+                ChatOptions.builder()
+                        .responseFormat(ChatOptions.ResponseFormat.TEXT)
+                        .build()));
+        String fpJson = RecordingChatModel.fingerprint(new ChatModel.Request(
+                info,
+                ctx,
+                ChatOptions.builder()
+                        .responseFormat(ChatOptions.ResponseFormat.JSON_OBJECT)
+                        .build()));
+        String fpHigh = RecordingChatModel.fingerprint(new ChatModel.Request(
+                info,
+                ctx,
+                ChatOptions.builder().thinkingLevel(ThinkingLevel.HIGH).build()));
+        assertThat(fpText).isNotEqualTo(fpJson).isNotEqualTo(fpDefault);
+        assertThat(fpHigh).isNotEqualTo(fpDefault);
+        assertThat(fpOtherModel).isNotEqualTo(fpDefault);
+        assertThat(fpTemp).isNotEqualTo(fpDefault);
+        assertThat(fpStop).isNotEqualTo(fpDefault);
     }
 
     @Test
@@ -126,7 +167,7 @@ class JiEvalTest {
                         Agent triage = Agent.builder(triageModel)
                                 .tool(Handoff.to("transfer_to_billing", "Transfer to billing", billing))
                                 .build();
-                        return Handoff.from(triage).run(evalCase.input());
+                        return triage.run(evalCase.input());
                     }
                     MockChatModel faqModel = MockChatModel.create().enqueueText("You can return items within 7 days.");
                     return Agent.of(faqModel).run(evalCase.input());
@@ -152,6 +193,14 @@ class JiEvalTest {
         assertThat(report.passRate()).isEqualTo(1.0);
         assertThat(report.averageScore()).isGreaterThan(0.9);
         assertThat(report.summary()).contains("support-agent").contains("[PASS]");
+
+        // Verify empty suite reports 0.0 passRate & averageScore and fails assertAllPassed().
+        Eval.Report empty = Eval.suite("empty-suite")
+                .target(Agent.of(MockChatModel.create()))
+                .run();
+        assertThat(empty.passRate()).isZero();
+        assertThat(empty.averageScore()).isZero();
+        assertThatThrownBy(empty::assertAllPassed).isInstanceOf(AssertionError.class);
 
         // Verify assertPassRate fails with readable summary when below threshold.
         Eval.Report failing = Eval.suite("gate-check")
@@ -190,7 +239,7 @@ class JiEvalTest {
 
         // 1) AUTO mode records live external tool executions (excluding local_format).
         RecordingTools recorder = RecordingTools.auto(cassette).excludeTools("local_format");
-        assertThat(recorder.effectiveMode()).isEqualTo(RecordingTools.Mode.RECORD);
+        assertThat(recorder.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
         Agent v1 = Agent.builder(MockChatModel.create()
                         .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))
                         .enqueueToolCall("t2", "local_format", Map.of("v", "PAID"))
@@ -205,7 +254,7 @@ class JiEvalTest {
 
         // 2) REPLAY mode replays frozen external tool snapshot against a BRAND NEW Prompt V2 & model.
         RecordingTools replayer = RecordingTools.auto(cassette).excludeTools("local_format");
-        assertThat(replayer.effectiveMode()).isEqualTo(RecordingTools.Mode.REPLAY);
+        assertThat(replayer.effectiveMode()).isEqualTo(Vcr.Mode.REPLAY);
         Agent v2 = Agent.builder(MockChatModel.create()
                         .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))
                         .enqueueToolCall("t2", "local_format", Map.of("v", "PAID"))

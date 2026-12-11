@@ -98,11 +98,11 @@ public final class Eval {
         }
 
         public double passRate() {
-            return results.isEmpty() ? 1.0 : (double) passedCount() / results.size();
+            return results.isEmpty() ? 0.0 : (double) passedCount() / results.size();
         }
 
         public double averageScore() {
-            if (results.isEmpty()) return 1.0;
+            if (results.isEmpty()) return 0.0;
             double sum = 0.0;
             for (CaseResult r : results) sum += r.averageScore();
             return sum / results.size();

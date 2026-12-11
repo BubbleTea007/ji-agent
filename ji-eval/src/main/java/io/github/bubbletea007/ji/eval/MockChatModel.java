@@ -14,10 +14,10 @@ import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.Context;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 
@@ -32,7 +32,7 @@ public final class MockChatModel implements ChatModel {
     private final ModelInfo info;
     private final ConcurrentLinkedQueue<Step> queue = new ConcurrentLinkedQueue<>();
     private final CopyOnWriteArrayList<Request> recordedRequests = new CopyOnWriteArrayList<>();
-    private volatile BiFunction<Context, ChatOptions, Message.Assistant> fallbackHandler;
+    private volatile BiFunction<Prompt, ChatOptions, Message.Assistant> fallbackHandler;
 
     private sealed interface Step {
         record Reply(Message.Assistant message) implements Step {}
@@ -97,7 +97,7 @@ public final class MockChatModel implements ChatModel {
     }
 
     /** Registers a dynamic fallback handler invoked whenever the scripted queue is empty. */
-    public MockChatModel onRequest(BiFunction<Context, ChatOptions, Message.Assistant> handler) {
+    public MockChatModel onRequest(BiFunction<Prompt, ChatOptions, Message.Assistant> handler) {
         this.fallbackHandler = handler;
         return this;
     }
@@ -140,7 +140,7 @@ public final class MockChatModel implements ChatModel {
             reply = msg;
         } else if (fallbackHandler != null) {
             reply = Objects.requireNonNull(
-                    fallbackHandler.apply(request.context(), request.options()),
+                    fallbackHandler.apply(request.prompt(), request.options()),
                     "MockChatModel fallback handler returned null");
         } else {
             throw new IllegalStateException(

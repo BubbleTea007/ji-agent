@@ -9,11 +9,12 @@ import java.util.Objects;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
+import io.github.bubbletea007.ji.ai.BoundedRegex;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.Context;
 import io.github.bubbletea007.ji.ai.Description;
 import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.core.AgentResponse;
 
 /**
@@ -93,10 +94,16 @@ public interface Grader {
     }
 
     static Grader matches(String regex) {
-        Pattern pattern = Pattern.compile(Objects.requireNonNull(regex, "regex"), Pattern.DOTALL);
-        return (c, res) -> pattern.matcher(res.text()).find()
-                ? Result.pass("matches", "Output matched /" + regex + "/")
-                : Result.fail("matches", "Output did not match /" + regex + "/");
+        Pattern pattern = BoundedRegex.compile(Objects.requireNonNull(regex, "regex"), Pattern.DOTALL);
+        return (c, res) -> {
+            try {
+                return BoundedRegex.find(pattern, res.text(), BoundedRegex.DEFAULT_TIMEOUT, null)
+                        ? Result.pass("matches", "Output matched /" + regex + "/")
+                        : Result.fail("matches", "Output did not match /" + regex + "/");
+            } catch (BoundedRegex.RegexTimeoutException e) {
+                return Result.fail("matches", "Regex evaluation timed out for /" + regex + "/");
+            }
+        };
     }
 
     static Grader exactMatch(String expected) {
@@ -249,7 +256,7 @@ public interface Grader {
             prompt.append("Agent Output:\n").append(res.text());
 
             JudgeVerdict verdict = judgeModel.complete(
-                    Context.of(
+                    Prompt.of(
                             "You are a strict, impartial AI evaluation judge. Score the agent output from 0.0 to 1.0 against the rubric.",
                             List.of(Message.user(prompt.toString())),
                             List.of()),

@@ -11,7 +11,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
@@ -28,7 +30,7 @@ final class CassetteIo {
         }
     }
 
-    static <T> List<T> load(Path cassette, Class<T> entryType) {
+    static <T> List<T> load(Path cassette, Function<Map<String, Object>, T> decoder) {
         if (!Files.isRegularFile(cassette)) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "Cassette file not found: " + cassette);
         }
@@ -37,7 +39,7 @@ final class CassetteIo {
             List<T> out = new ArrayList<>();
             for (String line : lines) {
                 String trimmed = line.trim();
-                if (!trimmed.isEmpty()) out.add(JsonCodec.read(trimmed, entryType));
+                if (!trimmed.isEmpty()) out.add(decoder.apply(JsonCodec.readMap(trimmed)));
             }
             return List.copyOf(out);
         } catch (IOException e) {
@@ -64,7 +66,7 @@ final class CassetteIo {
             this.cassette = cassette;
         }
 
-        void append(Object entry) {
+        void append(Map<String, Object> encoded) {
             lock.lock();
             try {
                 if (!initialized) {
@@ -80,7 +82,7 @@ final class CassetteIo {
                 }
                 Files.writeString(
                         cassette,
-                        JsonCodec.write(entry) + "\n",
+                        JsonCodec.write(encoded) + "\n",
                         StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE,
                         StandardOpenOption.APPEND);

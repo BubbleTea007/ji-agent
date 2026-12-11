@@ -1,18 +1,16 @@
 package io.github.bubbletea007.ji.eval;
 
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
-import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
@@ -23,88 +21,83 @@ import io.github.bubbletea007.ji.ai.ToolDefinition;
  */
 public final class RecordingChatModel implements ChatModel {
 
-    public enum Mode {
-        /** Always calls the delegate and overwrites the cassette file with fresh recordings. */
-        RECORD,
-        /** Never calls the network; replays exclusively from the cassette file. */
-        REPLAY,
-        /** Replays when the cassette exists and is non-empty; otherwise records live interactions. */
-        AUTO
-    }
+    record CassetteEntry(String key, int occurrence, String provider, String model, Message.Assistant reply) {
+        Map<String, Object> toMap() {
+            return JsonCodec.obj(
+                    "key", key,
+                    "occurrence", occurrence,
+                    "provider", provider,
+                    "model", model,
+                    "reply", JsonCodec.encodeMessage(reply));
+        }
 
-    public enum MatchMode {
-        /** Matches recorded responses by normalized request SHA-256 + occurrence index (concurrency-safe). */
-        BY_REQUEST,
-        /** Replays recorded responses strictly in file order. */
-        SEQUENTIAL
+        static CassetteEntry fromMap(Map<String, Object> m) {
+            String key = m.get("key") instanceof String s ? s : "";
+            int occ = m.get("occurrence") instanceof Number n ? n.intValue() : 0;
+            String prov = m.get("provider") instanceof String s ? s : null;
+            String mod = m.get("model") instanceof String s ? s : null;
+            Message decoded = m.get("reply") == null ? null : JsonCodec.decodeMessage(m.get("reply"));
+            Message.Assistant reply = decoded instanceof Message.Assistant a ? a : Message.assistant("");
+            return new CassetteEntry(key, occ, prov, mod, reply);
+        }
     }
-
-    record CassetteEntry(String key, int occurrence, Message.Assistant reply) {}
 
     private static final ModelInfo DEFAULT_REPLAY_INFO = new ModelInfo("replay", "cassette", 128_000, true);
 
     private final ChatModel delegate;
     private final Path cassette;
-    private final Mode effectiveMode;
-    private final MatchMode matchMode;
+    private final Vcr.Mode requestedMode;
+    private final Vcr.Mode effectiveMode;
     private final ModelInfo info;
-    private final CassetteIo.Appender appender;
-    private final AtomicInteger sequentialCursor = new AtomicInteger();
-    private final ConcurrentHashMap<String, AtomicInteger> occurrenceCounters = new ConcurrentHashMap<>();
-    private final List<CassetteEntry> replayEntries;
-    private final Map<String, Message.Assistant> replayByKey;
+    private final VcrEngine<CassetteEntry, Message.Assistant> engine;
 
-    private RecordingChatModel(ChatModel delegate, Path cassette, Mode requestedMode, MatchMode matchMode) {
+    private RecordingChatModel(ChatModel delegate, Path cassette, Vcr.Mode requestedMode, Vcr.MatchMode matchMode) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
-        Objects.requireNonNull(requestedMode, "requestedMode");
-        this.matchMode = matchMode == null ? MatchMode.BY_REQUEST : matchMode;
-        this.effectiveMode = requestedMode == Mode.AUTO
-                ? (CassetteIo.hasContent(this.cassette) ? Mode.REPLAY : Mode.RECORD)
+        this.requestedMode = Objects.requireNonNull(requestedMode, "requestedMode");
+        Vcr.MatchMode effectiveMatch = matchMode == null ? Vcr.MatchMode.BY_REQUEST : matchMode;
+        this.effectiveMode = requestedMode == Vcr.Mode.AUTO
+                ? (CassetteIo.hasContent(this.cassette) ? Vcr.Mode.REPLAY : Vcr.Mode.RECORD)
                 : requestedMode;
-        if (this.effectiveMode == Mode.RECORD && delegate == null) {
+        if (this.effectiveMode == Vcr.Mode.RECORD && delegate == null) {
             throw new IllegalArgumentException(
                     "Delegate ChatModel is required for RECORD/AUTO mode when cassette is absent");
         }
         this.delegate = delegate;
-        this.appender = new CassetteIo.Appender(this.cassette);
-        if (this.effectiveMode == Mode.REPLAY) {
-            this.replayEntries = CassetteIo.load(this.cassette, CassetteEntry.class);
-            Map<String, Message.Assistant> indexed = new LinkedHashMap<>(replayEntries.size());
-            for (CassetteEntry e : replayEntries) {
-                indexed.put(e.key() + "#" + e.occurrence(), e.reply());
-            }
-            this.replayByKey = Map.copyOf(indexed);
-            this.info = delegate != null ? delegate.info() : inferModelInfo(replayEntries);
-        } else {
-            this.replayEntries = List.of();
-            this.replayByKey = Map.of();
-            this.info = delegate.info();
-        }
+        this.engine = new VcrEngine<>(
+                this.cassette,
+                this.effectiveMode == Vcr.Mode.REPLAY,
+                effectiveMatch == Vcr.MatchMode.SEQUENTIAL,
+                CassetteEntry::fromMap,
+                CassetteEntry::toMap,
+                CassetteEntry::key,
+                CassetteEntry::occurrence,
+                CassetteEntry::reply);
+        this.info = delegate != null ? delegate.info() : inferModelInfo(engine.replayEntries());
     }
 
     public static RecordingChatModel record(ChatModel delegate, Path cassette) {
         return new RecordingChatModel(
-                Objects.requireNonNull(delegate, "delegate"), cassette, Mode.RECORD, MatchMode.BY_REQUEST);
+                Objects.requireNonNull(delegate, "delegate"), cassette, Vcr.Mode.RECORD, Vcr.MatchMode.BY_REQUEST);
     }
 
     public static RecordingChatModel replay(Path cassette) {
-        return new RecordingChatModel(null, cassette, Mode.REPLAY, MatchMode.BY_REQUEST);
+        return new RecordingChatModel(null, cassette, Vcr.Mode.REPLAY, Vcr.MatchMode.BY_REQUEST);
     }
 
     public static RecordingChatModel auto(ChatModel delegate, Path cassette) {
-        return new RecordingChatModel(delegate, cassette, Mode.AUTO, MatchMode.BY_REQUEST);
+        return new RecordingChatModel(delegate, cassette, Vcr.Mode.AUTO, Vcr.MatchMode.BY_REQUEST);
     }
 
-    public static RecordingChatModel of(ChatModel delegate, Path cassette, Mode mode, MatchMode matchMode) {
+    public static RecordingChatModel of(ChatModel delegate, Path cassette, Vcr.Mode mode, Vcr.MatchMode matchMode) {
         return new RecordingChatModel(delegate, cassette, mode, matchMode);
     }
 
-    public RecordingChatModel withMatchMode(MatchMode updated) {
-        return new RecordingChatModel(delegate, cassette, effectiveMode, updated);
+    public RecordingChatModel withMatchMode(Vcr.MatchMode updated) {
+        return new RecordingChatModel(delegate, cassette, requestedMode, updated);
     }
 
-    public Mode effectiveMode() {
+    public Vcr.Mode effectiveMode() {
         return effectiveMode;
     }
 
@@ -123,41 +116,28 @@ public final class RecordingChatModel implements ChatModel {
         if (cancellation != null) cancellation.throwIfCancelled();
 
         String key = fingerprint(request);
-        int occurrence = occurrenceCounters
-                .computeIfAbsent(key, ignored -> new AtomicInteger())
-                .getAndIncrement();
+        int occurrence = engine.nextOccurrence(key);
 
-        if (effectiveMode == Mode.REPLAY) {
-            Message.Assistant replayed = resolveReplay(key, occurrence);
+        if (engine.isReplay()) {
+            Message.Assistant replayed = engine.resolveReplay(null, key, occurrence);
             MockChatModel.emitReply(replayed, onEvent);
             return replayed;
         }
 
         Message.Assistant reply = delegate.chat(request, cancellation, onEvent);
-        appender.append(new CassetteEntry(key, occurrence, reply));
+        ModelInfo m = request.model() != null ? request.model() : info;
+        engine.record(new CassetteEntry(key, occurrence, m.provider(), m.id(), reply));
         return reply;
-    }
-
-    private Message.Assistant resolveReplay(String key, int occurrence) {
-        if (matchMode == MatchMode.SEQUENTIAL) {
-            int idx = sequentialCursor.getAndIncrement();
-            if (idx >= replayEntries.size()) {
-                throw new JiException(
-                        JiException.Code.INVALID_CONFIG, "Cassette exhausted at call #" + (idx + 1) + ": " + cassette);
-            }
-            return replayEntries.get(idx).reply();
-        }
-        Message.Assistant hit = replayByKey.get(key + "#" + occurrence);
-        if (hit == null) {
-            throw new JiException(
-                    JiException.Code.INVALID_CONFIG,
-                    "No recorded reply matching request fingerprint " + key + "#" + occurrence + " in " + cassette);
-        }
-        return hit;
     }
 
     private static ModelInfo inferModelInfo(List<CassetteEntry> entries) {
         for (CassetteEntry e : entries) {
+            if (e.provider() != null
+                    && !e.provider().isBlank()
+                    && e.model() != null
+                    && !e.model().isBlank()) {
+                return ModelInfo.of(e.provider(), e.model());
+            }
             Message.Assistant r = e.reply();
             if (r != null && !r.provider().isBlank() && !r.model().isBlank()) {
                 return ModelInfo.of(r.provider(), r.model());
@@ -167,12 +147,57 @@ public final class RecordingChatModel implements ChatModel {
     }
 
     static String fingerprint(Request request) {
-        Map<String, Object> canonical = new LinkedHashMap<>();
-        canonical.put("systemPrompt", request.context().effectiveSystemPrompt());
-        canonical.put("messages", request.context().messages());
-        canonical.put(
+        ChatOptions opts = request.options();
+        ModelInfo model = request.model();
+        return CassetteIo.fingerprint(JsonCodec.obj(
+                "provider", model != null ? model.provider() : null,
+                "model", model != null ? model.id() : null,
+                "systemPrompt", request.prompt().effectiveSystemPrompt(),
+                "messages", request.prompt().messages(),
                 "tools",
-                request.context().tools().stream().map(ToolDefinition::name).toList());
-        return CassetteIo.fingerprint(canonical);
+                        request.prompt().tools().stream()
+                                .map(RecordingChatModel::fingerprintTool)
+                                .toList(),
+                "thinkingLevel", opts.thinkingLevel(),
+                "temperature", opts.temperature(),
+                "topP", opts.topP(),
+                "maxTokens", opts.maxTokens(),
+                "stopSequences", opts.stopSequences().isEmpty() ? null : opts.stopSequences(),
+                "toolChoice", fingerprintToolChoice(opts.toolChoice()),
+                "extraBody", opts.extraBody().isEmpty() ? null : opts.extraBody(),
+                "responseFormat", fingerprintResponseFormat(opts.responseFormat())));
+    }
+
+    private static Object fingerprintTool(ToolDefinition td) {
+        return JsonCodec.obj(
+                "name", td.name(),
+                "description", td.description(),
+                "strict", td.strict(),
+                "parameters", td.parameters().toMap());
+    }
+
+    private static Object fingerprintToolChoice(ChatOptions.ToolChoice tc) {
+        if (tc == null) return null;
+        return switch (tc) {
+            case ChatOptions.ToolChoice.Auto ignored -> "auto";
+            case ChatOptions.ToolChoice.None ignored -> "none";
+            case ChatOptions.ToolChoice.Required ignored -> "required";
+            case ChatOptions.ToolChoice.Specific s -> JsonCodec.obj("type", "specific", "name", s.name());
+        };
+    }
+
+    private static Object fingerprintResponseFormat(ChatOptions.ResponseFormat rf) {
+        if (rf == null) return null;
+        return switch (rf) {
+            case ChatOptions.ResponseFormat.Text ignored -> "text";
+            case ChatOptions.ResponseFormat.JsonObject ignored -> "json_object";
+            case ChatOptions.ResponseFormat.JsonSchema js ->
+                JsonCodec.obj(
+                        "type", "json_schema",
+                        "name", js.name(),
+                        "description", js.description(),
+                        "strict", js.strict(),
+                        "schema", js.schema().toMap());
+        };
     }
 }
