@@ -3,7 +3,12 @@ package io.github.bubbletea007.ji.ai;
 import java.util.Map;
 import java.util.Objects;
 
-/** Typed content blocks carried inside {@link Message}s (100% serialization-annotation free). */
+/**
+ * Typed content blocks carried inside {@link Message}s (100% serialization-annotation free).
+ *
+ * <p>Evolution contract: new block kinds arrive as new {@code permits} subtypes; existing record
+ * components are frozen; exhaustive switches must keep a {@code default} branch.
+ */
 public sealed interface Content permits Content.Text, Content.Thinking, Content.Image, Content.ToolCall {
 
     record Text(String text) implements Content {

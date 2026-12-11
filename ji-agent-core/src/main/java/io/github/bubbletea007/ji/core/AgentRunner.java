@@ -11,6 +11,10 @@ import io.github.bubbletea007.ji.ai.TypeToken;
  */
 public interface AgentRunner {
 
+    /**
+     * Returns a lazy execution handle: no model call is made until {@link AgentStream#complete()} or
+     * {@link AgentStream#completeAsync()} is invoked; the handle itself only carries chained options.
+     */
     AgentStream stream(List<Message> messages);
 
     default AgentStream stream(String input) {

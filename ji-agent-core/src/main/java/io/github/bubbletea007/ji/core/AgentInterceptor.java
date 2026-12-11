@@ -197,21 +197,58 @@ public interface AgentInterceptor {
         });
     }
 
-    record RunCall(
-            String sessionId,
-            Agent agent,
-            List<Message> inputMessages,
-            String systemPrompt,
-            List<Message> injectedMessages,
-            CancellationToken cancellation,
-            RunContext context) {
-        public RunCall {
-            Objects.requireNonNull(agent, "agent");
-            inputMessages = inputMessages == null ? List.of() : List.copyOf(inputMessages);
-            systemPrompt = systemPrompt == null ? "" : systemPrompt;
-            injectedMessages = injectedMessages == null ? List.of() : List.copyOf(injectedMessages);
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            context = context == null ? new RunContext() : context;
+    final class RunCall {
+        private final String sessionId;
+        private final Agent agent;
+        private final List<Message> inputMessages;
+        private final String systemPrompt;
+        private final List<Message> injectedMessages;
+        private final CancellationToken cancellation;
+        private final RunContext context;
+
+        RunCall(
+                String sessionId,
+                Agent agent,
+                List<Message> inputMessages,
+                String systemPrompt,
+                List<Message> injectedMessages,
+                CancellationToken cancellation,
+                RunContext context) {
+            this.sessionId = sessionId;
+            this.agent = Objects.requireNonNull(agent, "agent");
+            this.inputMessages = inputMessages == null ? List.of() : List.copyOf(inputMessages);
+            this.systemPrompt = systemPrompt == null ? "" : systemPrompt;
+            this.injectedMessages = injectedMessages == null ? List.of() : List.copyOf(injectedMessages);
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.context = context == null ? new RunContext() : context;
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public Agent agent() {
+            return agent;
+        }
+
+        public List<Message> inputMessages() {
+            return inputMessages;
+        }
+
+        public String systemPrompt() {
+            return systemPrompt;
+        }
+
+        public List<Message> injectedMessages() {
+            return injectedMessages;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public RunContext context() {
+            return context;
         }
 
         public RunCall withInputMessages(List<Message> updated) {
@@ -239,22 +276,85 @@ public interface AgentInterceptor {
                             cancellation,
                             context);
         }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof RunCall other)) return false;
+            return Objects.equals(sessionId, other.sessionId)
+                    && Objects.equals(agent, other.agent)
+                    && Objects.equals(inputMessages, other.inputMessages)
+                    && Objects.equals(systemPrompt, other.systemPrompt)
+                    && Objects.equals(injectedMessages, other.injectedMessages)
+                    && Objects.equals(cancellation, other.cancellation)
+                    && Objects.equals(context, other.context);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(sessionId, agent, inputMessages, systemPrompt, injectedMessages, cancellation, context);
+        }
+
+        @Override
+        public String toString() {
+            return "RunCall[sessionId=" + sessionId + ", agent=" + agent + ", inputMessages=" + inputMessages
+                    + ", systemPrompt=" + systemPrompt + ", injectedMessages=" + injectedMessages + ", cancellation="
+                    + cancellation + ", context=" + context + "]";
+        }
     }
 
-    record TurnCall(
-            String sessionId,
-            int turn,
-            SessionState state,
-            List<Message> pendingMessages,
-            Optional<TurnOutcome> previousTurn,
-            CancellationToken cancellation,
-            RunContext context) {
-        public TurnCall {
-            Objects.requireNonNull(state, "state");
-            pendingMessages = pendingMessages == null ? List.of() : List.copyOf(pendingMessages);
-            previousTurn = previousTurn == null ? Optional.empty() : previousTurn;
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            context = context == null ? new RunContext() : context;
+    final class TurnCall {
+        private final String sessionId;
+        private final int turn;
+        private final SessionState state;
+        private final List<Message> pendingMessages;
+        private final Optional<TurnOutcome> previousTurn;
+        private final CancellationToken cancellation;
+        private final RunContext context;
+
+        TurnCall(
+                String sessionId,
+                int turn,
+                SessionState state,
+                List<Message> pendingMessages,
+                Optional<TurnOutcome> previousTurn,
+                CancellationToken cancellation,
+                RunContext context) {
+            this.sessionId = sessionId;
+            this.turn = turn;
+            this.state = Objects.requireNonNull(state, "state");
+            this.pendingMessages = pendingMessages == null ? List.of() : List.copyOf(pendingMessages);
+            this.previousTurn = previousTurn == null ? Optional.empty() : previousTurn;
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.context = context == null ? new RunContext() : context;
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public int turn() {
+            return turn;
+        }
+
+        public SessionState state() {
+            return state;
+        }
+
+        public List<Message> pendingMessages() {
+            return pendingMessages;
+        }
+
+        public Optional<TurnOutcome> previousTurn() {
+            return previousTurn;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public RunContext context() {
+            return context;
         }
 
         public TurnCall withState(SessionState updated) {
@@ -278,6 +378,31 @@ public interface AgentInterceptor {
 
         public TurnCall injectMessages(Message... extra) {
             return extra == null || extra.length == 0 ? this : withPendingMessages(append(pendingMessages, extra));
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof TurnCall other)) return false;
+            return turn == other.turn
+                    && Objects.equals(sessionId, other.sessionId)
+                    && Objects.equals(state, other.state)
+                    && Objects.equals(pendingMessages, other.pendingMessages)
+                    && Objects.equals(previousTurn, other.previousTurn)
+                    && Objects.equals(cancellation, other.cancellation)
+                    && Objects.equals(context, other.context);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(sessionId, turn, state, pendingMessages, previousTurn, cancellation, context);
+        }
+
+        @Override
+        public String toString() {
+            return "TurnCall[sessionId=" + sessionId + ", turn=" + turn + ", state=" + state + ", pendingMessages="
+                    + pendingMessages + ", previousTurn=" + previousTurn + ", cancellation=" + cancellation
+                    + ", context=" + context + "]";
         }
     }
 
@@ -431,15 +556,7 @@ public interface AgentInterceptor {
         }
     }
 
-    record ModelCall(
-            String sessionId,
-            int turn,
-            ChatModel model,
-            ChatModel.Request request,
-            List<AgentTool<?>> tools,
-            CancellationToken cancellation,
-            RunContext context) {
-
+    final class ModelCall {
         record CompactionBinding(
                 Supplier<List<Message>> persistedHistory,
                 BiFunction<Compaction.Request, Supplier<Compaction>, Optional<List<Message>>> dispatch) {}
@@ -447,12 +564,57 @@ public interface AgentInterceptor {
         static final RunContext.Key<CompactionBinding> COMPACTION_BINDING_KEY =
                 RunContext.Key.of("ji.internal.compactionBinding");
 
-        public ModelCall {
-            Objects.requireNonNull(model, "model");
-            Objects.requireNonNull(request, "request");
-            tools = tools == null ? List.of() : List.copyOf(tools);
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            context = context == null ? new RunContext() : context;
+        private final String sessionId;
+        private final int turn;
+        private final ChatModel model;
+        private final ChatModel.Request request;
+        private final List<AgentTool<?>> tools;
+        private final CancellationToken cancellation;
+        private final RunContext context;
+
+        ModelCall(
+                String sessionId,
+                int turn,
+                ChatModel model,
+                ChatModel.Request request,
+                List<AgentTool<?>> tools,
+                CancellationToken cancellation,
+                RunContext context) {
+            this.sessionId = sessionId;
+            this.turn = turn;
+            this.model = Objects.requireNonNull(model, "model");
+            this.request = Objects.requireNonNull(request, "request");
+            this.tools = tools == null ? List.of() : List.copyOf(tools);
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.context = context == null ? new RunContext() : context;
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public int turn() {
+            return turn;
+        }
+
+        public ChatModel model() {
+            return model;
+        }
+
+        public ChatModel.Request request() {
+            return request;
+        }
+
+        public List<AgentTool<?>> tools() {
+            return tools;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public RunContext context() {
+            return context;
         }
 
         public ModelCall withModel(ChatModel other) {
@@ -527,26 +689,126 @@ public interface AgentInterceptor {
                     .map(msgs -> withRequest(request.withPrompt(request.prompt().withMessages(msgs))))
                     .orElse(this);
         }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof ModelCall other)) return false;
+            return turn == other.turn
+                    && Objects.equals(sessionId, other.sessionId)
+                    && Objects.equals(model, other.model)
+                    && Objects.equals(request, other.request)
+                    && Objects.equals(tools, other.tools)
+                    && Objects.equals(cancellation, other.cancellation)
+                    && Objects.equals(context, other.context);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(sessionId, turn, model, request, tools, cancellation, context);
+        }
+
+        @Override
+        public String toString() {
+            return "ModelCall[sessionId=" + sessionId + ", turn=" + turn + ", model=" + model + ", request=" + request
+                    + ", tools=" + tools + ", cancellation=" + cancellation + ", context=" + context + "]";
+        }
     }
 
-    record ToolCall(
-            String sessionId,
-            int turn,
-            String parentToolCallId,
-            Content.ToolCall toolCall,
-            AgentTool<?> tool,
-            Map<String, Object> arguments,
-            CancellationToken cancellation,
-            RunContext context) {
-        public ToolCall {
-            Objects.requireNonNull(toolCall, "toolCall");
-            arguments = JsonCodec.immutableMap(arguments);
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            context = context == null ? new RunContext() : context;
+    final class ToolCall {
+        private final String sessionId;
+        private final int turn;
+        private final String parentToolCallId;
+        private final Content.ToolCall toolCall;
+        private final AgentTool<?> tool;
+        private final Map<String, Object> arguments;
+        private final CancellationToken cancellation;
+        private final RunContext context;
+
+        /** Convenience factory for interceptor unit tests and synthetic tool calls. */
+        public static ToolCall of(String sessionId, int turn, Content.ToolCall toolCall) {
+            return new ToolCall(sessionId, turn, null, toolCall, null, Map.of(), null, new RunContext());
+        }
+
+        ToolCall(
+                String sessionId,
+                int turn,
+                String parentToolCallId,
+                Content.ToolCall toolCall,
+                AgentTool<?> tool,
+                Map<String, Object> arguments,
+                CancellationToken cancellation,
+                RunContext context) {
+            this.sessionId = sessionId;
+            this.turn = turn;
+            this.parentToolCallId = parentToolCallId;
+            this.toolCall = Objects.requireNonNull(toolCall, "toolCall");
+            this.tool = tool;
+            this.arguments = JsonCodec.immutableMap(arguments);
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.context = context == null ? new RunContext() : context;
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public int turn() {
+            return turn;
+        }
+
+        public String parentToolCallId() {
+            return parentToolCallId;
+        }
+
+        public Content.ToolCall toolCall() {
+            return toolCall;
+        }
+
+        public AgentTool<?> tool() {
+            return tool;
+        }
+
+        public Map<String, Object> arguments() {
+            return arguments;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public RunContext context() {
+            return context;
         }
 
         public ToolCall withArguments(Map<String, Object> updated) {
             return new ToolCall(sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation, context);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof ToolCall other)) return false;
+            return turn == other.turn
+                    && Objects.equals(sessionId, other.sessionId)
+                    && Objects.equals(parentToolCallId, other.parentToolCallId)
+                    && Objects.equals(toolCall, other.toolCall)
+                    && Objects.equals(tool, other.tool)
+                    && Objects.equals(arguments, other.arguments)
+                    && Objects.equals(cancellation, other.cancellation)
+                    && Objects.equals(context, other.context);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(sessionId, turn, parentToolCallId, toolCall, tool, arguments, cancellation, context);
+        }
+
+        @Override
+        public String toString() {
+            return "ToolCall[sessionId=" + sessionId + ", turn=" + turn + ", parentToolCallId=" + parentToolCallId
+                    + ", toolCall=" + toolCall + ", tool=" + tool + ", arguments=" + arguments + ", cancellation="
+                    + cancellation + ", context=" + context + "]";
         }
     }
 

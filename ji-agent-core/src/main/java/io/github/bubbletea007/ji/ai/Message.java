@@ -3,7 +3,14 @@ package io.github.bubbletea007.ji.ai;
 import java.util.List;
 import java.util.Objects;
 
-/** Immutable conversation message sealed hierarchy (100% serialization-annotation free). */
+/**
+ * Immutable conversation message sealed hierarchy (100% serialization-annotation free).
+ *
+ * <p>Evolution contract: new capabilities are added as new {@code permits} subtypes; existing
+ * record components are frozen. Consumers performing an exhaustive {@code switch} must keep a
+ * {@code default} branch, because adding a subtype can make precompiled exhaustive switches fail
+ * with {@code MatchException}.
+ */
 public sealed interface Message permits Message.System, Message.User, Message.Assistant, Message.ToolResult {
 
     record System(String text) implements Message {

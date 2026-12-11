@@ -34,6 +34,7 @@ import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.ToolResult;
@@ -206,15 +207,7 @@ class JiAgentTest {
         // Workspace.offloadToolOutput writes to .ji/artifacts/ and returns a workspace-relative path.
         String bigLog = "HEAD-" + "Z".repeat(300) + "-TAIL";
         var offloadInterceptor = ws.offloadToolOutput(100);
-        var tc = new io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall(
-                "s1",
-                1,
-                null,
-                Content.toolCall("call_1", "logs", Map.of()),
-                null,
-                Map.of(),
-                null,
-                new io.github.bubbletea007.ji.core.RunContext());
+        var tc = AgentInterceptor.ToolCall.of("s1", 1, Content.toolCall("call_1", "logs", Map.of()));
         var offloaded = offloadInterceptor.interceptTool(tc, c -> ToolResult.text(bigLog));
         assertThat(offloaded.text()).contains(".ji/artifacts/logs-call_1.txt");
         assertThat(Files.readString(childDir.resolve(".ji/artifacts/logs-call_1.txt")))
@@ -285,15 +278,7 @@ class JiAgentTest {
             Files.createSymbolicLink(symlinkArtifacts, outsideSecret.getParent());
             Workspace secWs = Workspace.of(wsDir);
             var offload = secWs.offloadToolOutput(40);
-            var call = new io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall(
-                    "s1",
-                    1,
-                    null,
-                    Content.toolCall("c1", "dump", Map.of()),
-                    null,
-                    Map.of(),
-                    null,
-                    new io.github.bubbletea007.ji.core.RunContext());
+            var call = AgentInterceptor.ToolCall.of("s1", 1, Content.toolCall("c1", "dump", Map.of()));
             ToolResult offRes = offload.interceptTool(call, c -> ToolResult.text("X".repeat(100)));
             assertThat(offRes.text()).contains("[truncated ").doesNotContain(".ji/artifacts");
         } finally {

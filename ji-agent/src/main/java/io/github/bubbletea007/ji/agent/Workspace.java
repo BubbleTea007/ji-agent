@@ -183,7 +183,7 @@ public final class Workspace implements AgentPlugin {
     }
 
     /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
-    public Workspace bashEnvAllowlist(String... variableNames) {
+    public Workspace withBashEnvAllowlist(String... variableNames) {
         Set<String> merged = new LinkedHashSet<>(bashEnvAllowlist);
         if (variableNames != null) {
             for (String v : variableNames) {
@@ -195,7 +195,7 @@ public final class Workspace implements AgentPlugin {
     }
 
     /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
-    public Workspace bashEnvAllowlist(Collection<String> variableNames) {
+    public Workspace withBashEnvAllowlist(Collection<String> variableNames) {
         Set<String> merged = new LinkedHashSet<>(bashEnvAllowlist);
         if (variableNames != null) {
             for (String v : variableNames) {

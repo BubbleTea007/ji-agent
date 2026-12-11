@@ -14,6 +14,9 @@ import io.github.bubbletea007.ji.ai.Message;
  * <p>Each run emits one {@link AgentStart} and one terminal {@link AgentEnd} or
  * {@link AgentFailed}. Each started turn emits one {@link TurnStart} and one matching
  * {@link TurnEnd}. Peer-to-peer transfers emit {@link Handoff}.
+ *
+ * <p>Evolution contract: new lifecycle events arrive as new {@code permits} subtypes; existing
+ * record components are frozen; exhaustive switches must keep a {@code default} branch.
  */
 public sealed interface AgentEvent
         permits AgentEvent.AgentStart,

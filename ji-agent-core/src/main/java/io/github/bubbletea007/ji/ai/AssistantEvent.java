@@ -2,7 +2,12 @@ package io.github.bubbletea007.ji.ai;
 
 import java.util.Objects;
 
-/** Lightweight immutable streaming delta events pushed directly by {@code ChatModel.chat(...)}. */
+/**
+ * Lightweight immutable streaming delta events pushed directly by {@code ChatModel.chat(...)}.
+ *
+ * <p>Evolution contract: new delta kinds arrive as new {@code permits} subtypes; existing record
+ * components are frozen; exhaustive switches must keep a {@code default} branch.
+ */
 public sealed interface AssistantEvent
         permits AssistantEvent.TextDelta,
                 AssistantEvent.ThinkingDelta,
