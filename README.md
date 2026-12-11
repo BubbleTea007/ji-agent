@@ -44,7 +44,7 @@
 | **Batteries** | `io.github.bubbletea007:ji-agent` | Composable `Workspace` plugin (path-confined `read`/`write`/`edit`/`ls`/`find`/`grep` defaulting to `READ_ONLY`, plus opt-in non-OS-sandboxed `bash`; `WorkspaceResources`: `AGENTS.md`/`SKILL.md`), `JsonlSessionStore`, and optional MCP client (`McpPlugin`) |
 | **ACP v1** | `io.github.bubbletea007:ji-acp` | Zero-extra-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`) connecting any `Agent` or `SessionManager` to JetBrains IDEs & Zed over NDJSON stdio |
 | **Eval & Testing** | `io.github.bubbletea007:ji-eval` | Zero-extra-dependency agent testing & CI evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel` & `RecordingTools` VCR JSONL record/replay, `Grader` trajectory & LLM-as-a-Judge, concurrent `Eval` suites) |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans (OpenAI/Anthropic/Gemini), `ModelRegistry`, `Workspace`, `SessionManager`, `Compactor`, declarative `McpPlugin` (`ji.mcp.servers.*`), `AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`, event listeners, and proxy-safe `@Tool` discovery |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Auto-configuration for multi-model `ji.models.<name>.*` beans (OpenAI/Anthropic/Gemini), `ModelRegistry`, `Compactor`, `AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`, event listeners, and proxy-safe `@Tool` discovery; `Workspace`/`JsonlSessionStore`/`McpPlugin` require the optional `ji-agent` module (missing batteries with configured `ji.workspace.path`/`ji.session.dir` fail fast), and `ji.agent.executor-mode` selects `auto`/`spring`/`virtual` execution |
 
 ---
 
@@ -191,6 +191,7 @@ ji:
       model: claude-sonnet-5-5
   agent:
     system-prompt: "You are Ji."
+    executor-mode: auto                    # auto | spring | virtual
   workspace:
     path: ./workspace
     tools: read-only

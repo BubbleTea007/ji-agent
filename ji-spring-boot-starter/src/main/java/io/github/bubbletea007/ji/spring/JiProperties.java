@@ -58,6 +58,16 @@ public record JiProperties(
         STATELESS
     }
 
+    /** Source of the executor used by {@code Agent} for async runs and parallel/eager tool batches. */
+    public enum ExecutorMode {
+        /** Use Boot's applicationTaskExecutor only when virtual threads are enabled; otherwise core virtual threads. */
+        AUTO,
+        /** Require an unambiguous Spring Executor bean (applicationTaskExecutor, or unique/@Primary). */
+        SPRING,
+        /** Always use the core virtual-thread executor. */
+        VIRTUAL
+    }
+
     public JiProperties {
         models = models == null ? Map.of() : Map.copyOf(models);
         agent = agent == null ? AgentProps.defaults() : agent;
@@ -288,6 +298,7 @@ public record JiProperties(
             @DefaultValue("") String systemPrompt,
             ThinkingLevel thinkingLevel,
             @DefaultValue("PARALLEL") ToolExecutionMode toolExecutionMode,
+            @DefaultValue("AUTO") ExecutorMode executorMode,
             @DefaultValue("50") int maxTurns,
             @DefaultValue("10") int maxHandoffs,
             Duration runTimeout,
@@ -298,6 +309,7 @@ public record JiProperties(
         public AgentProps {
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             toolExecutionMode = toolExecutionMode == null ? ToolExecutionMode.PARALLEL : toolExecutionMode;
+            executorMode = executorMode == null ? ExecutorMode.AUTO : executorMode;
             if (maxTurns < 0) throw new IllegalArgumentException("ji.agent.max-turns must be >= 0");
             if (maxHandoffs < 0) throw new IllegalArgumentException("ji.agent.max-handoffs must be >= 0");
             if (maxTotalTokens < 0) throw new IllegalArgumentException("ji.agent.max-total-tokens must be >= 0");
@@ -309,6 +321,7 @@ public record JiProperties(
                     "",
                     null,
                     ToolExecutionMode.PARALLEL,
+                    ExecutorMode.AUTO,
                     Agent.DEFAULT_MAX_TURNS,
                     Handoff.DEFAULT_MAX_HANDOFFS,
                     null,

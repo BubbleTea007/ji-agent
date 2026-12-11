@@ -34,7 +34,7 @@
 | Connecting to MCP servers | `ji-agent` + `io.modelcontextprotocol.sdk:mcp` (marked `<optional>true</optional>` in `ji-agent`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
 | Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |
-| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (brings `ji-agent` transitively with `ji.workspace.tools=NONE` by default; add `io.modelcontextprotocol.sdk:mcp` explicitly only for declarative `McpPlugin`) |
+| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (add `ji-agent` explicitly for `Workspace`, `JsonlSessionStore`, and declarative MCP; `ji.workspace.path` or `ji.session.dir` configured without it fails fast at startup) |
 
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Chain`, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
@@ -316,7 +316,7 @@ AgentResponse response = agent.stream("Analyze the architecture")
 CompletableFuture<AgentResponse> future = agent.stream("Background task").completeAsync();
 ```
 
-> **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel/eager tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
+> **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel/eager tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. Spring Boot 4 `ji.agent.executor-mode` defaults to `auto`, which uses Boot's `applicationTaskExecutor` only when `spring.threads.virtual.enabled=true`; applications that rely on a `TaskDecorator` for context propagation without virtual threads should set `executor-mode: spring` explicitly (AUTO deliberately does not adopt arbitrary bounded Executors). `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
 
 ### 5.2 Guardrails, Eager Dispatch, ToolSearch & Kernel Metrics
 
@@ -533,7 +533,7 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 `StandardTools` summary:
 * **`READ_ONLY`** (default): path-confined `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
-* **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, exempt specific names via `Workspace.bashEnvAllowlist(...)`, restore full inheritance only via `withInheritFullBashEnv(true)` — **not OS-sandboxed**; pair with `Approval` or OS/container isolation when running untrusted commands).
+* **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, exempt specific names via `Workspace.withBashEnvAllowlist(...)`, restore full inheritance only via `withInheritFullBashEnv(true)` — **not OS-sandboxed**; pair with `Approval` or OS/container isolation when running untrusted commands).
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
@@ -648,6 +648,7 @@ ji:
     system-prompt: "You are Ji."
     # thinking-level: medium               # optional: off | minimal | low | medium | high | xhigh | max (unset = model default)
     tool-execution-mode: parallel          # parallel (default) | sequential
+    executor-mode: auto                    # auto | spring | virtual; auto uses Boot's applicationTaskExecutor only when spring.threads.virtual.enabled=true, otherwise core virtual threads
     max-turns: 50                          # default 50 (0 = unlimited)
     max-handoffs: 10                       # default 10 (0 = unlimited)
     run-timeout: 120s
@@ -656,14 +657,14 @@ ji:
     temperature: 0.2
     scan-tool-beans: true                  # default true: scans non-@Lazy singleton beans for @Tool methods
   workspace:
-    path: ./workspace                      # auto-configures Workspace when ji-agent is on classpath
+    path: ./workspace                      # requires ji-agent on classpath (otherwise startup fails fast)
     tools: read-only                       # none (default) | read-only | all
     confine: true                          # default true
     load-resources: true                   # default true
     bash-env-allowlist: []                 # optional; env var names exempt from bash scrubbing
     inherit-full-bash-env: false           # optional; true restores full parent env for bash (not recommended)
   session:
-    dir: ./sessions                        # auto-configures JsonlSessionStore; otherwise reuses <workspace>/.ji/sessions
+    dir: ./sessions                        # requires ji-agent; omit when using a custom SessionStore
     fsync: false                           # optional; fsync after each JSONL append (default false)
     cwd: ./workspace                       # recorded in SessionHeader.cwd; defaults to ji.workspace.path
     compaction:
@@ -695,7 +696,7 @@ ji:
 2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true`), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
    * **Avoiding circular dependencies**: if a `@Tool`-annotated Spring bean injects `Agent`, mark the injection `@Lazy Agent`, or set `ji.agent.scan-tool-beans=false` and register explicit `@Bean AgentTool<?>` beans.
 3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionInterceptor` and `SessionEvent.Listener` beans.
-4. **Conditional activation**: since `ji-agent` is now a direct starter dependency, the `Workspace` bean activates solely on `ji.workspace.path`. For MCP: when no `ji.mcp.servers.*` are configured the plugin backs off; when servers **are** configured but the MCP SDK is absent, startup **fails fast** with an actionable error instead of silently skipping the plugin.
+4. **Conditional activation**: `ji-agent` is an optional starter dependency. `Workspace` activates on `ji.workspace.path`; configuring it (or `ji.session.dir`) without `ji-agent` now **fails fast** with an actionable message. For MCP: when no `ji.mcp.servers.*` are configured the plugin backs off; when servers **are** configured but either the MCP SDK or `ji-agent` is absent, startup **fails fast** naming both optional modules.
 5. **JVM target**: `ji-spring-boot-starter` currently targets standard JVM runtimes (Java 21+ with Virtual Threads) and does not yet ship GraalVM Native Image / Spring AOT runtime hints.
 
 ---

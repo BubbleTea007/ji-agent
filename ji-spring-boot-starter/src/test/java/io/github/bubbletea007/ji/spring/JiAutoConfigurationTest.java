@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -260,15 +261,14 @@ class JiAutoConfigurationTest {
                     assertThat(workspace.resolve(".ji/sessions/boot-1.jsonl")).exists();
                 });
 
-        // Clean back-off when optional ji-agent module is absent from classpath
-        runner.withClassLoader(new FilteredClassLoader(Workspace.class))
+        // Configured batteries properties without ji-agent now fail fast with an actionable message
+        runner.withClassLoader(
+                        new FilteredClassLoader("io.github.bubbletea007.ji.agent.", "io.github.bubbletea007.ji.mcp."))
                 .withBean(ChatModel.class, () -> stubModel(textReply("core-only")))
                 .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=all")
                 .run(ctx -> {
-                    assertThat(ctx).hasNotFailed();
-                    assertThat(ctx).hasSingleBean(Agent.class);
-                    assertThat(ctx).doesNotHaveBean(Workspace.class);
-                    assertThat(ctx).doesNotHaveBean(SessionStore.class);
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
                 });
 
         // Blank ji.models.<name>.model fails fast at startup with clear diagnostic
@@ -326,6 +326,114 @@ class JiAutoConfigurationTest {
 
     private static Message.Assistant textReply(String text) {
         return new Message.Assistant(List.of(Content.text(text)), "stub", "stub-1", Usage.ZERO, StopReason.STOP, null);
+    }
+
+    @Test
+    void pureStarterStartsWithoutBatteriesAndFailsFastWhenBatteriesPropertiesNeedJiAgent() {
+        FilteredClassLoader withoutBatteries =
+                new FilteredClassLoader("io.github.bubbletea007.ji.agent.", "io.github.bubbletea007.ji.mcp.");
+
+        runner.withClassLoader(withoutBatteries)
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).hasSingleBean(Agent.class);
+                    assertThat(ctx).doesNotHaveBean(Workspace.class);
+                    assertThat(ctx).doesNotHaveBean(SessionStore.class);
+                });
+
+        runner.withClassLoader(withoutBatteries)
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .withPropertyValues("ji.session.dir=./sessions")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.session.dir");
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
+                });
+
+        runner.withClassLoader(withoutBatteries)
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .withBean(SessionStore.class, SessionStore::inMemory)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).hasSingleBean(SessionManager.class);
+                });
+
+        // Blank values must not be treated as configured batteries paths.
+        runner.withClassLoader(withoutBatteries)
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .withPropertyValues("ji.workspace.path=", "ji.session.dir=")
+                .run(ctx -> assertThat(ctx).hasNotFailed());
+    }
+
+    @Test
+    void mcpServersWithoutEitherOptionalModuleFailsFastMentioningBoth() {
+        runner.withClassLoader(new FilteredClassLoader("io.github.bubbletea007.ji.mcp."))
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure())
+                            .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
+                            .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
+                });
+
+        runner.withClassLoader(new FilteredClassLoader("io.modelcontextprotocol."))
+                .withBean(ChatModel.class, () -> stubModel(textReply("core")))
+                .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure())
+                            .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
+                            .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
+                });
+    }
+
+    @Test
+    void executorModeResolvesSpringBeansAndFailsFastOnAmbiguity() {
+        Executor applicationTaskExecutor = command -> command.run();
+        Executor customExecutor = command -> command.run();
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("applicationTaskExecutor", Executor.class, () -> applicationTaskExecutor)
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isNotSameAs(applicationTaskExecutor));
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("applicationTaskExecutor", Executor.class, () -> applicationTaskExecutor)
+                .withPropertyValues("spring.threads.virtual.enabled=true")
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isSameAs(applicationTaskExecutor));
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("applicationTaskExecutor", Executor.class, () -> applicationTaskExecutor)
+                .withPropertyValues("ji.agent.executor-mode=spring")
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isSameAs(applicationTaskExecutor));
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean(Executor.class, () -> customExecutor)
+                .withPropertyValues("ji.agent.executor-mode=spring")
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isSameAs(customExecutor));
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("applicationTaskExecutor", Executor.class, () -> applicationTaskExecutor)
+                .withPropertyValues("ji.agent.executor-mode=virtual")
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isNotSameAs(applicationTaskExecutor));
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("firstExecutor", Executor.class, () -> applicationTaskExecutor)
+                .withBean("secondExecutor", Executor.class, () -> customExecutor)
+                .withPropertyValues("ji.agent.executor-mode=spring")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure())
+                            .hasStackTraceContaining("firstExecutor")
+                            .hasStackTraceContaining("secondExecutor");
+                });
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("applicationTaskExecutor", Executor.class, () -> applicationTaskExecutor)
+                .withBean(AgentBuilderCustomizer.class, () -> builder -> builder.executor(customExecutor))
+                .withPropertyValues("ji.agent.executor-mode=spring")
+                .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isSameAs(customExecutor));
     }
 
     private static ChatModel stubModel(Message.Assistant... replies) {

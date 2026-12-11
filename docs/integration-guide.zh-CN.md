@@ -34,7 +34,7 @@
 | 需要连接 MCP Server | `ji-agent` + `io.modelcontextprotocol.sdk:mcp`（`ji-agent` 中声明为 `<optional>true</optional>`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
 | Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |
-| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（直接依赖 `ji-agent`，默认 `ji.workspace.tools=NONE` 不暴露任何文件/shell 工具；仅声明式 `McpPlugin` 需另行显式引入 `io.modelcontextprotocol.sdk:mcp`） |
+| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（`Workspace`、`JsonlSessionStore` 与声明式 MCP 需显式引入 `ji-agent`；已配置 `ji.workspace.path` 或 `ji.session.dir` 但缺 `ji-agent` 时启动期 fail-fast） |
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、`Chain`、Schema、流式事件、取消令牌与异常。
@@ -316,7 +316,7 @@ AgentResponse response = agent.stream("分析当前架构")
 CompletableFuture<AgentResponse> future = agent.stream("后台任务").completeAsync();
 ```
 
-> **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行/提前派发的工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
+> **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行/提前派发的工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。Spring Boot 4 的 `ji.agent.executor-mode` 默认 `auto`，仅当 `spring.threads.virtual.enabled=true` 时使用 Boot 的 `applicationTaskExecutor`；未开虚拟线程但依赖 `TaskDecorator` 传播上下文的应用应显式设 `executor-mode: spring`（AUTO 刻意不回退到任意有界 Executor）。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
 
 ### 5.2 运行护栏、流式提前派发、`ToolSearch` 与内核指标
 
@@ -533,7 +533,7 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 
 `StandardTools` 工具清单：
 * **只读工具（`READ_ONLY`，默认）**：路径受限的 `read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
-* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及 `bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.bashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**非 OS 级沙箱**，不可信场景请配合 `Approval` 或容器/OS 隔离使用）。
+* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及 `bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.withBashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**非 OS 级沙箱**，不可信场景请配合 `Approval` 或容器/OS 隔离使用）。
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
@@ -648,6 +648,7 @@ ji:
     system-prompt: "你是一个严谨的工程助手。"
     # thinking-level: medium               # 可选：off | minimal | low | medium | high | xhigh | max（不配则保持模型默认）
     tool-execution-mode: parallel          # parallel（默认） | sequential
+    executor-mode: auto                    # auto | spring | virtual；auto 仅在 spring.threads.virtual.enabled=true 时接管 Boot 的 applicationTaskExecutor，否则用 core 虚拟线程
     max-turns: 50                          # 默认 50（0 表示不限）
     max-handoffs: 10                       # 默认 10（0 表示不限）
     run-timeout: 120s
@@ -656,14 +657,14 @@ ji:
     temperature: 0.2
     scan-tool-beans: true                  # 默认 true：自动扫描声明了 @Tool 的非 @Lazy 单例 Bean
   workspace:
-    path: ./workspace                      # 配置后且类路径存在 ji-agent 时自动装配 Workspace Bean
+    path: ./workspace                      # 需类路径存在 ji-agent（否则启动期 fail-fast）
     tools: read-only                       # none（默认） | read-only | all
     confine: true                          # 默认 true
     load-resources: true                   # 默认 true
     bash-env-allowlist: []                 # 可选；免于 bash 环境清洗的变量名白名单
     inherit-full-bash-env: false           # 可选；true 则 bash 继承父进程全量环境（不推荐）
   session:
-    dir: ./sessions                        # 配置后自动装配 JsonlSessionStore；未配但有 Workspace 时复用 <workspace>/.ji/sessions
+    dir: ./sessions                        # 需 ji-agent；使用自定义 SessionStore 时请移除
     fsync: false                           # 可选；每次 JSONL 追加后 fsync（默认 false）
     cwd: ./workspace                       # 写入 SessionHeader.cwd，默认回退到 ji.workspace.path
     compaction:
@@ -695,7 +696,7 @@ ji:
 2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时自动注册的 `Compactor`）、`AgentPlugin`（含自动创建的 `Workspace` 与配置 `ji.mcp.servers.*` 时自动连接的 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
    * **避免循环依赖**：如果一个声明了 `@Tool` 的 Spring Bean 同时需要注入 `Agent`，请对该依赖添加 `@Lazy Agent`，或关闭 `ji.agent.scan-tool-beans=false` 改为显式注册 `@Bean AgentTool<?>`。
 3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionInterceptor` 与 `SessionEvent.Listener` Bean。
-4. **条件装配**：`ji-agent` 现为 Starter 的直接依赖，`Workspace` Bean 仅由 `ji.workspace.path` 触发。MCP 分两种情形：未配置任何 `ji.mcp.servers.*` 时跳过装配；**已配置 servers 但缺 MCP SDK 依赖时，启动期直接 fail-fast 并给出明确错误**，不再静默跳过。
+4. **条件装配**：`ji-agent` 是可选 Starter 依赖。`Workspace` 由 `ji.workspace.path` 触发；配置 `ji.workspace.path` 或 `ji.session.dir` 但缺 `ji-agent` 时启动期 **fail-fast** 并给出可执行提示。MCP 分两种情形：未配置任何 `ji.mcp.servers.*` 时跳过装配；**已配置 servers 但缺 MCP SDK 或 `ji-agent` 任一依赖时，启动期直接 fail-fast 并同时提示两个可选模块**。
 5. **运行环境说明**：`ji-spring-boot-starter` 当前面向标准 JVM 运行时（Java 21+ 虚拟线程），暂未内置 GraalVM Native Image / Spring AOT 反射提示。
 
 ---

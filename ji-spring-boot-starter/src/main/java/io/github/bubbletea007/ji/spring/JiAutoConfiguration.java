@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -16,6 +17,7 @@ import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProcessor;
 import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -24,14 +26,17 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClas
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
 import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
+import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.ImportBeanDefinitionRegistrar;
 import org.springframework.core.env.Environment;
@@ -67,7 +72,7 @@ import io.github.bubbletea007.ji.session.SessionStore;
  * {@code Workspace} and {@code JsonlSessionStore} beans when {@code ji-agent} is on the classpath,
  * and a thread-safe singleton {@link Agent}, {@link ModelRegistry}, and {@link SessionManager}.
  */
-@AutoConfiguration
+@AutoConfiguration(after = TaskExecutionAutoConfiguration.class)
 @EnableConfigurationProperties(JiProperties.class)
 @Import(JiAutoConfiguration.CoreConfiguration.class)
 public class JiAutoConfiguration {
@@ -81,7 +86,8 @@ public class JiAutoConfiguration {
         ModelsConfiguration.class,
         WorkspaceConfiguration.class,
         McpConfiguration.class,
-        MissingMcpDependencyConfiguration.class
+        MissingMcpDependencyConfiguration.class,
+        MissingWorkspaceDependencyConfiguration.class
     })
     static class CoreConfiguration {
 
@@ -122,7 +128,9 @@ public class JiAutoConfiguration {
                 ObjectProvider<AgentInterceptor> interceptors,
                 ObjectProvider<AgentPlugin> plugins,
                 ObjectProvider<AgentEvent.Listener> eventListeners,
-                ObjectProvider<AgentBuilderCustomizer> customizers) {
+                ObjectProvider<AgentBuilderCustomizer> customizers,
+                ApplicationContext applicationContext,
+                Environment environment) {
             JiProperties.AgentProps cfg = properties.agent();
             ChatModel model = resolvePrimaryModel(cfg.model(), primaryModel, models);
             ChatOptions.Builder options = ChatOptions.builder();
@@ -141,6 +149,8 @@ public class JiAutoConfiguration {
                     .tools(tools.orderedStream().toList())
                     .interceptors(interceptors.orderedStream().toList())
                     .plugins(plugins.orderedStream().toList());
+            Executor executor = resolveExecutor(cfg.executorMode(), applicationContext, environment);
+            if (executor != null) builder.executor(executor);
             eventListeners.orderedStream().forEach(builder::onEvent);
             if (cfg.scanToolBeans()) {
                 discoveredTools.orderedStream().forEach(d -> builder.tools(d.tools()));
@@ -203,7 +213,7 @@ public class JiAutoConfiguration {
                     .withLoadResources(ws.loadResources())
                     .withFsyncSessions(properties.session().fsync())
                     .withInheritFullBashEnv(ws.inheritFullBashEnv())
-                    .bashEnvAllowlist(ws.bashEnvAllowlist());
+                    .withBashEnvAllowlist(ws.bashEnvAllowlist());
             String sessDir = properties.session().dir();
             if (sessDir != null && !sessDir.isBlank()) {
                 workspace = workspace.withSessionsDirectory(Path.of(sessDir));
@@ -278,12 +288,65 @@ public class JiAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @Conditional(OnMcpServersCondition.class)
-    @ConditionalOnMissingClass("io.modelcontextprotocol.client.McpClient")
     static class MissingMcpDependencyConfiguration {
-        MissingMcpDependencyConfiguration() {
-            throw new IllegalStateException("Configured ji.mcp.servers.* requires the optional MCP client SDK "
-                    + "(io.modelcontextprotocol.sdk:mcp) on the classpath.");
+
+        @Configuration(proxyBeanMethods = false)
+        @Conditional(AnyMissingMcpDependency.class)
+        static class FailFast {
+            FailFast() {
+                throw new IllegalStateException("Configured ji.mcp.servers.* requires both the optional MCP "
+                        + "client SDK (io.modelcontextprotocol.sdk:mcp) and ji-agent "
+                        + "(io.github.bubbletea007:ji-agent) on the classpath.");
+            }
         }
+
+        static final class AnyMissingMcpDependency extends AnyNestedCondition {
+            AnyMissingMcpDependency() {
+                super(ConfigurationCondition.ConfigurationPhase.REGISTER_BEAN);
+            }
+
+            @ConditionalOnMissingClass("io.github.bubbletea007.ji.mcp.McpPlugin")
+            static final class MissingMcpPlugin {}
+
+            @ConditionalOnMissingClass("io.modelcontextprotocol.client.McpClient")
+            static final class MissingMcpClient {}
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingClass("io.github.bubbletea007.ji.agent.Workspace")
+    @Conditional(OnWorkspaceOrSessionDirCondition.class)
+    static class MissingWorkspaceDependencyConfiguration {
+        MissingWorkspaceDependencyConfiguration(Environment environment) {
+            boolean workspacePath = isConfigured(environment, "ji.workspace.path");
+            boolean sessionDir = isConfigured(environment, "ji.session.dir");
+            StringBuilder message = new StringBuilder("Configured ");
+            if (workspacePath) message.append("ji.workspace.path");
+            if (workspacePath && sessionDir) message.append(" and ");
+            if (sessionDir) message.append("ji.session.dir");
+            message.append(
+                    " requires the optional ji-agent module (io.github.bubbletea007:ji-agent) on the " + "classpath.");
+            if (sessionDir) {
+                message.append(" If you use a custom SessionStore, remove ji.session.dir instead.");
+            }
+            throw new IllegalStateException(message.toString());
+        }
+    }
+
+    static final class OnWorkspaceOrSessionDirCondition extends SpringBootCondition {
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            boolean workspacePath = isConfigured(context.getEnvironment(), "ji.workspace.path");
+            boolean sessionDir = isConfigured(context.getEnvironment(), "ji.session.dir");
+            return workspacePath || sessionDir
+                    ? ConditionOutcome.match("Configured ji.workspace.path or ji.session.dir")
+                    : ConditionOutcome.noMatch("Neither ji.workspace.path nor ji.session.dir is configured");
+        }
+    }
+
+    private static boolean isConfigured(Environment environment, String key) {
+        String value = environment.getProperty(key);
+        return value != null && !value.isBlank();
     }
 
     static final class OnMcpServersCondition extends SpringBootCondition {
@@ -466,5 +529,37 @@ public class JiAutoConfiguration {
         candidates.forEach((name, m) -> parts.add(name + "="
                 + ModelRegistry.canonicalKey(m.info().provider(), m.info().id())));
         return String.join(", ", parts);
+    }
+
+    /**
+     * Resolves the executor for {@code ji.agent.executor-mode}. {@code AUTO} only uses Boot's
+     * {@code applicationTaskExecutor} when virtual threads are enabled; it never falls back to an
+     * arbitrary user Executor (which may be a bounded platform pool). {@code SPRING} explicitly
+     * accepts the Boot bean, then the unique/primary Executor, and otherwise fails with candidates.
+     */
+    static Executor resolveExecutor(
+            JiProperties.ExecutorMode configured, ApplicationContext context, Environment environment) {
+        JiProperties.ExecutorMode mode = configured == null ? JiProperties.ExecutorMode.AUTO : configured;
+        if (mode == JiProperties.ExecutorMode.VIRTUAL) return null;
+        Executor applicationTaskExecutor = null;
+        String beanName = TaskExecutionAutoConfiguration.APPLICATION_TASK_EXECUTOR_BEAN_NAME;
+        if (context.containsBean(beanName)) {
+            applicationTaskExecutor = context.getBean(beanName, Executor.class);
+        }
+        if (mode == JiProperties.ExecutorMode.AUTO) {
+            boolean virtualThreads = environment.getProperty("spring.threads.virtual.enabled", Boolean.class, false);
+            return virtualThreads ? applicationTaskExecutor : null;
+        }
+        if (applicationTaskExecutor != null) return applicationTaskExecutor;
+        Executor unique = context.getBeanProvider(Executor.class).getIfUnique();
+        if (unique != null) return unique;
+        String[] candidates = context.getBeanNamesForType(Executor.class);
+        String detail = candidates.length == 0
+                ? "no Executor bean was found"
+                : "multiple Executor beans exist and none is @Primary: " + String.join(", ", candidates);
+        throw new IllegalStateException("ji.agent.executor-mode=SPRING requires an unambiguous Executor bean ("
+                + detail
+                + "). Define a bean named 'applicationTaskExecutor', mark one Executor @Primary, or set the "
+                + "executor via AgentBuilderCustomizer.");
     }
 }

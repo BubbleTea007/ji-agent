@@ -44,7 +44,7 @@
 | **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（默认 `READ_ONLY` 的路径受限文件工具 `read`/`write`/`edit`/`ls`/`find`/`grep`，以及需显式开启且非 OS 沙箱的 `bash`；`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
 | **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Workspace`、`SessionManager`、`Compactor`、声明式 `McpPlugin`（`ji.mcp.servers.*`）、`AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Compactor`、`AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`、事件监听器及代理安全的 `@Tool` Bean 自动扫描；`Workspace`/`JsonlSessionStore`/`McpPlugin` 需可选 `ji-agent` 模块（配了 `ji.workspace.path`/`ji.session.dir` 却缺 batteries 时启动期 fail-fast），并由 `ji.agent.executor-mode` 选择 `auto`/`spring`/`virtual` 执行器 |
 
 ---
 
@@ -191,6 +191,7 @@ ji:
       model: claude-sonnet-5-5
   agent:
     system-prompt: "You are Ji."
+    executor-mode: auto                    # auto | spring | virtual
   workspace:
     path: ./workspace
     tools: read-only
