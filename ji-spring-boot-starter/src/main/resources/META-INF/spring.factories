@@ -1,0 +1,2 @@
+org.springframework.boot.diagnostics.FailureAnalyzer=\
+io.github.bubbletea007.ji.spring.JiFailureAnalyzer

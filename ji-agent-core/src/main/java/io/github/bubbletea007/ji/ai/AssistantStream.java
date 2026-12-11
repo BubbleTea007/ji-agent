@@ -91,7 +91,7 @@ final class AssistantStream {
 
     /**
      * Seals earlier open tool slots ({@code slotIdx < index}) whose accumulated arguments already
-     * form a complete JSON object, enabling eager tool dispatch on OpenAI Chat Completions streams.
+     * form a complete JSON object, preserving early streaming event fidelity on OpenAI Chat Completions streams.
      */
     void closeCompletedToolsBefore(int index) {
         List<Integer> ready = null;

@@ -1,18 +1,19 @@
 package io.github.bubbletea007.ji.spring;
 
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
+import org.springframework.beans.factory.BeanFactoryUtils;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.beans.factory.config.RuntimeBeanReference;
-import org.springframework.beans.factory.support.AbstractBeanDefinition;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProcessor;
 import org.springframework.beans.factory.support.RootBeanDefinition;
@@ -20,7 +21,6 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -30,47 +30,39 @@ import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguratio
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
-import org.springframework.context.ApplicationContext;
-import org.springframework.context.EnvironmentAware;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.context.annotation.Import;
-import org.springframework.context.annotation.ImportBeanDefinitionRegistrar;
 import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
-import org.springframework.core.type.AnnotationMetadata;
 
-import io.github.bubbletea007.ji.agent.JsonlSessionStore;
-import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
-import io.github.bubbletea007.ji.ai.HttpInterceptor;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
-import io.github.bubbletea007.ji.ai.Models;
-import io.github.bubbletea007.ji.ai.Timeouts;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.AgentTools;
-import io.github.bubbletea007.ji.mcp.McpConnection;
-import io.github.bubbletea007.ji.mcp.McpPlugin;
-import io.github.bubbletea007.ji.session.Compactor;
+import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionInterceptor;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
 
 /**
- * Unified, lifecycle-safe Spring Boot 4 auto-configuration for {@code ji-agent}.
+ * Core lifecycle-safe Spring Boot 4 auto-configuration for {@code ji-agent}.
  *
- * <p>Registers unlimited named {@link ChatModel} beans from {@code ji.models.<name>.*}, optional
- * {@code Workspace} and {@code JsonlSessionStore} beans when {@code ji-agent} is on the classpath,
- * and a thread-safe singleton {@link Agent}, {@link ModelRegistry}, and {@link SessionManager}.
+ * <p>Consumes the named {@link ChatModel} beans registered by {@link JiModelsAutoConfiguration} and
+ * the optional {@code Workspace}/{@code McpPlugin} beans registered by
+ * {@link JiWorkspaceAutoConfiguration}/{@link JiMcpAutoConfiguration}, then exposes a thread-safe
+ * singleton {@link Agent}, {@link ModelRegistry}, {@link SessionManager}, and the annotated
+ * {@code @Tool} registrar. It intentionally does not import optional {@code ji-agent}/{@code ji.mcp}
+ * types so core-only services can start without those modules.
  */
 @AutoConfiguration(after = TaskExecutionAutoConfiguration.class)
 @EnableConfigurationProperties(JiProperties.class)
@@ -82,13 +74,7 @@ public class JiAutoConfiguration {
     record DiscoveredTools(List<AgentTool<?>> tools) {}
 
     @Configuration(proxyBeanMethods = false)
-    @Import({
-        ModelsConfiguration.class,
-        WorkspaceConfiguration.class,
-        McpConfiguration.class,
-        MissingMcpDependencyConfiguration.class,
-        MissingWorkspaceDependencyConfiguration.class
-    })
+    @Import({MissingMcpDependencyConfiguration.class, MissingWorkspaceDependencyConfiguration.class})
     static class CoreConfiguration {
 
         @Bean
@@ -129,7 +115,10 @@ public class JiAutoConfiguration {
                 ObjectProvider<AgentPlugin> plugins,
                 ObjectProvider<AgentEvent.Listener> eventListeners,
                 ObjectProvider<AgentBuilderCustomizer> customizers,
-                ApplicationContext applicationContext,
+                @Qualifier(TaskExecutionAutoConfiguration.APPLICATION_TASK_EXECUTOR_BEAN_NAME)
+                        ObjectProvider<Executor> applicationTaskExecutor,
+                ObjectProvider<Executor> allExecutors,
+                ListableBeanFactory beanFactory,
                 Environment environment) {
             JiProperties.AgentProps cfg = properties.agent();
             ChatModel model = resolvePrimaryModel(cfg.model(), primaryModel, models);
@@ -149,7 +138,8 @@ public class JiAutoConfiguration {
                     .tools(tools.orderedStream().toList())
                     .interceptors(interceptors.orderedStream().toList())
                     .plugins(plugins.orderedStream().toList());
-            Executor executor = resolveExecutor(cfg.executorMode(), applicationContext, environment);
+            Executor executor = resolveExecutor(
+                    cfg.executorMode(), applicationTaskExecutor, allExecutors, beanFactory, environment);
             if (executor != null) builder.executor(executor);
             eventListeners.orderedStream().forEach(builder::onEvent);
             if (cfg.scanToolBeans()) {
@@ -190,103 +180,6 @@ public class JiAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @Import(ModelsRegistrar.class)
-    static class ModelsConfiguration {}
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = "io.github.bubbletea007.ji.agent.Workspace")
-    static class WorkspaceConfiguration {
-
-        @Bean
-        @ConditionalOnProperty(prefix = "ji.workspace", name = "path")
-        @ConditionalOnMissingBean
-        Workspace jiWorkspace(JiProperties properties) {
-            JiProperties.WorkspaceProps ws = properties.workspace();
-            Workspace.ToolsMode mode = switch (ws.tools()) {
-                case ALL -> Workspace.ToolsMode.ALL;
-                case READ_ONLY -> Workspace.ToolsMode.READ_ONLY;
-                case NONE -> Workspace.ToolsMode.NONE;
-            };
-            Workspace workspace = Workspace.of(Path.of(ws.path()))
-                    .withTools(mode)
-                    .withConfine(ws.confine())
-                    .withLoadResources(ws.loadResources())
-                    .withFsyncSessions(properties.session().fsync())
-                    .withInheritFullBashEnv(ws.inheritFullBashEnv())
-                    .withBashEnvAllowlist(ws.bashEnvAllowlist());
-            String sessDir = properties.session().dir();
-            if (sessDir != null && !sessDir.isBlank()) {
-                workspace = workspace.withSessionsDirectory(Path.of(sessDir));
-            }
-            return workspace;
-        }
-
-        @Bean
-        @ConditionalOnProperty(prefix = "ji.session", name = "dir")
-        @ConditionalOnMissingBean(SessionStore.class)
-        SessionStore jiJsonlSessionStore(JiProperties properties, ObjectProvider<Workspace> workspace) {
-            Path targetDir =
-                    Path.of(properties.session().dir()).toAbsolutePath().normalize();
-            Workspace ws = workspace.getIfAvailable();
-            if (ws != null && ws.sessionsDirectory().equals(targetDir)) return ws.sessionStore();
-            return new JsonlSessionStore(targetDir, properties.session().fsync());
-        }
-
-        @Bean
-        @ConditionalOnBean(Workspace.class)
-        @ConditionalOnMissingBean(SessionStore.class)
-        SessionStore jiWorkspaceSessionStore(Workspace workspace) {
-            return workspace.sessionStore();
-        }
-    }
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = {"io.github.bubbletea007.ji.mcp.McpPlugin", "io.modelcontextprotocol.client.McpClient"})
-    static class McpConfiguration {
-
-        @Bean(destroyMethod = "close")
-        @Conditional(OnMcpServersCondition.class)
-        @ConditionalOnMissingBean
-        McpPlugin jiMcpPlugin(JiProperties properties) {
-            JiProperties.McpProps mcp = properties.mcp();
-            List<McpConnection.ServerConfig> configs =
-                    new ArrayList<>(mcp.servers().size());
-            mcp.servers().forEach((name, s) -> configs.add(toServerConfig(name, s)));
-            McpPlugin plugin = McpPlugin.connect(configs.toArray(McpConnection.ServerConfig[]::new));
-            if (mcp.prefixToolNames() != null) plugin = plugin.withPrefixToolNames(mcp.prefixToolNames());
-            if (mcp.maxOutputChars() > 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
-            if (mcp.trustAnnotations()) plugin = plugin.withTrustAnnotations(true);
-            return plugin;
-        }
-
-        static McpConnection.ServerConfig toServerConfig(String name, JiProperties.McpServerProps s) {
-            McpConnection.Protocol protocol = switch (s.protocol()) {
-                case AUTO -> McpConnection.Protocol.AUTO;
-                case SESSION -> McpConnection.Protocol.SESSION;
-                case STATELESS -> McpConnection.Protocol.STATELESS;
-            };
-            JiProperties.McpTransport transport = s.transport();
-            if (transport == null) {
-                transport = (s.url() != null && !s.url().isBlank())
-                        ? JiProperties.McpTransport.HTTP
-                        : JiProperties.McpTransport.STDIO;
-            }
-            if (transport == JiProperties.McpTransport.HTTP) {
-                if (s.url() == null || s.url().isBlank()) {
-                    throw new IllegalArgumentException(
-                            "ji.mcp.servers." + name + ".url is required for HTTP transport");
-                }
-                return new McpConnection.ServerConfig.Http(name, s.url(), s.headers(), null, s.timeout(), protocol);
-            }
-            if (s.command() == null || s.command().isBlank()) {
-                throw new IllegalArgumentException(
-                        "ji.mcp.servers." + name + ".command is required for STDIO transport");
-            }
-            return new McpConnection.ServerConfig.Stdio(name, s.command(), s.args(), s.env(), s.timeout(), protocol);
-        }
-    }
-
-    @Configuration(proxyBeanMethods = false)
     @Conditional(OnMcpServersCondition.class)
     static class MissingMcpDependencyConfiguration {
 
@@ -294,9 +187,10 @@ public class JiAutoConfiguration {
         @Conditional(AnyMissingMcpDependency.class)
         static class FailFast {
             FailFast() {
-                throw new IllegalStateException("Configured ji.mcp.servers.* requires both the optional MCP "
-                        + "client SDK (io.modelcontextprotocol.sdk:mcp) and ji-agent "
-                        + "(io.github.bubbletea007:ji-agent) on the classpath.");
+                throw new JiConfigurationException(
+                        "ji.mcp.servers.*",
+                        "both io.modelcontextprotocol.sdk:mcp and io.github.bubbletea007:ji-agent",
+                        "Add the optional MCP client SDK and ji-agent to the classpath.");
             }
         }
 
@@ -320,16 +214,16 @@ public class JiAutoConfiguration {
         MissingWorkspaceDependencyConfiguration(Environment environment) {
             boolean workspacePath = isConfigured(environment, "ji.workspace.path");
             boolean sessionDir = isConfigured(environment, "ji.session.dir");
-            StringBuilder message = new StringBuilder("Configured ");
-            if (workspacePath) message.append("ji.workspace.path");
-            if (workspacePath && sessionDir) message.append(" and ");
-            if (sessionDir) message.append("ji.session.dir");
-            message.append(
-                    " requires the optional ji-agent module (io.github.bubbletea007:ji-agent) on the " + "classpath.");
+            StringBuilder feature = new StringBuilder();
+            if (workspacePath) feature.append("ji.workspace.path");
+            if (workspacePath && sessionDir) feature.append(" and ");
+            if (sessionDir) feature.append("ji.session.dir");
+            String hint = "Add io.github.bubbletea007:ji-agent to the classpath.";
             if (sessionDir) {
-                message.append(" If you use a custom SessionStore, remove ji.session.dir instead.");
+                hint += " If you use a custom SessionStore, remove ji.session.dir instead.";
             }
-            throw new IllegalStateException(message.toString());
+            throw new JiConfigurationException(
+                    feature.toString(), "the optional ji-agent module (io.github.bubbletea007:ji-agent)", hint);
         }
     }
 
@@ -358,43 +252,6 @@ public class JiAutoConfiguration {
             return servers.isEmpty()
                     ? ConditionOutcome.noMatch("No ji.mcp.servers.* entries configured")
                     : ConditionOutcome.match("Found " + servers.size() + " ji.mcp.servers.* entry(s)");
-        }
-    }
-
-    /** Registrar creating static factory-method {@link RootBeanDefinition}s for {@code ji.models.*}. */
-    static final class ModelsRegistrar implements ImportBeanDefinitionRegistrar, EnvironmentAware {
-        private Environment environment;
-
-        @Override
-        public void setEnvironment(Environment environment) {
-            this.environment = environment;
-        }
-
-        @Override
-        public void registerBeanDefinitions(AnnotationMetadata metadata, BeanDefinitionRegistry registry) {
-            Map<String, JiProperties.ModelProps> configured = Binder.get(environment)
-                    .bind("ji.models", Bindable.mapOf(String.class, JiProperties.ModelProps.class))
-                    .orElse(Map.of());
-            configured.forEach((name, props) -> {
-                if (props == null || props.model() == null || props.model().isBlank()) {
-                    throw new IllegalStateException(
-                            "Configured ji.models." + name + ".model is required and must not be blank");
-                }
-                if (registry.containsBeanDefinition(name)) {
-                    throw new IllegalStateException(
-                            "Configured ji.models." + name + " conflicts with existing Spring bean '" + name + "'");
-                }
-                RootBeanDefinition bd = new RootBeanDefinition();
-                bd.setBeanClass(JiAutoConfiguration.class);
-                bd.setFactoryMethodName("createModel");
-                bd.setTargetType(ChatModel.class);
-                bd.getConstructorArgumentValues()
-                        .addIndexedArgumentValue(0, new RuntimeBeanReference(JiProperties.class));
-                bd.getConstructorArgumentValues().addIndexedArgumentValue(1, name);
-                bd.setAutowireMode(AbstractBeanDefinition.AUTOWIRE_CONSTRUCTOR);
-                bd.setPrimary(props.primary());
-                registry.registerBeanDefinition(name, bd);
-            });
         }
     }
 
@@ -448,59 +305,6 @@ public class JiAutoConfiguration {
         return new DiscoveredTools(AgentTools.discover(bean));
     }
 
-    /** Static factory method referenced by {@link ModelsRegistrar} bean definitions. */
-    public static ChatModel createModel(
-            JiProperties properties, String modelName, ObjectProvider<HttpInterceptor> interceptors) {
-        JiProperties.ModelProps props = properties.models().get(modelName);
-        if (props == null) {
-            throw new IllegalStateException("Configured model properties not found for ji.models." + modelName);
-        }
-        return createModel(props, modelName, interceptors);
-    }
-
-    /** Builds a {@link ChatModel} directly from {@link JiProperties.ModelProps}. */
-    public static ChatModel createModel(JiProperties.ModelProps props, ObjectProvider<HttpInterceptor> interceptors) {
-        return createModel(props, null, interceptors);
-    }
-
-    private static ChatModel createModel(
-            JiProperties.ModelProps props, String beanName, ObjectProvider<HttpInterceptor> interceptors) {
-        Models.Builder builder = switch (props.type()) {
-            case ANTHROPIC -> Models.anthropic(props.model());
-            case GEMINI -> Models.gemini(props.model());
-            case OPENAI -> {
-                Models.Builder oai = Models.openai(props.model());
-                if (props.apiMode() != null) oai.apiMode(props.apiMode());
-                yield oai;
-            }
-        };
-        builder.interceptors(interceptors.orderedStream().toList());
-        if (!props.headers().isEmpty()) builder.headers(props.headers());
-        if (!props.extraBody().isEmpty()) builder.extraBody(props.extraBody());
-        if (props.provider() != null && !props.provider().isBlank()) {
-            builder.provider(props.provider());
-        } else if (props.baseUrl() != null && !props.baseUrl().isBlank() && beanName != null && !beanName.isBlank()) {
-            builder.provider(beanName);
-        }
-        if (props.apiKey() != null && !props.apiKey().isBlank()) builder.apiKey(props.apiKey());
-        if (props.baseUrl() != null && !props.baseUrl().isBlank()) builder.baseUrl(props.baseUrl());
-        if (props.defaultMaxTokens() != null) builder.defaultMaxTokens(props.defaultMaxTokens());
-        if (props.contextWindow() != null) builder.contextWindow(props.contextWindow());
-        if (props.reasoning() != null) builder.reasoning(props.reasoning());
-        if (props.ttfbTimeout() != null || props.idleTimeout() != null || props.totalTimeout() != null) {
-            Timeouts timeouts = Timeouts.defaults();
-            if (props.ttfbTimeout() != null) timeouts = timeouts.withTtfb(props.ttfbTimeout());
-            if (props.idleTimeout() != null) timeouts = timeouts.withIdle(props.idleTimeout());
-            if (props.totalTimeout() != null) timeouts = timeouts.withTotal(props.totalTimeout());
-            builder.timeouts(timeouts);
-        }
-        if (props.maxSseFrameBytes() != null) builder.maxSseFrameBytes(props.maxSseFrameBytes());
-        if (props.httpProxy() != null && !props.httpProxy().isBlank()) builder.httpProxy(props.httpProxy());
-        ChatModel built = builder.build();
-        if (props.maxRetries() <= 0) return built;
-        return built.withRetry(props.maxRetries());
-    }
-
     static ChatModel resolvePrimaryModel(
             String configured, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> candidates) {
         if (candidates == null || candidates.isEmpty()) {
@@ -538,22 +342,23 @@ public class JiAutoConfiguration {
      * accepts the Boot bean, then the unique/primary Executor, and otherwise fails with candidates.
      */
     static Executor resolveExecutor(
-            JiProperties.ExecutorMode configured, ApplicationContext context, Environment environment) {
+            JiProperties.ExecutorMode configured,
+            ObjectProvider<Executor> applicationTaskExecutor,
+            ObjectProvider<Executor> allExecutors,
+            ListableBeanFactory beanFactory,
+            Environment environment) {
         JiProperties.ExecutorMode mode = configured == null ? JiProperties.ExecutorMode.AUTO : configured;
         if (mode == JiProperties.ExecutorMode.VIRTUAL) return null;
-        Executor applicationTaskExecutor = null;
-        String beanName = TaskExecutionAutoConfiguration.APPLICATION_TASK_EXECUTOR_BEAN_NAME;
-        if (context.containsBean(beanName)) {
-            applicationTaskExecutor = context.getBean(beanName, Executor.class);
-        }
+        Executor bootExecutor = applicationTaskExecutor.getIfUnique();
         if (mode == JiProperties.ExecutorMode.AUTO) {
             boolean virtualThreads = environment.getProperty("spring.threads.virtual.enabled", Boolean.class, false);
-            return virtualThreads ? applicationTaskExecutor : null;
+            return virtualThreads ? bootExecutor : null;
         }
-        if (applicationTaskExecutor != null) return applicationTaskExecutor;
-        Executor unique = context.getBeanProvider(Executor.class).getIfUnique();
+        if (bootExecutor != null) return bootExecutor;
+        Executor unique = allExecutors.getIfUnique();
         if (unique != null) return unique;
-        String[] candidates = context.getBeanNamesForType(Executor.class);
+        String[] candidates =
+                BeanFactoryUtils.beanNamesForTypeIncludingAncestors(beanFactory, Executor.class, true, false);
         String detail = candidates.length == 0
                 ? "no Executor bean was found"
                 : "multiple Executor beans exist and none is @Primary: " + String.join(", ", candidates);

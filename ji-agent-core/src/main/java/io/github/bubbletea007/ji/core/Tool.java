@@ -28,7 +28,8 @@ public @interface Tool {
 
     boolean strict() default true;
 
-    boolean sequential() default false;
+    /** Per-tool scheduling policy; {@code AUTO} derives sequential execution from {@code destructive}. */
+    AgentTool.ToolConcurrency concurrency() default AgentTool.ToolConcurrency.AUTO;
 
     boolean readOnly() default false;
 

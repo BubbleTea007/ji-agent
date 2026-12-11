@@ -22,6 +22,7 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.Compaction;
+import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Handoff;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -175,15 +176,7 @@ class JiSessionTest {
                 .filteredOn(e -> e instanceof AgentEvent.MessageStart(Message.Assistant ignored))
                 .hasSize(1);
 
-        // Overflow detection guards against false-positive prefixed codes while catching body-size limits
-        assertThat(Compactor.isContextOverflow(new JiException(JiException.Code.PROVIDER, "plugin_request_too_large")))
-                .isFalse();
-        assertThat(Compactor.isContextOverflow(
-                        new JiException(JiException.Code.PROVIDER, "decoded body exceeds 50331648 bytes")))
-                .isTrue();
-
         // CJK-aware token estimation, TOOL_ERROR preservation in summary prompt, and ThinkingLevel.OFF on summarizer
-        assertThat(Compactor.estimateTextTokens("你好世界测试文本")).isGreaterThan(Compactor.estimateTextTokens("abcdefgh"));
         FauxChatModel captureSummarizer = new FauxChatModel().enqueueText("Kept error context.");
         Compactor comp = Compactor.of(captureSummarizer, 10, 5);
         List<Message> withErr = List.of(

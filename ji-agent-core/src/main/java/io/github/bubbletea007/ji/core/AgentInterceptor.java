@@ -3,7 +3,6 @@ package io.github.bubbletea007.ji.core;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,14 +30,6 @@ import io.github.bubbletea007.ji.ai.Usage;
  */
 public interface AgentInterceptor {
 
-    /** Lifecycle stages that an {@link AgentInterceptor} participates in. */
-    enum Stage {
-        RUN,
-        TURN,
-        MODEL,
-        TOOL
-    }
-
     default AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
         return next.proceed(call);
     }
@@ -55,15 +46,6 @@ public interface AgentInterceptor {
         return next.proceed(call);
     }
 
-    /**
-     * Declares which lifecycle {@link Stage}s this interceptor participates in (conservative default:
-     * all stages). Omitting {@link Stage#TOOL} lets {@link Agent} keep eager parallel tool
-     * preflight enabled without reflection.
-     */
-    default EnumSet<Stage> stages() {
-        return EnumSet.allOf(Stage.class);
-    }
-
     /** Composes this interceptor before {@code after} across all four lifecycle stages. */
     default AgentInterceptor andThen(AgentInterceptor after) {
         Objects.requireNonNull(after, "after");
@@ -74,11 +56,6 @@ public interface AgentInterceptor {
         Objects.requireNonNull(fn, "fn");
         return new AgentInterceptor() {
             @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.RUN);
-            }
-
-            @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
                 return fn.apply(call, next);
             }
@@ -88,11 +65,6 @@ public interface AgentInterceptor {
     static AgentInterceptor aroundTurn(BiFunction<TurnCall, Chain<TurnCall, TurnOutcome>, TurnOutcome> fn) {
         Objects.requireNonNull(fn, "fn");
         return new AgentInterceptor() {
-            @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.TURN);
-            }
-
             @Override
             public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
                 return fn.apply(call, next);
@@ -105,11 +77,6 @@ public interface AgentInterceptor {
         Objects.requireNonNull(fn, "fn");
         return new AgentInterceptor() {
             @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.MODEL);
-            }
-
-            @Override
             public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
                 return fn.apply(call, next);
             }
@@ -119,11 +86,6 @@ public interface AgentInterceptor {
     static AgentInterceptor aroundTool(BiFunction<ToolCall, Chain<ToolCall, ToolResult>, ToolResult> fn) {
         Objects.requireNonNull(fn, "fn");
         return new AgentInterceptor() {
-            @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.TOOL);
-            }
-
             @Override
             public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
                 return fn.apply(call, next);
@@ -278,28 +240,9 @@ public interface AgentInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof RunCall other)) return false;
-            return Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(agent, other.agent)
-                    && Objects.equals(inputMessages, other.inputMessages)
-                    && Objects.equals(systemPrompt, other.systemPrompt)
-                    && Objects.equals(injectedMessages, other.injectedMessages)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(context, other.context);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId, agent, inputMessages, systemPrompt, injectedMessages, cancellation, context);
-        }
-
-        @Override
         public String toString() {
-            return "RunCall[sessionId=" + sessionId + ", agent=" + agent + ", inputMessages=" + inputMessages
-                    + ", systemPrompt=" + systemPrompt + ", injectedMessages=" + injectedMessages + ", cancellation="
-                    + cancellation + ", context=" + context + "]";
+            return "RunCall[sessionId=" + sessionId + ", model="
+                    + agent.model().info().id() + ", inputMessages=" + inputMessages.size() + "]";
         }
     }
 
@@ -381,28 +324,8 @@ public interface AgentInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof TurnCall other)) return false;
-            return turn == other.turn
-                    && Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(state, other.state)
-                    && Objects.equals(pendingMessages, other.pendingMessages)
-                    && Objects.equals(previousTurn, other.previousTurn)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(context, other.context);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId, turn, state, pendingMessages, previousTurn, cancellation, context);
-        }
-
-        @Override
         public String toString() {
-            return "TurnCall[sessionId=" + sessionId + ", turn=" + turn + ", state=" + state + ", pendingMessages="
-                    + pendingMessages + ", previousTurn=" + previousTurn + ", cancellation=" + cancellation
-                    + ", context=" + context + "]";
+            return "TurnCall[sessionId=" + sessionId + ", turn=" + turn + "]";
         }
     }
 
@@ -519,40 +442,8 @@ public interface AgentInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof TurnOutcome other)) return false;
-            return turn == other.turn
-                    && Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(assistant, other.assistant)
-                    && Objects.equals(toolResults, other.toolResults)
-                    && Objects.equals(history, other.history)
-                    && Objects.equals(cumulativeUsage, other.cumulativeUsage)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(context, other.context)
-                    && action == other.action
-                    && Objects.equals(followUpMessages, other.followUpMessages);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(
-                    sessionId,
-                    turn,
-                    assistant,
-                    toolResults,
-                    history,
-                    cumulativeUsage,
-                    cancellation,
-                    context,
-                    action,
-                    followUpMessages);
-        }
-
-        @Override
         public String toString() {
-            return "TurnOutcome[sessionId=" + sessionId + ", turn=" + turn + ", assistant=" + assistant
-                    + ", toolResults=" + toolResults + ", action=" + action + "]";
+            return "TurnOutcome[sessionId=" + sessionId + ", turn=" + turn + ", action=" + action + "]";
         }
     }
 
@@ -561,9 +452,6 @@ public interface AgentInterceptor {
                 Supplier<List<Message>> persistedHistory,
                 BiFunction<Compaction.Request, Supplier<Compaction>, Optional<List<Message>>> dispatch) {}
 
-        static final RunContext.Key<CompactionBinding> COMPACTION_BINDING_KEY =
-                RunContext.Key.of("ji.internal.compactionBinding");
-
         private final String sessionId;
         private final int turn;
         private final ChatModel model;
@@ -571,6 +459,7 @@ public interface AgentInterceptor {
         private final List<AgentTool<?>> tools;
         private final CancellationToken cancellation;
         private final RunContext context;
+        private final CompactionBinding compactionBinding;
 
         ModelCall(
                 String sessionId,
@@ -579,7 +468,8 @@ public interface AgentInterceptor {
                 ChatModel.Request request,
                 List<AgentTool<?>> tools,
                 CancellationToken cancellation,
-                RunContext context) {
+                RunContext context,
+                CompactionBinding compactionBinding) {
             this.sessionId = sessionId;
             this.turn = turn;
             this.model = Objects.requireNonNull(model, "model");
@@ -587,6 +477,7 @@ public interface AgentInterceptor {
             this.tools = tools == null ? List.of() : List.copyOf(tools);
             this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
             this.context = context == null ? new RunContext() : context;
+            this.compactionBinding = compactionBinding;
         }
 
         public String sessionId() {
@@ -626,12 +517,20 @@ public interface AgentInterceptor {
                     new ChatModel.Request(other.info(), request.prompt(), request.options(), sessionId),
                     tools,
                     cancellation,
-                    context);
+                    context,
+                    compactionBinding);
         }
 
         public ModelCall withRequest(ChatModel.Request updated) {
             return new ModelCall(
-                    sessionId, turn, model, Objects.requireNonNull(updated, "updated"), tools, cancellation, context);
+                    sessionId,
+                    turn,
+                    model,
+                    Objects.requireNonNull(updated, "updated"),
+                    tools,
+                    cancellation,
+                    context,
+                    compactionBinding);
         }
 
         /** Replaces tools active for this turn (both declared to the model and executable). */
@@ -648,7 +547,8 @@ public interface AgentInterceptor {
                     request.withPrompt(request.prompt().withTools(AgentTool.declarations(nextTools))),
                     nextTools,
                     cancellation,
-                    context);
+                    context,
+                    compactionBinding);
         }
 
         public ModelCall withTool(AgentTool<?> tool) {
@@ -672,7 +572,6 @@ public interface AgentInterceptor {
         public ModelCall compact(Compaction.Request compactionRequest, Function<List<Message>, Compaction> summarizer) {
             Objects.requireNonNull(compactionRequest, "compactionRequest");
             Objects.requireNonNull(summarizer, "summarizer");
-            CompactionBinding compactionBinding = context.get(COMPACTION_BINDING_KEY);
             if (compactionBinding == null) {
                 List<Message> base = request.prompt().messages();
                 Compaction c = summarizer.apply(base);
@@ -691,27 +590,9 @@ public interface AgentInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof ModelCall other)) return false;
-            return turn == other.turn
-                    && Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(model, other.model)
-                    && Objects.equals(request, other.request)
-                    && Objects.equals(tools, other.tools)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(context, other.context);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId, turn, model, request, tools, cancellation, context);
-        }
-
-        @Override
         public String toString() {
-            return "ModelCall[sessionId=" + sessionId + ", turn=" + turn + ", model=" + model + ", request=" + request
-                    + ", tools=" + tools + ", cancellation=" + cancellation + ", context=" + context + "]";
+            return "ModelCall[sessionId=" + sessionId + ", turn=" + turn + ", model="
+                    + model.info().id() + ", tools=" + tools.size() + "]";
         }
     }
 
@@ -786,29 +667,9 @@ public interface AgentInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof ToolCall other)) return false;
-            return turn == other.turn
-                    && Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(parentToolCallId, other.parentToolCallId)
-                    && Objects.equals(toolCall, other.toolCall)
-                    && Objects.equals(tool, other.tool)
-                    && Objects.equals(arguments, other.arguments)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(context, other.context);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId, turn, parentToolCallId, toolCall, tool, arguments, cancellation, context);
-        }
-
-        @Override
         public String toString() {
-            return "ToolCall[sessionId=" + sessionId + ", turn=" + turn + ", parentToolCallId=" + parentToolCallId
-                    + ", toolCall=" + toolCall + ", tool=" + tool + ", arguments=" + arguments + ", cancellation="
-                    + cancellation + ", context=" + context + "]";
+            return "ToolCall[sessionId=" + sessionId + ", turn=" + turn + ", tool=" + toolCall.name() + ", toolCallId="
+                    + toolCall.id() + ", parentToolCallId=" + parentToolCallId + "]";
         }
     }
 

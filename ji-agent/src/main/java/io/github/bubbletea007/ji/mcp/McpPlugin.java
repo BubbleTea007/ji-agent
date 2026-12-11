@@ -32,21 +32,20 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
     private final boolean prefixToolNames;
     private final boolean closeConnections;
     private final int maxOutputChars;
-    private final Function<McpConnection.ToolDef, AgentTool.ExecutionPolicy> executionPolicyResolver;
+    private final Function<McpConnection.ToolDef, AgentTool.Annotations> annotationsMapper;
 
     private McpPlugin(
             List<McpConnection> connections,
             boolean prefixToolNames,
             boolean closeConnections,
             int maxOutputChars,
-            Function<McpConnection.ToolDef, AgentTool.ExecutionPolicy> executionPolicyResolver) {
+            Function<McpConnection.ToolDef, AgentTool.Annotations> annotationsMapper) {
         this.connections = List.copyOf(connections);
         this.prefixToolNames = prefixToolNames;
         this.closeConnections = closeConnections;
         this.maxOutputChars = maxOutputChars;
-        this.executionPolicyResolver = executionPolicyResolver == null
-                ? ignored -> AgentTool.ExecutionPolicy.CONSERVATIVE
-                : executionPolicyResolver;
+        this.annotationsMapper =
+                annotationsMapper == null ? ignored -> AgentTool.Annotations.UNTRUSTED : annotationsMapper;
     }
 
     public static McpPlugin stdio(String name, String command, String... args) {
@@ -74,37 +73,38 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
     }
 
     public McpPlugin withPrefixToolNames(boolean value) {
-        return new McpPlugin(connections, value, closeConnections, maxOutputChars, executionPolicyResolver);
+        return new McpPlugin(connections, value, closeConnections, maxOutputChars, annotationsMapper);
     }
 
     public McpPlugin withMaxOutputChars(int maxOutputChars) {
-        return new McpPlugin(connections, prefixToolNames, closeConnections, maxOutputChars, executionPolicyResolver);
+        return new McpPlugin(connections, prefixToolNames, closeConnections, maxOutputChars, annotationsMapper);
     }
 
     /**
-     * Customizes the local {@link AgentTool.ExecutionPolicy} assigned to discovered MCP tools.
-     * By default all remote MCP tools receive {@link AgentTool.ExecutionPolicy#CONSERVATIVE} so
-     * untrusted remote annotations can never opt into eager preflight, caching, or guardrail bypass.
+     * Customizes the {@link AgentTool.Annotations} assigned to discovered MCP tools. The mapper is
+     * a trust decision: by default all remote tools receive {@link AgentTool.Annotations#UNTRUSTED}
+     * so remote hints cannot opt out of approval, caching guards, or sequential scheduling.
      */
-    public McpPlugin withExecutionPolicy(Function<McpConnection.ToolDef, AgentTool.ExecutionPolicy> resolver) {
+    public McpPlugin withAnnotationsMapper(Function<McpConnection.ToolDef, AgentTool.Annotations> mapper) {
         return new McpPlugin(
                 connections,
                 prefixToolNames,
                 closeConnections,
                 maxOutputChars,
-                Objects.requireNonNull(resolver, "resolver"));
+                Objects.requireNonNull(mapper, "mapper"));
     }
 
     /**
-     * Explicit opt-in for trusted MCP servers: when {@code true}, derives each tool's
-     * {@link AgentTool.ExecutionPolicy} from its reported {@link AgentTool.Annotations}; when
-     * {@code false} (default), enforces {@link AgentTool.ExecutionPolicy#CONSERVATIVE}.
+     * Explicit opt-in for trusted MCP servers: when {@code true}, passes each tool's reported
+     * {@link AgentTool.Annotations} through (falling back to {@link AgentTool.Annotations#UNTRUSTED}
+     * when absent); when {@code false} (default), enforces
+     * {@link AgentTool.Annotations#UNTRUSTED}.
      */
     public McpPlugin withTrustAnnotations(boolean trust) {
-        return withExecutionPolicy(
+        return withAnnotationsMapper(
                 trust
-                        ? def -> AgentTool.ExecutionPolicy.fromAnnotations(def.annotations())
-                        : ignored -> AgentTool.ExecutionPolicy.CONSERVATIVE);
+                        ? def -> def.annotations() == null ? AgentTool.Annotations.UNTRUSTED : def.annotations()
+                        : ignored -> AgentTool.Annotations.UNTRUSTED);
     }
 
     public List<AgentTool<?>> discoverTools() {
@@ -112,13 +112,13 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
         for (McpConnection conn : connections) {
             for (McpConnection.ToolDef def : conn.listTools()) {
                 String name = prefixToolNames ? conn.serverName() + "__" + def.name() : def.name();
-                AgentTool.ExecutionPolicy policy = executionPolicyResolver.apply(def);
+                AgentTool.Annotations annotations = annotationsMapper.apply(def);
                 tools.add(adapt(
                         conn,
                         def,
                         name,
                         maxOutputChars,
-                        policy == null ? AgentTool.ExecutionPolicy.CONSERVATIVE : policy));
+                        annotations == null ? AgentTool.Annotations.UNTRUSTED : annotations));
             }
         }
         return List.copyOf(tools);
@@ -148,13 +148,13 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
             McpConnection.ToolDef definition,
             String exposedName,
             int maxOutputChars,
-            AgentTool.ExecutionPolicy policy) {
+            AgentTool.Annotations annotations) {
         String name = (exposedName == null || exposedName.isBlank()) ? definition.name() : exposedName;
         AgentTool.Exposure exposure =
                 hasDeclarablePropertyNames(definition.inputSchema().toMap())
                         ? AgentTool.Exposure.DIRECT
                         : AgentTool.Exposure.DEFERRED;
-        var metadata = new AgentTool.Metadata(definition.annotations(), policy, exposure, List.of());
+        var metadata = new AgentTool.Metadata(annotations, exposure, List.of());
         return AgentTool.ofMap(name, definition.description(), definition.inputSchema(), false, (input, context) -> {
                     Map<String, Object> args = input == null ? Map.of() : input;
                     McpConnection.CallResult result =

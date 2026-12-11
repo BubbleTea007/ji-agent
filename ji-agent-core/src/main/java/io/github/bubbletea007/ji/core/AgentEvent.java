@@ -86,9 +86,8 @@ public sealed interface AgentEvent
         }
     }
 
-    record MessageUpdate(Message.Assistant partial, AssistantEvent delta) implements AgentEvent {
+    record MessageUpdate(AssistantEvent delta) implements AgentEvent {
         public MessageUpdate {
-            Objects.requireNonNull(partial, "partial");
             Objects.requireNonNull(delta, "delta");
         }
     }

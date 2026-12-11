@@ -10,37 +10,33 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 
 /** Immutable summary of a completed agent run. */
-public final class AgentResponse {
+public record AgentResponse(
+        Message.Assistant finalMessage,
+        List<Message> newMessages,
+        List<Message> allMessages,
+        Usage usage,
+        int turns,
+        Duration duration,
+        Metrics metrics) {
+
+    public AgentResponse {
+        newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
+        allMessages = allMessages == null ? List.of() : List.copyOf(allMessages);
+        usage = usage == null ? Usage.ZERO : usage;
+        duration = duration == null ? Duration.ZERO : duration;
+        metrics = metrics == null ? Metrics.EMPTY : metrics;
+    }
 
     /**
      * Zero-dependency kernel execution telemetry captured across an agent run.
      */
-    public static final class Metrics {
-        public static final Metrics EMPTY = new Metrics(-1, 0, 0, 0, 0, 0);
+    public record Metrics(long firstTokenMs, long modelDurationMs, long toolDurationMs, int toolCalls, int toolErrors) {
 
-        private final long firstTokenMs;
-        private final long modelDurationMs;
-        private final long toolDurationMs;
-        private final int toolCalls;
-        private final int toolErrors;
-        private final int eagerToolHits;
+        public static final Metrics EMPTY = new Metrics(-1, 0, 0, 0, 0);
 
-        Metrics(
-                long firstTokenMs,
-                long modelDurationMs,
-                long toolDurationMs,
-                int toolCalls,
-                int toolErrors,
-                int eagerToolHits) {
-            this.firstTokenMs = firstTokenMs;
-            this.modelDurationMs = modelDurationMs;
-            this.toolDurationMs = toolDurationMs;
-            this.toolCalls = toolCalls;
-            this.toolErrors = toolErrors;
-            this.eagerToolHits = eagerToolHits;
-        }
-
-        /** Time to first streamed assistant event in milliseconds ({@code -1} if none). */
+        /**
+         * Time to first streamed assistant event in milliseconds ({@code -1} if none).
+         */
         public long firstTokenMs() {
             return firstTokenMs;
         }
@@ -65,11 +61,6 @@ public final class AgentResponse {
             return toolErrors;
         }
 
-        /** Read-only idempotent tool calls overlapped during model streaming. */
-        public int eagerToolHits() {
-            return eagerToolHits;
-        }
-
         public Metrics plus(Metrics other) {
             if (other == null) return this;
             long ttft = firstTokenMs >= 0 ? firstTokenMs : other.firstTokenMs;
@@ -78,32 +69,7 @@ public final class AgentResponse {
                     modelDurationMs + other.modelDurationMs,
                     toolDurationMs + other.toolDurationMs,
                     toolCalls + other.toolCalls,
-                    toolErrors + other.toolErrors,
-                    eagerToolHits + other.eagerToolHits);
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof Metrics other)) return false;
-            return firstTokenMs == other.firstTokenMs
-                    && modelDurationMs == other.modelDurationMs
-                    && toolDurationMs == other.toolDurationMs
-                    && toolCalls == other.toolCalls
-                    && toolErrors == other.toolErrors
-                    && eagerToolHits == other.eagerToolHits;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits);
-        }
-
-        @Override
-        public String toString() {
-            return "AgentResponse.Metrics[firstTokenMs=" + firstTokenMs + ", modelDurationMs=" + modelDurationMs
-                    + ", toolDurationMs=" + toolDurationMs + ", toolCalls=" + toolCalls + ", toolErrors=" + toolErrors
-                    + ", eagerToolHits=" + eagerToolHits + "]";
+                    toolErrors + other.toolErrors);
         }
     }
 
@@ -112,59 +78,6 @@ public final class AgentResponse {
         public Structured {
             Objects.requireNonNull(response, "response");
         }
-    }
-
-    private final Message.Assistant finalMessage;
-    private final List<Message> newMessages;
-    private final List<Message> allMessages;
-    private final Usage usage;
-    private final int turns;
-    private final Duration duration;
-    private final Metrics metrics;
-
-    AgentResponse(
-            Message.Assistant finalMessage,
-            List<Message> newMessages,
-            List<Message> allMessages,
-            Usage usage,
-            int turns,
-            Duration duration,
-            Metrics metrics) {
-        this.finalMessage = finalMessage;
-        this.newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
-        this.allMessages = allMessages == null ? List.of() : List.copyOf(allMessages);
-        this.usage = usage == null ? Usage.ZERO : usage;
-        this.turns = turns;
-        this.duration = duration == null ? Duration.ZERO : duration;
-        this.metrics = metrics == null ? Metrics.EMPTY : metrics;
-    }
-
-    public Message.Assistant finalMessage() {
-        return finalMessage;
-    }
-
-    public List<Message> newMessages() {
-        return newMessages;
-    }
-
-    public List<Message> allMessages() {
-        return allMessages;
-    }
-
-    public Usage usage() {
-        return usage;
-    }
-
-    public int turns() {
-        return turns;
-    }
-
-    public Duration duration() {
-        return duration;
-    }
-
-    public Metrics metrics() {
-        return metrics;
     }
 
     public double cacheHitRate() {
@@ -195,24 +108,7 @@ public final class AgentResponse {
         return finalMessage == null ? Optional.empty() : Optional.ofNullable(finalMessage.errorMessage());
     }
 
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (!(o instanceof AgentResponse other)) return false;
-        return turns == other.turns
-                && Objects.equals(finalMessage, other.finalMessage)
-                && Objects.equals(newMessages, other.newMessages)
-                && Objects.equals(allMessages, other.allMessages)
-                && Objects.equals(usage, other.usage)
-                && Objects.equals(duration, other.duration)
-                && Objects.equals(metrics, other.metrics);
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(finalMessage, newMessages, allMessages, usage, turns, duration, metrics);
-    }
-
+    /** Keeps the diagnostic view compact and avoids logging the full conversation history. */
     @Override
     public String toString() {
         return "AgentResponse[turns=" + turns + ", stopReason=" + stopReason() + ", usage=" + usage + ", duration="

@@ -39,7 +39,7 @@
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、`Chain`、Schema、流式事件、取消令牌与异常。
 * `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 的 `AgentSession`、`RunContext`、`AgentTool`、`ToolSearch`、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`。
-* `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionInterceptor`、`Compactor`。
+* `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionInterceptor`；`Compactor` 位于 `ji.core`，与 `Compaction` 同包。
 * `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
@@ -226,7 +226,8 @@ AgentTool<CalcInput> addTool = AgentTool.of(
 ```
 
 * **行为标注（`AgentTool.Annotations`）**：`.readOnly()`、`.destructive()`、`.withMetadata(...)`，配合 `Approval` 策略使用。
-* **执行策略（`AgentTool.ExecutionPolicy`）**：本地信任策略（`eagerEligible`、`cacheable`、`parallelGuardExempt`），与不可信的 `Annotations` 提示刻意解耦。本地工具默认由注解推导（因此 `.readOnly()` 同时启用提前派发与缓存），也可通过 `.withExecutionPolicy(...)` 显式覆盖；远程 MCP 工具默认从 `ExecutionPolicy.CONSERVATIVE` 起步（见 §8.2）。
+* **可信注解**：本地 `.readOnly()` / `.destructive()` / `.withMetadata(...)` 是审批、缓存、守卫豁免与工具调度调度的唯一真相。远程 MCP 工具默认使用 `Annotations.UNTRUSTED`（非只读、destructive、非幂等、open-world），只有完全可信的服务端才通过 `McpPlugin.withTrustAnnotations(true)` 或 `withAnnotationsMapper(...)` 显式放行（见 §8.2）。
+* **并发策略（`AgentTool.ToolConcurrency`）**：`AUTO`（默认）下 destructive 工具串行、其余并行；`PARALLEL` 显式覆盖 destructive 默认；`SEQUENTIAL` 强制屏障。声明式工具可用 `@Tool(concurrency = AgentTool.ToolConcurrency.PARALLEL)`。
 * **可见性（`AgentTool.Exposure`）**：
   * `DIRECT`（默认）：对模型声明且允许工具内部通过 `ctx.callTool(name, args)` 嵌套调用。
   * `MODEL_ONLY`：仅对模型声明，禁止嵌套调用。
@@ -316,25 +317,25 @@ AgentResponse response = agent.stream("分析当前架构")
 CompletableFuture<AgentResponse> future = agent.stream("后台任务").completeAsync();
 ```
 
-> **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行/提前派发的工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。Spring Boot 4 的 `ji.agent.executor-mode` 默认 `auto`，仅当 `spring.threads.virtual.enabled=true` 时使用 Boot 的 `applicationTaskExecutor`；未开虚拟线程但依赖 `TaskDecorator` 传播上下文的应用应显式设 `executor-mode: spring`（AUTO 刻意不回退到任意有界 Executor）。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
+> **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。Spring Boot 4 的 `ji.agent.executor-mode` 默认 `auto`，仅当 `spring.threads.virtual.enabled=true` 时使用 Boot 的 `applicationTaskExecutor`；未开虚拟线程但依赖 `TaskDecorator` 传播上下文的应用应显式设 `executor-mode: spring`（AUTO 刻意不回退到任意有界 Executor）。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
 
-### 5.2 运行护栏、流式提前派发、`ToolSearch` 与内核指标
+### 5.2 运行护栏、`ToolSearch` 与内核指标
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 默认值；本地受信且 ExecutionPolicy.eagerEligible 的 .readOnly() 幂等工具在流式块闭合时自动提前派发
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 默认值；destructive 工具仍形成串行屏障
         .plugin(ToolSearch.of(manyMcpTools))                 // 将海量工具标为 DEFERRED，仅暴露固定 search_tools/invoke_tool（保 KV-Cache）
         .maxTurns(20)                                        // 0 表示不限制
         .runTimeout(Duration.ofSeconds(60))                  // 单次运行总超时
         .maxTotalTokens(100_000)                             // 单次运行累计 Token 上限，超限抛 BUDGET_EXCEEDED
         .onEvent(event -> {
-            // 全局容错事件监听器（覆盖 AgentStart/TurnStart/MessageStart/MessageUpdate/
+            // 全局容错事件监听器（覆盖 AgentStart/TurnStart/MessageStart/MessageUpdate（仅增量）/
             // MessageEnd/ToolExecutionStart/ToolExecutionProgress/ToolExecutionEnd/TurnEnd/AgentEnd/AgentFailed）
         })
         .build();
 
 AgentResponse res = agent.run("排查故障原因");
-AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits
+AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors
 double cacheHitRate = res.cacheHitRate();
 
 // 从共享单例 Agent 无副作用派生变体
@@ -343,7 +344,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 > **内核级性能与准确率保障**：
 > * `JsonCodec` 默认强制按字典序规范化序列化所有 Map 键，彻底避免三家协议、`loopGuard` 与 VCR 指纹的隐式缓存击穿；OpenAI Responses 将系统提示词前置为 `developer` 消息吃满前缀缓存；`AnthropicProtocol` 默认启用顶层自动 `cache_control`（可通过 `extraBody` 覆盖为 `ttl: "1h"` 等任意扩展参数）。
-> * `ToolExecutionMode.PARALLEL` 下，本地注册且执行策略允许提前派发（`ExecutionPolicy.eagerEligible` 为真，本地 `.readOnly()` + `idempotent = true` 默认推导为真；远程 MCP 工具默认除外，除非按 §8.2 显式 opt-in 信任）的工具，会在全部 4 种流式协议（OpenAI Chat Completions / Responses / Anthropic / Gemini）的 `ToolCallEnd` 闭合瞬间经配置的执行器（默认虚拟线程）提前起跑并施加写后读（RAW）屏障；包含 `.sequential()` 工具的混合批次采用分段屏障调度，不再整批退化为串行。
+> * `ToolExecutionMode.PARALLEL` 下，非 destructive 工具通过配置的执行器（默认虚拟线程）并发执行；destructive 或显式 `.sequential()` 工具形成写后读（RAW）屏障。确认安全时可用 `ToolConcurrency.PARALLEL` 显式覆盖 destructive 默认。混合批次采用分段屏障调度，不再整批退化为串行。
 > * `ToolSearch` 内置零依赖驼峰/蛇形分词 + CJK 二元 Bigram 与 BM25 IDF 打分，并支持通过 `ToolSearch.Builder.retriever(...)` 插拔自定义检索器。
 > * `Schema.validateToolArguments` 校验前自动执行无损标量强转（`"42"` → `42L`、`"3.5"` → `3.5`、`"true"` → `true`），未知工具调用按编辑距离自动提示最接近工具名（`Did you mean: "..."?`）。
 > * `grep` 与 `Schema` 的 pattern 校验统一经 `BoundedRegex` 执行：pattern 长度上限 2,048 字符、逐行 250ms deadline，灾难性回溯会快速失败（工具错误/校验超时）而非钉住线程；任何来自不可信输入的正则都应做同样处理。
@@ -355,7 +356,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 ### 6.1 四阶段栈式拦截器（`AgentInterceptor` 与 `Interceptors`）
 
-执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，`AgentInterceptor` 保持纯粹的四阶段 SPI 与函数式适配器，所有开箱即用的生产运行时中间件统一收口在 `Interceptors` 中。每个拦截器通过 `stages()` 声明参与的阶段（默认保守声明全四阶段）；`aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` 工厂则只声明各自对应的单一阶段。自定义拦截器只有显式覆写 `stages()` 且不包含 `TOOL` 阶段时，流式提前派发（eager）才保持启用。
+执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，`AgentInterceptor` 保持纯粹的四阶段 SPI 与函数式适配器，所有开箱即用的生产运行时中间件统一收口在 `Interceptors` 中；`aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` 工厂与默认钩子即完整拦截器契约。
 
 ```java
 // 1) 动静上下文物理隔离：仅在当次模型调用尾部挂载易变状态，不改 systemPrompt（保 KV-Cache）且不写入历史
@@ -554,7 +555,7 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
-MCP 服务端上报的 `ToolAnnotations` 属于不可信提示：默认所有发现的 MCP 工具都获得 `AgentTool.ExecutionPolicy.CONSERVATIVE`，远程自称的 `readOnly`/`idempotent` 不会单独触发提前派发、结果缓存或守卫豁免。仅对完全可信的服务端才通过 `McpPlugin.withTrustAnnotations(true)`（Spring 属性 `ji.mcp.trust-annotations: true`）按上报注解推导执行策略，或用 `McpPlugin.withExecutionPolicy(...)` 做逐工具精细控制。
+MCP 服务端上报的 `ToolAnnotations` 属于不可信提示：默认所有发现的 MCP 工具都获得 `AgentTool.Annotations.UNTRUSTED`（`readOnly=false`、`destructive=true`、`idempotent=false`、`openWorld=true`），远程声明无法绕过审批、结果缓存、守卫豁免或串行调度。仅对完全可信的服务端才通过 `McpPlugin.withTrustAnnotations(true)`（Spring 属性 `ji.mcp.trust-annotations: true`）透传上报注解，或用 `McpPlugin.withAnnotationsMapper(...)` 做逐工具控制。
 
 ### 8.3 Agent Client Protocol（ACP v1）服务端 (`ji-acp`)
 
@@ -606,7 +607,7 @@ Eval.Report report = Eval.suite("support-eval")
 
 ## 9. Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)
 
-引入 `ji-spring-boot-starter` 后，Spring Boot 4 自动加载 `JiAutoConfiguration`，并内置 `META-INF/spring-configuration-metadata.json` 提供 IDE 配置补全。
+引入 `ji-spring-boot-starter` 后，Spring Boot 4 自动加载四个有序自动配置——`JiModelsAutoConfiguration`、`JiWorkspaceAutoConfiguration`、`JiMcpAutoConfiguration`、`JiAutoConfiguration`——并内置 `META-INF/spring-configuration-metadata.json` 提供 IDE 配置补全。缺失可选依赖时由 `JiFailureAnalyzer` 输出 Spring Boot 标准的 `APPLICATION FAILED TO START` 诊断卡片。
 
 ### 9.1 完整 `application.yml` 配置参考
 
@@ -747,7 +748,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
         //   首字延迟 TTFT：  m.firstTokenMs()
         //   模型累计耗时：   m.modelDurationMs()
         //   工具累计耗时：   m.toolDurationMs()
-        //   工具调用与命中： m.toolCalls()、m.toolErrors()、m.eagerToolHits()
+        //   工具调用与错误： m.toolCalls()、m.toolErrors()
         //   Token 与缓存：   res.usage().input()、res.usage().output()、res.cacheHitRate()
         //   结束原因：       res.stopReason()
         return res;

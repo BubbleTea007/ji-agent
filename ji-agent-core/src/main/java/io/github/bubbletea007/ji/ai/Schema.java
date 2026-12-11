@@ -183,7 +183,7 @@ public final class Schema {
     }
 
     /** Adds a reflected record component or method parameter onto {@code builder}. */
-    public static void addProperty(
+    static void addProperty(
             ObjectBuilder builder, String name, Class<?> rawType, Type genericType, AnnotatedElement element) {
         addProperty(builder, name, rawType, genericType, element, new HashSet<>());
     }
@@ -202,7 +202,7 @@ public final class Schema {
         else builder.required(name, propSchema);
     }
 
-    public static Type unwrapOptional(Type t) {
+    static Type unwrapOptional(Type t) {
         return (t instanceof ParameterizedType pt
                         && Optional.class.equals(pt.getRawType())
                         && pt.getActualTypeArguments().length == 1)
@@ -230,6 +230,12 @@ public final class Schema {
             if (v == null) extra.remove(k);
             else extra.put(k, v);
             return this;
+        }
+
+        public ObjectBuilder property(String name, Type genericType, String description, boolean nullable) {
+            Schema schema = derive(
+                    unwrapOptional(Objects.requireNonNull(genericType, "genericType")), description, new HashSet<>());
+            return nullable ? optional(name, schema) : required(name, schema);
         }
 
         public ObjectBuilder required(String name, Schema schema) {

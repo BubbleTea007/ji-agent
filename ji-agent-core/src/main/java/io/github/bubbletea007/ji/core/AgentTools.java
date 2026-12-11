@@ -4,6 +4,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -130,7 +131,9 @@ public final class AgentTools {
             if (implParam.getType() != AgentTool.Context.class) {
                 String paramName = resolveParameterName(meta, metaParam, implParam);
                 paramNames[i] = paramName;
-                Schema.addProperty(sb, paramName, implParam.getType(), implParam.getParameterizedType(), metaParam);
+                Description pd = metaParam.getAnnotation(Description.class);
+                boolean nullable = implParam.getType() == Optional.class || isNullable(metaParam);
+                sb.property(paramName, implParam.getParameterizedType(), pd == null ? null : pd.value(), nullable);
             }
         }
         AgentTool.Metadata metadata = new AgentTool.Metadata(
@@ -148,9 +151,11 @@ public final class AgentTools {
                         Object raw = input.get(paramNames[i]);
                         Type gt = implParam.getParameterizedType();
                         if (implParam.getType() == Optional.class) {
-                            args[i] = raw == null
-                                    ? Optional.empty()
-                                    : Optional.ofNullable(JsonCodec.convert(raw, Schema.unwrapOptional(gt)));
+                            Type inner = (gt instanceof ParameterizedType pt && pt.getActualTypeArguments().length == 1)
+                                    ? pt.getActualTypeArguments()[0]
+                                    : Object.class;
+                            args[i] =
+                                    raw == null ? Optional.empty() : Optional.ofNullable(JsonCodec.convert(raw, inner));
                         } else {
                             args[i] = raw == null ? null : JsonCodec.convert(raw, gt);
                         }
@@ -169,7 +174,17 @@ public final class AgentTools {
                     return ToolResult.structured(ret);
                 })
                 .withMetadata(metadata);
-        return ann.sequential() ? tool.sequential() : tool;
+        return switch (ann.concurrency()) {
+            case AUTO -> tool;
+            case PARALLEL -> tool.withConcurrency(AgentTool.ToolConcurrency.PARALLEL);
+            case SEQUENTIAL -> tool.withConcurrency(AgentTool.ToolConcurrency.SEQUENTIAL);
+        };
+    }
+
+    private static boolean isNullable(Parameter parameter) {
+        return parameter != null
+                && Arrays.stream(parameter.getAnnotations())
+                        .anyMatch(a -> "Nullable".equals(a.annotationType().getSimpleName()));
     }
 
     private static String resolveParameterName(Method meta, Parameter metaParam, Parameter implParam) {

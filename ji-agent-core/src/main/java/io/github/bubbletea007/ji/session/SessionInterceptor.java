@@ -54,24 +54,9 @@ public interface SessionInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof CompactCall other)) return false;
-            return Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(request, other.request)
-                    && Objects.equals(compaction, other.compaction)
-                    && Objects.equals(branchEntries, other.branchEntries);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId, request, compaction, branchEntries);
-        }
-
-        @Override
         public String toString() {
-            return "CompactCall[sessionId=" + sessionId + ", request=" + request + ", compaction=" + compaction
-                    + ", branchEntries=" + branchEntries + "]";
+            return "CompactCall[sessionId=" + sessionId + ", reason=" + request.reason() + ", branchEntries="
+                    + branchEntries.size() + "]";
         }
     }
 
@@ -142,28 +127,9 @@ public interface SessionInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof NavigateCall other)) return false;
-            return Objects.equals(session, other.session)
-                    && Objects.equals(oldLeafId, other.oldLeafId)
-                    && Objects.equals(targetEntryId, other.targetEntryId)
-                    && Objects.equals(summary, other.summary)
-                    && Objects.equals(usage, other.usage)
-                    && Objects.equals(details, other.details)
-                    && Objects.equals(label, other.label);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(session, oldLeafId, targetEntryId, summary, usage, details, label);
-        }
-
-        @Override
         public String toString() {
-            return "NavigateCall[session=" + session + ", oldLeafId=" + oldLeafId + ", targetEntryId="
-                    + targetEntryId + ", summary=" + summary + ", usage=" + usage + ", details=" + details
-                    + ", label=" + label + "]";
+            return "NavigateCall[oldLeafId=" + oldLeafId + ", targetEntryId=" + targetEntryId + ", label=" + label
+                    + "]";
         }
     }
 
@@ -191,23 +157,8 @@ public interface SessionInterceptor {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof ForkCall other)) return false;
-            return Objects.equals(source, other.source)
-                    && Objects.equals(fromEntryId, other.fromEntryId)
-                    && Objects.equals(targetSessionId, other.targetSessionId);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(source, fromEntryId, targetSessionId);
-        }
-
-        @Override
         public String toString() {
-            return "ForkCall[source=" + source + ", fromEntryId=" + fromEntryId + ", targetSessionId=" + targetSessionId
-                    + "]";
+            return "ForkCall[fromEntryId=" + fromEntryId + ", targetSessionId=" + targetSessionId + "]";
         }
     }
 
@@ -220,16 +171,6 @@ public interface SessionInterceptor {
 
         public String sessionId() {
             return sessionId;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            return this == o || (o instanceof ResetCall other && Objects.equals(sessionId, other.sessionId));
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(sessionId);
         }
 
         @Override

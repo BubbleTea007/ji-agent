@@ -3,7 +3,6 @@ package io.github.bubbletea007.ji.core;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,6 +21,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Chain;
@@ -37,7 +37,7 @@ import io.github.bubbletea007.ji.ai.StopReason;
  * safety guardrails, caching, budget soft-landing, verification, and model routing.
  *
  * <p>All per-run stateful interceptors store their state inside {@link RunContext} rather than
- * {@link ThreadLocal}, making them safe across virtual-thread parallel tool batches and eager
+ * {@link ThreadLocal}, making them safe across virtual-thread parallel tool batches and
  * tool dispatch.
  */
 public final class Interceptors {
@@ -109,18 +109,26 @@ public final class Interceptors {
 
     /**
      * Runs an asynchronous {@link InputGuard} in parallel with model inference, blocking tools
-     * without {@link AgentTool.ExecutionPolicy#parallelGuardExempt()} until the guard clears and
-     * aborting the run with {@link JiException.Code#GUARDRAIL} on violation.
+     * except read-only tools until the guard clears, and aborting the run with
+     * {@link JiException.Code#GUARDRAIL} on violation.
      */
     public static AgentInterceptor parallelGuard(InputGuard guard) {
+        return parallelGuard(
+                guard,
+                call -> call.tool() != null
+                        && call.tool().metadata().annotations().readOnly());
+    }
+
+    /**
+     * Runs an asynchronous {@link InputGuard} in parallel with model inference, blocking tools
+     * that do not match {@code exempt} until the guard clears, and aborting the run with
+     * {@link JiException.Code#GUARDRAIL} on violation.
+     */
+    public static AgentInterceptor parallelGuard(InputGuard guard, Predicate<AgentInterceptor.ToolCall> exempt) {
         Objects.requireNonNull(guard, "guard");
+        Objects.requireNonNull(exempt, "exempt");
         RunContext.Key<CompletableFuture<String>> key = RunContext.Key.of("ji.parallelGuard");
         return new AgentInterceptor() {
-            @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.RUN, Stage.TOOL);
-            }
-
             @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
                 CompletableFuture<String> verdict = new CompletableFuture<>();
@@ -184,9 +192,8 @@ public final class Interceptors {
             public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
                 CompletableFuture<String> verdict = call.context().get(key);
                 if (verdict != null) {
-                    boolean exempt = call.tool() != null
-                            && call.tool().metadata().executionPolicy().parallelGuardExempt();
-                    if (!exempt) {
+                    boolean isExempt = exempt.test(call);
+                    if (!isExempt) {
                         throwIfTripped(awaitVerdict(verdict, call.cancellation()));
                     } else if (verdict.isDone()) {
                         throwIfTripped(verdict.getNow(null));
@@ -260,7 +267,22 @@ public final class Interceptors {
      * (non-{@code readOnly}) tool runs.
      */
     public static AgentInterceptor cacheReadOnlyTools(Duration ttl, int maxEntries) {
+        return cacheReadOnlyTools(
+                ttl,
+                maxEntries,
+                call -> call.tool() != null
+                        && call.tool().metadata().annotations().readOnly());
+    }
+
+    /**
+     * Caches successful results of tools matching {@code cacheable} per session with bounded LRU
+     * eviction and TTL expiration, automatically invalidating that session's cache whenever any
+     * non-cacheable tool runs.
+     */
+    public static AgentInterceptor cacheReadOnlyTools(
+            Duration ttl, int maxEntries, Predicate<AgentInterceptor.ToolCall> cacheable) {
         Objects.requireNonNull(ttl, "ttl");
+        Objects.requireNonNull(cacheable, "cacheable");
         if (ttl.isZero() || ttl.isNegative()) throw new IllegalArgumentException("ttl must be positive");
         if (maxEntries < 1) throw new IllegalArgumentException("maxEntries must be >= 1");
         record CachedEntry(ToolResult result, long expiresAtNanos) {}
@@ -279,9 +301,8 @@ public final class Interceptors {
             String scope = call.sessionId() != null
                     ? call.sessionId()
                     : "ephemeral:" + System.identityHashCode(call.context());
-            boolean cacheable = call.tool() != null
-                    && call.tool().metadata().executionPolicy().cacheable();
-            if (!cacheable) {
+            boolean isCacheable = cacheable.test(call);
+            if (!isCacheable) {
                 lock.lock();
                 try {
                     Iterator<Map.Entry<CacheKey, CachedEntry>> it =
@@ -367,11 +388,6 @@ public final class Interceptors {
         RunContext.Key<Instant> startKey = RunContext.Key.of("ji.softLanding.start");
         return new AgentInterceptor() {
             @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.RUN, Stage.MODEL);
-            }
-
-            @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
                 call.context().set(startKey, Instant.now());
                 return next.proceed(call);
@@ -407,11 +423,6 @@ public final class Interceptors {
         record State(AtomicInteger consecutiveErrors, AtomicBoolean escalated) {}
         RunContext.Key<State> key = RunContext.Key.of("ji.escalateModel");
         return new AgentInterceptor() {
-            @Override
-            public EnumSet<Stage> stages() {
-                return EnumSet.of(Stage.TURN, Stage.MODEL);
-            }
-
             @Override
             public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
                 State state =

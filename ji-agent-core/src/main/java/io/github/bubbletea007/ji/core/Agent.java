@@ -145,7 +145,7 @@ public final class Agent implements AgentRunner {
         return maxTotalTokens;
     }
 
-    /** Returns the executor used for async runs, parallel/eager tool batches, and parallel input guards. */
+    /** Returns the executor used for async runs, parallel tool batches, and parallel input guards. */
     public Executor executor() {
         return executor;
     }
@@ -248,43 +248,6 @@ public final class Agent implements AgentRunner {
         if (errorHandler != NOOP_ERROR_HANDLER) b.onError(errorHandler);
         if (events != AgentEvent.Listener.NONE) b.onEvent(events);
         return b;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (!(o instanceof Agent other)) return false;
-        return maxTurns == other.maxTurns
-                && maxHandoffs == other.maxHandoffs
-                && maxTotalTokens == other.maxTotalTokens
-                && Objects.equals(model, other.model)
-                && Objects.equals(systemPrompt, other.systemPrompt)
-                && Objects.equals(tools, other.tools)
-                && Objects.equals(interceptors, other.interceptors)
-                && Objects.equals(events, other.events)
-                && Objects.equals(options, other.options)
-                && toolExecutionMode == other.toolExecutionMode
-                && Objects.equals(runTimeout, other.runTimeout)
-                && Objects.equals(executor, other.executor)
-                && Objects.equals(errorHandler, other.errorHandler);
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(
-                model,
-                systemPrompt,
-                tools,
-                interceptors,
-                events,
-                options,
-                toolExecutionMode,
-                maxTurns,
-                maxHandoffs,
-                runTimeout,
-                maxTotalTokens,
-                executor,
-                errorHandler);
     }
 
     @Override
@@ -427,7 +390,7 @@ public final class Agent implements AgentRunner {
 
         /**
          * Injects the {@link Executor} used for {@link AgentStream#completeAsync()}, parallel and
-         * eager tool execution, and parallel input guards (defaults to virtual-thread per task).
+         * parallel tool execution, and parallel input guards (defaults to virtual-thread per task).
          * Supplying a context-propagating {@code TaskExecutor} preserves MDC, SecurityContext, and
          * tracing context across worker threads.
          */

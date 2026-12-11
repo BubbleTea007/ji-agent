@@ -1,1 +1,4 @@
+io.github.bubbletea007.ji.spring.JiModelsAutoConfiguration
+io.github.bubbletea007.ji.spring.JiWorkspaceAutoConfiguration
+io.github.bubbletea007.ji.spring.JiMcpAutoConfiguration
 io.github.bubbletea007.ji.spring.JiAutoConfiguration

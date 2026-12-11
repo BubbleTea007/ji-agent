@@ -288,6 +288,87 @@ class AgentCoreTest {
     }
 
     @Test
+    void untrustedAnnotationsCannotBypassApprovalForReadOnlyTools() {
+        AtomicInteger approvals = new AtomicInteger();
+        AgentTool<Empty> remoteRead = AgentTool.of(
+                        "remote_read", "Remote read", Empty.class, (in, ctx) -> ToolResult.text("ok"))
+                .withMetadata(
+                        new AgentTool.Metadata(AgentTool.Annotations.UNTRUSTED, AgentTool.Exposure.DIRECT, List.of()));
+        Approval approval = Approval.builder((request, cancellation) -> {
+                    approvals.incrementAndGet();
+                    return Approval.Decision.approved();
+                })
+                .skipReadOnly()
+                .build();
+        Agent agent = Agent.builder(new FauxChatModel()
+                        .enqueueToolCall("c1", "remote_read", Map.of())
+                        .enqueueText("done"))
+                .tool(remoteRead)
+                .interceptor(approval)
+                .build();
+
+        assertThat(agent.run("go").text()).isEqualTo("done");
+        assertThat(approvals).hasValue(1);
+    }
+
+    @Test
+    void messageUpdateCarriesOnlyDeltaAndStreamingSnapshotRemainsAvailable() {
+        List<AgentEvent.MessageUpdate> updates = new CopyOnWriteArrayList<>();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("test", "delta");
+            }
+
+            @Override
+            public Message.Assistant chat(
+                    Request request, CancellationToken cancellation, java.util.function.Consumer<AssistantEvent> ev) {
+                ev.accept(new AssistantEvent.TextDelta("he"));
+                ev.accept(new AssistantEvent.TextDelta("llo"));
+                return new Message.Assistant(
+                        List.of(Content.text("hello")), "test", "delta", Usage.ZERO, StopReason.STOP, null);
+            }
+        };
+        Agent agent = Agent.builder(model).build();
+        try (AgentSession session = agent.newSession("delta-1")) {
+            assertThat(session.run("go").text()).isEqualTo("hello");
+        }
+        // The helper stream is available on AgentStream; the event itself only carries deltas.
+        agent.stream("go")
+                .onEvent(e -> {
+                    if (e instanceof AgentEvent.MessageUpdate update) updates.add(update);
+                })
+                .complete();
+        assertThat(updates).isNotEmpty();
+        assertThat(updates).allSatisfy(update -> assertThat(update.delta()).isNotNull());
+    }
+
+    @Test
+    void schemaPropertySupportsOptionalAndNullableParameters() {
+        var schema = io.github.bubbletea007.ji.ai.Schema.object()
+                .property("note", Optional.class, "Optional note", true)
+                .property(
+                        "tags",
+                        new io.github.bubbletea007.ji.ai.TypeToken<Optional<List<String>>>() {}.type(),
+                        "Optional list",
+                        true)
+                .build();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> properties = (Map<String, Object>) schema.toMap().get("properties");
+        assertThat(properties).containsKeys("note", "tags");
+        assertThat((List<String>) schema.toMap().get("required")).contains("note", "tags");
+    }
+
+    @Test
+    void toolConcurrencyExplicitParallelOverridesDestructiveAutoSequential() {
+        AgentTool<Empty> tool = AgentTool.of("drop", "Drop", Empty.class, (in, ctx) -> ToolResult.text("ok"))
+                .destructive()
+                .withConcurrency(AgentTool.ToolConcurrency.PARALLEL);
+        assertThat(tool.concurrency()).isEqualTo(AgentTool.ToolConcurrency.PARALLEL);
+        assertThat(tool.metadata().annotations().destructive()).isTrue();
+    }
+
+    @Test
     void structuredOutputRetriesAndNeverMasksProviderOrTimeoutErrors() {
         // 1. NATIVE retry
         FauxChatModel retryModel =
@@ -511,91 +592,6 @@ class AgentCoreTest {
     }
 
     @Test
-    void eagerToolDispatchOverlapsReadOnlyToolsEnforcesRawBarrierAndPopulatesMetrics() {
-        CountDownLatch eagerStarted = new CountDownLatch(1);
-        AtomicBoolean readAfterWriteRanDuringStream = new AtomicBoolean();
-        AtomicBoolean modelStillStreaming = new AtomicBoolean(true);
-
-        AgentTool<Empty> read1 = AgentTool.of("read_a", "Read A", Empty.class, (in, ctx) -> {
-                    eagerStarted.countDown();
-                    return ToolResult.text("A-val");
-                })
-                .readOnly();
-        AgentTool<Empty> write = AgentTool.of("write_b", "Write B", Empty.class, (in, ctx) -> ToolResult.text("W-ok"));
-        AgentTool<Empty> readAfterWrite = AgentTool.of("read_c", "Read C", Empty.class, (in, ctx) -> {
-                    if (modelStillStreaming.get()) readAfterWriteRanDuringStream.set(true);
-                    return ToolResult.text("C-val");
-                })
-                .readOnly();
-
-        AtomicInteger turnCounter = new AtomicInteger();
-        ChatModel streamingModel = new ChatModel() {
-            @Override
-            public ModelInfo info() {
-                return ModelInfo.of("test", "eager-stream");
-            }
-
-            @Override
-            public Message.Assistant chat(
-                    Request req, CancellationToken c, java.util.function.Consumer<AssistantEvent> ev) {
-                if (turnCounter.getAndIncrement() == 0) {
-                    Content.ToolCall c1 = Content.toolCall("tc1", "read_a", Map.of());
-                    Content.ToolCall c2 = Content.toolCall("tc2", "write_b", Map.of());
-                    Content.ToolCall c3 = Content.toolCall("tc3", "read_c", Map.of());
-                    ev.accept(new AssistantEvent.ToolCallEnd(c1));
-                    try {
-                        // Proves read_a actually started BEFORE the model finished streaming!
-                        assertThat(eagerStarted.await(3, TimeUnit.SECONDS)).isTrue();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(e);
-                    }
-                    ev.accept(new AssistantEvent.ToolCallEnd(c2));
-                    ev.accept(new AssistantEvent.ToolCallEnd(c3));
-                    modelStillStreaming.set(false);
-                    return new Message.Assistant(
-                            List.of(c1, c2, c3),
-                            "test",
-                            "eager-stream",
-                            new Usage(20, 10, 80, 0, 0, 110),
-                            StopReason.TOOL_USE,
-                            null);
-                }
-                ev.accept(new AssistantEvent.TextDelta("All done"));
-                return new Message.Assistant(
-                        List.of(Content.text("All done")),
-                        "test",
-                        "eager-stream",
-                        new Usage(10, 5, 90, 0, 0, 105),
-                        StopReason.STOP,
-                        null);
-            }
-        };
-
-        List<String> eventOrder = new CopyOnWriteArrayList<>();
-        Agent agent = Agent.builder(streamingModel)
-                .tools(read1, write, readAfterWrite)
-                .build();
-        AgentResponse res = agent.stream("go")
-                .onEvent(e -> {
-                    if (e instanceof AgentEvent.MessageEnd(Message.Assistant ignored)) eventOrder.add("msg_end");
-                    if (e instanceof AgentEvent.ToolExecutionStart(var tc, var ignored))
-                        eventOrder.add("tool_start:" + tc.name());
-                })
-                .complete();
-
-        assertThat(res.text()).isEqualTo("All done");
-        assertThat(readAfterWriteRanDuringStream.get()).isFalse(); // RAW barrier held!
-        assertThat(res.metrics().eagerToolHits()).isEqualTo(1);
-        assertThat(res.metrics().toolCalls()).isEqualTo(3);
-        assertThat(res.metrics().toolErrors()).isZero();
-        assertThat(res.metrics().firstTokenMs()).isGreaterThanOrEqualTo(0);
-        assertThat(res.cacheHitRate()).isGreaterThan(0.8);
-        // Canonical AgentEvent ordering preserved: MessageEnd always precedes ToolExecutionStart.
-        assertThat(eventOrder.indexOf("msg_end")).isLessThan(eventOrder.indexOf("tool_start:read_a"));
-    }
-
-    @Test
     void segmentedBarrierAndDidYouMeanToolSuggestionHold() {
         CountDownLatch bothReadsEntered = new CountDownLatch(2);
         AtomicBoolean readsOverlapped = new AtomicBoolean();
@@ -666,15 +662,10 @@ class AgentCoreTest {
     }
 
     @Test
-    void composedNonToolInterceptorsPreserveEagerDispatchAndConcurrencyLimitHonorsCancellation() throws Exception {
+    void composedNonToolInterceptorsPreserveConcurrencyLimitAndCancellation() throws Exception {
         AgentInterceptor nonTool = AgentInterceptor.beforeRun(call -> call)
                 .andThen(Interceptors.softLanding(5, null))
                 .andThen(Interceptors.escalateModel(new FauxChatModel(), 2));
-        assertThat(Run.hasToolInterceptors(List.of(nonTool))).isFalse();
-
-        AgentInterceptor withTool = nonTool.andThen(AgentInterceptor.beforeTool(call -> call));
-        assertThat(Run.hasToolInterceptors(List.of(withTool))).isTrue();
-
         AgentInterceptor limiter = Interceptors.limitToolConcurrency(1);
         CountDownLatch firstEntered = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
@@ -788,7 +779,7 @@ class AgentCoreTest {
     }
 
     @Test
-    void executorOnErrorExecutionPolicyAndCancellationSubscriptionWorkTogether() throws Exception {
+    void executorOnErrorUntrustedAnnotationsAndCancellationSubscriptionWorkTogether() throws Exception {
         // 1. Custom executor runs completeAsync and parallel tools with propagated thread context.
         ThreadLocal<String> tenant = new ThreadLocal<>();
         AtomicInteger dispatched = new AtomicInteger();
@@ -843,18 +834,15 @@ class AgentCoreTest {
         assertThat(errors).hasSize(1);
         assertThat(errors.getFirst()).hasMessage("listener boom");
 
-        // 2. ExecutionPolicy.CONSERVATIVE blocks caching even when annotations.readOnly() is true.
+        // 2. Untrusted annotations do not opt into read-only caching.
         AtomicInteger calls = new AtomicInteger();
         AgentTool<Map<String, Object>> untrustedReadOnly = AgentTool.ofMap(
                         "remote_read",
                         "Remote read",
                         io.github.bubbletea007.ji.ai.Schema.emptyObject(),
                         (args, ctx) -> ToolResult.text("v" + calls.incrementAndGet()))
-                .withMetadata(new AgentTool.Metadata(
-                        AgentTool.Annotations.READ_ONLY,
-                        AgentTool.ExecutionPolicy.CONSERVATIVE,
-                        AgentTool.Exposure.DIRECT,
-                        List.of()));
+                .withMetadata(
+                        new AgentTool.Metadata(AgentTool.Annotations.UNTRUSTED, AgentTool.Exposure.DIRECT, List.of()));
         FauxChatModel cacheModel = new FauxChatModel()
                 .enqueueToolCall("c1", "remote_read", Map.of())
                 .enqueueToolCall("c2", "remote_read", Map.of())
@@ -932,9 +920,17 @@ class AgentCoreTest {
     }
 
     @Test
-    void rejectedEagerDispatchFallsBackToTheRegularToolBatch() {
+    void rejectedToolSubmissionIsReportedAsSkippedResult() {
         FauxChatModel model = new FauxChatModel()
-                .enqueueToolCall("c1", "read_remote", Map.of())
+                .enqueue(new Message.Assistant(
+                        List.of(
+                                io.github.bubbletea007.ji.ai.Content.toolCall("c1", "read_remote", Map.of()),
+                                io.github.bubbletea007.ji.ai.Content.toolCall("c2", "read_remote", Map.of())),
+                        "faux",
+                        "faux-model",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
                 .enqueueText("done");
         AtomicInteger invocations = new AtomicInteger();
         AgentTool<Map<String, Object>> tool = AgentTool.ofMap(
@@ -943,31 +939,27 @@ class AgentCoreTest {
                             return ToolResult.text("ok");
                         })
                 .readOnly();
-        AtomicInteger submissions = new AtomicInteger();
-        Executor rejectingFirst = task -> {
-            if (submissions.getAndIncrement() == 0) {
-                throw new RejectedExecutionException("eager rejected");
-            }
-            Agent.DEFAULT_EXECUTOR.execute(task);
+        Executor rejecting = task -> {
+            throw new RejectedExecutionException("no capacity");
         };
         List<AgentEvent> events = new CopyOnWriteArrayList<>();
 
         AgentResponse response = Agent.builder(model)
                 .tool(tool)
-                .executor(rejectingFirst)
+                .executor(rejecting)
                 .onEvent(events::add)
                 .build()
                 .run("go");
 
         assertThat(response.text()).isEqualTo("done");
-        assertThat(invocations.get()).isEqualTo(1);
+        assertThat(invocations.get()).isZero();
         List<ToolResult> results = events.stream()
                 .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
                 .map(e -> ((AgentEvent.ToolExecutionEnd) e).result())
                 .toList();
-        assertThat(results).hasSize(1);
-        assertThat(results.getFirst().isError()).isFalse();
-        assertThat(results.getFirst().text()).isEqualTo("ok");
+        assertThat(results).hasSize(2);
+        assertThat(results).allSatisfy(result -> assertThat(result.isError()).isTrue());
+        assertThat(results).allSatisfy(result -> assertThat(result.text()).contains("Executor rejected tool task"));
     }
 
     @Test

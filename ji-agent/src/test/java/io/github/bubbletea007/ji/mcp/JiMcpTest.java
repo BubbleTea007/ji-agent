@@ -67,7 +67,7 @@ class JiMcpTest {
             }
         };
 
-        McpPlugin plugin = McpPlugin.of(true, fakeConn).withMaxOutputChars(100);
+        McpPlugin plugin = McpPlugin.of(true, fakeConn).withMaxOutputChars(100).withTrustAnnotations(true);
         ModelInfo info = new ModelInfo("stub", "stub-1", 128_000, false);
         Queue<Message.Assistant> replies = new ArrayDeque<>(List.of(
                 new Message.Assistant(
@@ -264,7 +264,7 @@ class JiMcpTest {
         McpConnection.ToolDef nullAnn = new McpConnection.ToolDef("write_item", "Write", Schema.emptyObject(), null);
         assertThat(nullAnn.annotations()).isEqualTo(McpConnection.ToolDef.DEFAULT_ANNOTATIONS);
 
-        // Remote MCP tools default to ExecutionPolicy.CONSERVATIVE even when claiming readOnly=true
+        // Remote MCP tools default to UNTRUSTED annotations even when claiming readOnly=true
         McpConnection fakeConn = new McpConnection() {
             @Override
             public String serverName() {
@@ -286,15 +286,16 @@ class JiMcpTest {
         };
         AgentTool<?> conservative =
                 McpPlugin.of(false, fakeConn).discoverTools().getFirst();
-        assertThat(conservative.metadata().annotations().readOnly()).isTrue();
-        assertThat(conservative.metadata().executionPolicy()).isEqualTo(AgentTool.ExecutionPolicy.CONSERVATIVE);
+        assertThat(conservative.metadata().annotations()).isEqualTo(AgentTool.Annotations.UNTRUSTED);
+        assertThat(conservative.metadata().annotations().readOnly()).isFalse();
+        assertThat(conservative.metadata().annotations().destructive()).isTrue();
 
         AgentTool<?> trusted = McpPlugin.of(false, fakeConn)
                 .withTrustAnnotations(true)
                 .discoverTools()
                 .getFirst();
-        assertThat(trusted.metadata().executionPolicy().eagerEligible()).isTrue();
-        assertThat(trusted.metadata().executionPolicy().cacheable()).isTrue();
+        assertThat(trusted.metadata().annotations().readOnly()).isTrue();
+        assertThat(trusted.metadata().annotations().idempotent()).isTrue();
 
         // ServerConfig.Http and Stdio redact secrets in toString()
         var httpCfg = new McpConnection.ServerConfig.Http(

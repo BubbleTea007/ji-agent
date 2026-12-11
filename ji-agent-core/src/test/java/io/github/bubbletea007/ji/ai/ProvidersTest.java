@@ -149,7 +149,7 @@ class ProvidersTest {
                 .withRequestBody(notContaining("foreign thinking"))
                 .withRequestBody(containing("data:image/png;base64,YWJj")));
 
-        // Verify Chat Completions seals index 0 eagerly as soon as index 1 begins streaming
+        // Verify Chat Completions seals index 0 early, as soon as index 1 begins streaming
         List<String> streamTimeline = new ArrayList<>();
         AssistantStream ccStream = new AssistantStream("deepseek-v4-pro", ev -> {
             if (ev instanceof AssistantEvent.ToolCallEnd(var tc)) streamTimeline.add("end:" + tc.name());

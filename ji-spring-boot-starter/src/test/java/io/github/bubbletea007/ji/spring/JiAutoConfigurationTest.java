@@ -38,10 +38,10 @@ import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Tool;
 import io.github.bubbletea007.ji.mcp.McpConnection;
 import io.github.bubbletea007.ji.mcp.McpPlugin;
-import io.github.bubbletea007.ji.session.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
@@ -49,8 +49,12 @@ import io.github.bubbletea007.ji.session.SessionStore;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class JiAutoConfigurationTest {
-    private final ApplicationContextRunner runner =
-            new ApplicationContextRunner().withConfiguration(AutoConfigurations.of(JiAutoConfiguration.class));
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(
+                    JiModelsAutoConfiguration.class,
+                    JiWorkspaceAutoConfiguration.class,
+                    JiMcpAutoConfiguration.class,
+                    JiAutoConfiguration.class));
 
     interface WeatherApi {
         @Tool("Get weather for a city")
@@ -129,7 +133,7 @@ class JiAutoConfigurationTest {
                 });
 
         // Verify declarative MCP server property conversion (HTTP stateless + STDIO)
-        McpConnection.ServerConfig httpCfg = JiAutoConfiguration.McpConfiguration.toServerConfig(
+        McpConnection.ServerConfig httpCfg = JiMcpAutoConfiguration.toServerConfig(
                 "docs",
                 new JiProperties.McpServerProps(
                         null,
@@ -144,7 +148,7 @@ class JiAutoConfigurationTest {
             assertThat(h.url()).isEqualTo("https://mcp.example.test");
             assertThat(h.protocol()).isEqualTo(McpConnection.Protocol.STATELESS);
         });
-        McpConnection.ServerConfig stdioCfg = JiAutoConfiguration.McpConfiguration.toServerConfig(
+        McpConnection.ServerConfig stdioCfg = JiMcpAutoConfiguration.toServerConfig(
                 "git",
                 new JiProperties.McpServerProps(
                         null,
@@ -347,6 +351,7 @@ class JiAutoConfigurationTest {
                 .withPropertyValues("ji.session.dir=./sessions")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.session.dir");
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
                 });
@@ -373,6 +378,7 @@ class JiAutoConfigurationTest {
                 .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure())
                             .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
                             .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
@@ -383,6 +389,7 @@ class JiAutoConfigurationTest {
                 .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure())
                             .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
                             .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");

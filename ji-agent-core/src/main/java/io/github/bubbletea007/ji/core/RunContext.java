@@ -6,7 +6,7 @@ import java.util.function.Supplier;
 
 /**
  * Thread-safe, per-run typed attribute bag propagated across all lifecycle stages
- * ({@code Run → Turn → Model → Tool}), parallel virtual-thread tool batches, and eager tool
+ * ({@code Run → Turn → Model → Tool}), parallel virtual-thread tool batches, and tool
  * dispatch without relying on {@link ThreadLocal}.
  */
 public final class RunContext {

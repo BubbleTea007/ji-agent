@@ -1,6 +1,5 @@
-package io.github.bubbletea007.ji.session;
+package io.github.bubbletea007.ji.core;
 
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -18,15 +17,14 @@ import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
-import io.github.bubbletea007.ji.core.AgentInterceptor;
-import io.github.bubbletea007.ji.core.Compaction;
 
 /**
  * Summarizes older conversation turns when context approaches the model's window limit or when
  * a provider reports context-length overflow (automatic compact-and-retry recovery).
  *
  * <p>Delegates lazily via {@link ModelCall#compact(Compaction.Request, java.util.function.Function)}
- * so {@link SessionInterceptor#interceptCompact} executes <em>before</em> invoking the summarizer LLM.
+ * so {@link io.github.bubbletea007.ji.session.SessionInterceptor#interceptCompact} executes
+ * <em>before</em> invoking the summarizer LLM.
  */
 public final class Compactor implements AgentInterceptor {
     public static final int DEFAULT_RESERVE_TOKENS = 16_384;
@@ -117,16 +115,12 @@ public final class Compactor implements AgentInterceptor {
     }
 
     /**
-     * Produces a {@link Compaction} record for manual compaction (e.g. {@link SessionManager#compact}),
+     * Produces a {@link Compaction} record for manual compaction (e.g.
+     * {@link io.github.bubbletea007.ji.session.SessionManager#compact}),
      * or empty when the history has nothing to summarize.
      */
     public Optional<Compaction> summarize(List<Message> messages, String customInstructions) {
         return Optional.ofNullable(buildCompaction(messages, customInstructions, null, false));
-    }
-
-    @Override
-    public EnumSet<Stage> stages() {
-        return EnumSet.of(Stage.MODEL);
     }
 
     @Override

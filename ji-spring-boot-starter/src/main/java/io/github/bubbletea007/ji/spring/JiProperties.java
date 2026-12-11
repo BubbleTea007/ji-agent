@@ -15,8 +15,8 @@ import io.github.bubbletea007.ji.ai.Models;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
+import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Handoff;
-import io.github.bubbletea007.ji.session.Compactor;
 
 /**
  * Immutable Java 21 {@code record} configuration properties for {@code ji-agent}.
@@ -58,7 +58,7 @@ public record JiProperties(
         STATELESS
     }
 
-    /** Source of the executor used by {@code Agent} for async runs and parallel/eager tool batches. */
+    /** Source of the executor used by {@code Agent} for async runs and parallel tool batches. */
     public enum ExecutorMode {
         /** Use Boot's applicationTaskExecutor only when virtual threads are enabled; otherwise core virtual threads. */
         AUTO,
@@ -198,7 +198,7 @@ public record JiProperties(
      * @param servers Named MCP servers to connect and expose as tools on the auto-configured {@link Agent}.
      * @param prefixToolNames Whether to prefix tool names with {@code <server>__}; defaults to {@code true} when multiple servers are configured.
      * @param maxOutputChars Maximum characters retained per MCP tool output (default {@code 20000}).
-     * @param trustAnnotations Explicit opt-in to trust remote MCP annotations for local execution policy (default {@code false}).
+     * @param trustAnnotations Explicit opt-in to trust remote MCP annotations for approval and scheduling decisions (default {@code false}).
      */
     public record McpProps(
             Map<String, McpServerProps> servers,

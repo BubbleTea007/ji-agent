@@ -1,10 +1,7 @@
 package io.github.bubbletea007.ji.core;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.RejectedExecutionException;
@@ -43,159 +40,17 @@ record ToolBatch(
 
     private static final int MAX_NESTING_DEPTH = 16;
 
-    record Batch(Usage usage, boolean terminated, Handoff.Transfer handoff, JiException terminalError, int eagerHits) {}
+    record Batch(Usage usage, boolean terminated, Handoff.Transfer handoff, JiException terminalError) {}
 
     record Entry(Message.ToolResult msg, ToolResult result, Usage usage, long durationMs, JiException terminalError) {}
 
     private record IndexedEntry(int index, Content.ToolCall call, Entry entry) {}
 
-    private static final class BufferedEventSink implements Consumer<AgentEvent> {
-        private final ReentrantLock lock = new ReentrantLock();
-        private final List<AgentEvent> queued = new ArrayList<>();
-        private Consumer<AgentEvent> live;
-
-        @Override
-        public void accept(AgentEvent event) {
-            Consumer<AgentEvent> target;
-            lock.lock();
-            try {
-                target = live;
-                if (target == null) {
-                    queued.add(event);
-                    return;
-                }
-            } finally {
-                lock.unlock();
-            }
-            target.accept(event);
-        }
-
-        void attach(Consumer<AgentEvent> sink) {
-            List<AgentEvent> backlog;
-            lock.lock();
-            try {
-                live = sink;
-                backlog = queued.isEmpty() ? List.of() : List.copyOf(queued);
-                queued.clear();
-            } finally {
-                lock.unlock();
-            }
-            for (AgentEvent ev : backlog) sink.accept(ev);
-        }
-    }
-
-    private record Preflight(BufferedEventSink sink, CompletableFuture<Entry> future) {
-        Entry await(Content.ToolCall call, CancellationToken cancel) {
-            try {
-                return future.get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                cancel.cancel();
-                return skippedEntry(call, "Skipped due to cancellation.", 0, null);
-            } catch (Exception e) {
-                Throwable cause = e.getCause() != null ? e.getCause() : e;
-                if (cause instanceof VirtualMachineError vme) throw vme;
-                if (cause instanceof JiException ji && isTerminal(ji)) {
-                    return skippedEntry(call, terminalReason(ji), 0, ji);
-                }
-                return skippedEntry(call, messageOf(cause), 0, null);
-            }
-        }
-    }
-
-    static final class EagerDispatcher implements AutoCloseable {
-        private final ToolBatch workerBatch;
-        private final CancellationToken eagerCancel;
-        private final String parentId;
-        private final Executor executor;
-        private final Map<String, Preflight> preflights = new ConcurrentHashMap<>();
-        private volatile boolean barrierClosed;
-
-        EagerDispatcher(
-                List<AgentInterceptor> interceptors,
-                String sessionId,
-                int turn,
-                Map<String, AgentTool<?>> declared,
-                Map<String, AgentTool<?>> callable,
-                CancellationToken parentCancel,
-                SignalBus bus,
-                RunContext runContext,
-                String parentId,
-                Executor executor) {
-            this.eagerCancel = CancellationToken.linked(parentCancel);
-            this.parentId = parentId;
-            this.executor = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
-            this.workerBatch = new ToolBatch(
-                    interceptors,
-                    sessionId,
-                    turn,
-                    declared,
-                    callable,
-                    eagerCancel,
-                    bus,
-                    runContext,
-                    AgentEvent.Listener.NONE,
-                    this.executor);
-        }
-
-        void onToolCallEnd(Content.ToolCall call) {
-            if (barrierClosed || eagerCancel.isCancelled() || call == null) return;
-            AgentTool<?> tool = workerBatch.declaredTools.get(call.name());
-            if (tool == null
-                    || tool.metadata().exposure() == AgentTool.Exposure.HIDDEN
-                    || tool.executionMode() == ToolExecutionMode.SEQUENTIAL
-                    || !tool.metadata().executionPolicy().eagerEligible()) {
-                barrierClosed = true;
-                return;
-            }
-            BufferedEventSink sink = new BufferedEventSink();
-            CompletableFuture<Entry> future = new CompletableFuture<>();
-            Preflight preflight = new Preflight(sink, future);
-            if (preflights.putIfAbsent(call.id(), preflight) != null) return;
-            try {
-                executor.execute(() -> {
-                    try {
-                        future.complete(workerBatch.executeTimed(call, workerBatch.declaredTools, parentId, sink, 0));
-                    } catch (Throwable t) {
-                        future.completeExceptionally(t);
-                    }
-                });
-            } catch (RejectedExecutionException rejected) {
-                // Eager dispatch is an optimization only: drop the preflight and let the main batch run it.
-                preflights.remove(call.id(), preflight);
-            }
-        }
-
-        Preflight take(String toolCallId) {
-            return toolCallId == null ? null : preflights.remove(toolCallId);
-        }
-
-        void discardAll() {
-            barrierClosed = true;
-            eagerCancel.cancel();
-            preflights.clear();
-            eagerCancel.close();
-        }
-
-        @Override
-        public void close() {
-            if (!preflights.isEmpty()) eagerCancel.cancel();
-            preflights.clear();
-            eagerCancel.close();
-        }
-    }
-
-    Batch run(
-            ToolExecutionMode mode,
-            List<Content.ToolCall> calls,
-            String parentId,
-            EagerDispatcher eager,
-            Consumer<Entry> onResult) {
+    Batch run(ToolExecutionMode mode, List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         if (mode == ToolExecutionMode.SEQUENTIAL || calls.size() <= 1) {
-            return runSequential(calls, parentId, eager, onResult);
+            return runSequential(calls, parentId, onResult);
         }
         Usage usage = Usage.ZERO;
-        int eagerHits = 0;
         boolean allTerminating = !calls.isEmpty();
         int i = 0;
         while (i < calls.size()) {
@@ -206,10 +61,9 @@ record ToolBatch(
             }
             List<Content.ToolCall> segment = calls.subList(i, end);
             Batch seg = segment.size() == 1
-                    ? runSequential(segment, parentId, eager, onResult)
-                    : runParallel(segment, parentId, eager, onResult);
+                    ? runSequential(segment, parentId, onResult)
+                    : runParallel(segment, parentId, onResult);
             usage = usage.plus(seg.usage());
-            eagerHits += seg.eagerHits();
             if (seg.terminalError() != null || seg.terminated()) {
                 if (end < calls.size()) {
                     String skipReason = seg.terminalError() != null
@@ -220,16 +74,12 @@ record ToolBatch(
                     skipRemaining(calls, end, skipReason, parentId, onResult);
                 }
                 return new Batch(
-                        usage,
-                        seg.terminalError() == null && seg.terminated(),
-                        seg.handoff(),
-                        seg.terminalError(),
-                        eagerHits);
+                        usage, seg.terminalError() == null && seg.terminated(), seg.handoff(), seg.terminalError());
             }
             allTerminating = false;
             i = end;
         }
-        return new Batch(usage, allTerminating, null, null, eagerHits);
+        return new Batch(usage, allTerminating, null, null);
     }
 
     private void skipRemaining(
@@ -275,52 +125,43 @@ record ToolBatch(
             return handoff != null ? "Skipped after handoff transfer." : "Skipped after terminating denial.";
         }
 
-        Batch finish(int eagerHits) {
+        Batch finish() {
             return new Batch(
                     usage,
                     (allTerminating || hardTerminated || handoff != null) && terminalError == null,
                     handoff,
-                    terminalError,
-                    eagerHits);
+                    terminalError);
         }
     }
 
     private boolean isSequentialTool(Content.ToolCall call) {
         AgentTool<?> tool = declaredTools.get(call.name());
         if (tool == null) return false;
-        if (tool.executionMode() == ToolExecutionMode.SEQUENTIAL) return true;
-        return tool.executionMode() == null && tool.metadata().annotations().destructive();
+        return switch (tool.concurrency()) {
+            case SEQUENTIAL -> true;
+            case PARALLEL -> false;
+            case AUTO -> tool.metadata().annotations().destructive();
+        };
     }
 
-    private Batch runSequential(
-            List<Content.ToolCall> calls, String parentId, EagerDispatcher eager, Consumer<Entry> onResult) {
+    private Batch runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Settlement settlement = new Settlement(!calls.isEmpty());
-        int eagerHits = 0;
         for (int i = 0; i < calls.size(); i++) {
             Content.ToolCall c = calls.get(i);
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
-            Preflight preflight = eager != null ? eager.take(c.id()) : null;
-            Entry e;
-            if (preflight != null) {
-                eagerHits++;
-                preflight.sink().attach(emit);
-                e = preflight.await(c, cancel);
-            } else {
-                e = executeTimed(c, declaredTools, parentId, emit, 0);
-            }
+            Entry e = executeTimed(c, declaredTools, parentId, emit, 0);
             emit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
             onResult.accept(e);
             settlement.record(e);
             if (settlement.shouldStop()) {
                 skipRemaining(calls, i + 1, settlement.skipReason(), parentId, onResult);
-                return settlement.finish(eagerHits);
+                return settlement.finish();
             }
         }
-        return settlement.finish(eagerHits);
+        return settlement.finish();
     }
 
-    private Batch runParallel(
-            List<Content.ToolCall> calls, String parentId, EagerDispatcher eager, Consumer<Entry> onResult) {
+    private Batch runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Entry[] ordered = new Entry[calls.size()];
         ReentrantLock emitLock = new ReentrantLock();
         Consumer<AgentEvent> serialEmit = event -> {
@@ -332,35 +173,21 @@ record ToolBatch(
             }
         };
         int submitted = 0;
-        int eagerHits = 0;
         Executor exec = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
         var completion = new ExecutorCompletionService<IndexedEntry>(exec);
         for (int i = 0; i < calls.size(); i++) {
             Content.ToolCall c = calls.get(i);
             serialEmit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
-            Preflight preflight = eager != null ? eager.take(c.id()) : null;
-            if (preflight != null) {
-                eagerHits++;
-                preflight.sink().attach(serialEmit);
-            }
             int idx = i;
             try {
                 completion.submit(() -> {
-                    Entry e = preflight != null
-                            ? preflight.await(c, cancel)
-                            : executeTimed(c, declaredTools, parentId, serialEmit, 0);
+                    Entry e = executeTimed(c, declaredTools, parentId, serialEmit, 0);
                     if (e.terminalError() != null) cancel.cancel();
                     return new IndexedEntry(idx, c, e);
                 });
                 submitted++;
             } catch (RejectedExecutionException rejected) {
-                Entry e;
-                if (preflight != null) {
-                    e = preflight.await(c, cancel);
-                    if (e.terminalError() != null) cancel.cancel();
-                } else {
-                    e = skippedEntry(c, "Executor rejected tool task", 0, null);
-                }
+                Entry e = skippedEntry(c, "Executor rejected tool task", 0, null);
                 serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
                 ordered[idx] = e;
             }
@@ -393,7 +220,7 @@ record ToolBatch(
             onResult.accept(e);
             settlement.record(e);
         }
-        return settlement.finish(eagerHits);
+        return settlement.finish();
     }
 
     @SuppressWarnings("unchecked")

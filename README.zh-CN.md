@@ -27,7 +27,7 @@
 * **核心模块仅 1 个运行时依赖**：`ji-agent-core` 仅依赖 `tools.jackson.core:jackson-databind`（Jackson 3）——零厂商 AI SDK、零 OkHttp、零 Kotlin、零 Reactor、零 SLF4J、零文件/进程 I/O。
 * **原生 Java 21 实现**：直接基于 JDK `java.net.http.HttpClient` HTTP/2 SSE 流式传输、虚拟线程（Virtual Threads）、`sealed interface` 与 `record`。
 * **源自 Pi 的微内核 Agent 原语**：
-  * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、OpenAI Responses 前置 `developer` 缓存与 Anthropic 顶层自动缓存、`PARALLEL` 模式下 `.readOnly()` 幂等工具流式块闭合自动提前派发（含写后读 RAW 屏障），以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`eagerToolHits`、`cacheHitRate()`）。
+  * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、OpenAI Responses 前置 `developer` 缓存与 Anthropic 顶层自动缓存、`PARALLEL` 模式下只读/幂等工具并发执行、destructive 工具形成写后读（RAW）屏障，`ToolCallEnd` 流式增量事件，以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`cacheHitRate()`）。
   * **统一 `Agent`、`AgentSession` 与 `Handoff`**：不可变线程安全的 `Agent` 蓝图，有状态 `AgentSession` 支持运行中 `steer()` 转向与 `followUp()` 追问队列、取消信号、轮次/超时/Token 预算护栏、`agent.asTool(...)` 子代理、对等 `Handoff` 交接，以及面向海量工具的零缓存击穿 `ToolSearch` 渐进式工具发现。
   * **四阶段栈式 `AgentInterceptor` 与 `Interceptors`**：对称的 `Run → Turn → Model → Tool` 环绕拦截链，配套零依赖内置运行时中间件（`Interceptors.dynamicContext`、`parallelGuard`、`offloadToolOutput`、`truncateToolOutput`、`cacheReadOnlyTools`、`loopGuard`、`toolPolicy` / `requireBefore`、`softLanding`、`verifyBeforeFinish`、`limitToolConcurrency`、`escalateModel`）、人机协同审批（`Approval` + `SignalBus`）与惰性压缩。
   * **追加式树形会话（`SessionManager`）**：支持尾行截断自愈的 JSONL 持久化，支持 `navigateWithSummary` 分支跳转、`fork` 分叉、`ContextEdit` 上下文编辑、`label` 标签、`rename` 重命名、支持中文/CJK 精准估算与错误现场保留的无损 `Compactor` 以及 `SessionInterceptor`。

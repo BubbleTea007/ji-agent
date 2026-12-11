@@ -20,6 +20,16 @@ import io.github.bubbletea007.ji.ai.ToolDefinition;
  */
 public interface AgentTool<I> {
 
+    /** Per-tool scheduling policy, independent of the agent-wide {@link Agent.ToolExecutionMode}. */
+    enum ToolConcurrency {
+        /** Derives sequential execution from {@link Annotations#destructive()} when unset. */
+        AUTO,
+        /** Explicitly permits parallel execution, even for a destructive tool. */
+        PARALLEL,
+        /** Forces sequential execution. */
+        SEQUENTIAL
+    }
+
     /** Controls how the model and nested tool callers can reach a registered tool. */
     enum Exposure {
         DIRECT,
@@ -41,36 +51,24 @@ public interface AgentTool<I> {
         public static final Annotations DEFAULT = new Annotations(false, false, false, false);
         public static final Annotations READ_ONLY = new Annotations(true, false, true, false);
         public static final Annotations DESTRUCTIVE = new Annotations(false, true, false, false);
+
+        /**
+         * Conservative defaults for annotations received from an untrusted remote source. These
+         * match the MCP specification defaults: not read-only, destructive, not idempotent, and
+         * open-world. In particular, {@link #DEFAULT} is <em>not</em> safe for untrusted tools
+         * because its {@code destructive=false} would bypass {@code Approval.forDestructive()}.
+         */
+        public static final Annotations UNTRUSTED = new Annotations(false, true, false, true);
     }
 
-    /** Local runtime execution trust policy decoupled from untrusted {@link Annotations} hints. */
-    record ExecutionPolicy(boolean eagerEligible, boolean cacheable, boolean parallelGuardExempt) {
-        public static final ExecutionPolicy CONSERVATIVE = new ExecutionPolicy(false, false, false);
-
-        public static ExecutionPolicy fromAnnotations(Annotations annotations) {
-            Annotations a = annotations == null ? Annotations.DEFAULT : annotations;
-            return new ExecutionPolicy(a.readOnly() && a.idempotent(), a.readOnly(), a.readOnly());
-        }
-    }
-
-    /** Aggregated tool metadata (annotations, execution policy, exposure, prompt guidelines). */
-    record Metadata(
-            Annotations annotations,
-            ExecutionPolicy executionPolicy,
-            Exposure exposure,
-            List<String> promptGuidelines) {
-        public static final Metadata DEFAULT =
-                new Metadata(Annotations.DEFAULT, ExecutionPolicy.CONSERVATIVE, Exposure.DIRECT, List.of());
+    /** Aggregated tool metadata (annotations, exposure, prompt guidelines). */
+    record Metadata(Annotations annotations, Exposure exposure, List<String> promptGuidelines) {
+        public static final Metadata DEFAULT = new Metadata(Annotations.DEFAULT, Exposure.DIRECT, List.of());
 
         public Metadata {
             annotations = annotations == null ? Annotations.DEFAULT : annotations;
-            executionPolicy = executionPolicy == null ? ExecutionPolicy.fromAnnotations(annotations) : executionPolicy;
             exposure = exposure == null ? Exposure.DIRECT : exposure;
             promptGuidelines = promptGuidelines == null ? List.of() : List.copyOf(promptGuidelines);
-        }
-
-        public Metadata(Annotations annotations, Exposure exposure, List<String> promptGuidelines) {
-            this(annotations, ExecutionPolicy.fromAnnotations(annotations), exposure, promptGuidelines);
         }
     }
 
@@ -172,35 +170,6 @@ public interface AgentTool<I> {
         }
 
         @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof Context other)) return false;
-            return Objects.equals(sessionId, other.sessionId)
-                    && Objects.equals(toolCallId, other.toolCallId)
-                    && Objects.equals(parentToolCallId, other.parentToolCallId)
-                    && Objects.equals(toolName, other.toolName)
-                    && Objects.equals(cancellation, other.cancellation)
-                    && Objects.equals(signals, other.signals)
-                    && Objects.equals(runContext, other.runContext)
-                    && Objects.equals(progressSink, other.progressSink)
-                    && Objects.equals(toolCaller, other.toolCaller);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(
-                    sessionId,
-                    toolCallId,
-                    parentToolCallId,
-                    toolName,
-                    cancellation,
-                    signals,
-                    runContext,
-                    progressSink,
-                    toolCaller);
-        }
-
-        @Override
         public String toString() {
             return "AgentTool.Context[sessionId=" + sessionId + ", toolCallId=" + toolCallId + ", toolName=" + toolName
                     + "]";
@@ -287,8 +256,8 @@ public interface AgentTool<I> {
         return true;
     }
 
-    default Agent.ToolExecutionMode executionMode() {
-        return null;
+    default ToolConcurrency concurrency() {
+        return ToolConcurrency.AUTO;
     }
 
     default Metadata metadata() {
@@ -308,52 +277,43 @@ public interface AgentTool<I> {
     }
 
     default AgentTool<I> withMetadata(Metadata updated) {
-        return DefaultTool.copy(this, strict(), executionMode(), updated);
+        return DefaultTool.copy(this, strict(), concurrency(), updated);
     }
 
-    default AgentTool<I> withExecutionMode(Agent.ToolExecutionMode mode) {
-        return DefaultTool.copy(this, strict(), mode, metadata());
+    default AgentTool<I> withConcurrency(ToolConcurrency concurrency) {
+        return DefaultTool.copy(this, strict(), Objects.requireNonNull(concurrency, "concurrency"), metadata());
     }
 
     default AgentTool<I> withStrict(boolean value) {
-        return DefaultTool.copy(this, value, executionMode(), metadata());
+        return DefaultTool.copy(this, value, concurrency(), metadata());
     }
 
     default AgentTool<I> sequential() {
-        return withExecutionMode(Agent.ToolExecutionMode.SEQUENTIAL);
+        return withConcurrency(ToolConcurrency.SEQUENTIAL);
     }
 
     default AgentTool<I> readOnly() {
         Metadata cur = metadata();
         Annotations a = cur.annotations();
         Annotations updated = new Annotations(true, false, true, a.openWorld());
-        return withMetadata(new Metadata(
-                updated, ExecutionPolicy.fromAnnotations(updated), cur.exposure(), cur.promptGuidelines()));
+        return withMetadata(new Metadata(updated, cur.exposure(), cur.promptGuidelines()));
     }
 
     default AgentTool<I> destructive() {
         Metadata cur = metadata();
         Annotations a = cur.annotations();
         Annotations updated = new Annotations(false, true, a.idempotent(), a.openWorld());
-        return withMetadata(new Metadata(
-                updated, ExecutionPolicy.fromAnnotations(updated), cur.exposure(), cur.promptGuidelines()));
-    }
-
-    default AgentTool<I> withExecutionPolicy(ExecutionPolicy policy) {
-        Metadata cur = metadata();
-        return withMetadata(new Metadata(
-                cur.annotations(), Objects.requireNonNull(policy, "policy"), cur.exposure(), cur.promptGuidelines()));
+        return withMetadata(new Metadata(updated, cur.exposure(), cur.promptGuidelines()));
     }
 
     default AgentTool<I> withExposure(Exposure exposure) {
         Metadata cur = metadata();
-        return withMetadata(new Metadata(cur.annotations(), cur.executionPolicy(), exposure, cur.promptGuidelines()));
+        return withMetadata(new Metadata(cur.annotations(), exposure, cur.promptGuidelines()));
     }
 
     default AgentTool<I> withGuidelines(String... guidelines) {
         Metadata cur = metadata();
-        return withMetadata(
-                new Metadata(cur.annotations(), cur.executionPolicy(), cur.exposure(), List.of(guidelines)));
+        return withMetadata(new Metadata(cur.annotations(), cur.exposure(), List.of(guidelines)));
     }
 
     static List<ToolDefinition> declarations(Collection<? extends AgentTool<?>> tools) {
@@ -378,7 +338,7 @@ public interface AgentTool<I> {
                 description == null ? "" : description,
                 Objects.requireNonNull(parameters, "parameters"),
                 true,
-                null,
+                ToolConcurrency.AUTO,
                 Metadata.DEFAULT,
                 Objects.requireNonNull(decoder, "decoder"),
                 Objects.requireNonNull(handler, "handler"),
@@ -408,7 +368,7 @@ public interface AgentTool<I> {
                 description == null ? "" : description,
                 Objects.requireNonNull(parameters, "parameters"),
                 strict,
-                null,
+                ToolConcurrency.AUTO,
                 Metadata.DEFAULT,
                 args -> args == null ? Map.of() : args,
                 Objects.requireNonNull(handler, "handler"),
@@ -421,7 +381,7 @@ record DefaultTool<I>(
         String description,
         Schema parameters,
         boolean strict,
-        Agent.ToolExecutionMode executionMode,
+        AgentTool.ToolConcurrency concurrency,
         AgentTool.Metadata metadata,
         Function<Map<String, Object>, I> decoder,
         AgentTool.Handler<I> handler,
@@ -433,17 +393,17 @@ record DefaultTool<I>(
     }
 
     static <I> AgentTool<I> copy(
-            AgentTool<I> base, boolean strict, Agent.ToolExecutionMode mode, AgentTool.Metadata meta) {
+            AgentTool<I> base, boolean strict, AgentTool.ToolConcurrency concurrency, AgentTool.Metadata meta) {
         if (base instanceof DefaultTool<I> d) {
             return new DefaultTool<>(
-                    d.name, d.description, d.parameters, strict, mode, meta, d.decoder, d.handler, d.preparer);
+                    d.name, d.description, d.parameters, strict, concurrency, meta, d.decoder, d.handler, d.preparer);
         }
         return new DefaultTool<>(
                 base.name(),
                 base.description(),
                 base.parameters(),
                 strict,
-                mode,
+                concurrency,
                 meta,
                 base::decodeInput,
                 base::execute,

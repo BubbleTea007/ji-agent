@@ -2,8 +2,10 @@ package io.github.bubbletea007.ji.agent;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -32,17 +34,7 @@ public final class Workspace implements AgentPlugin {
         NONE
     }
 
-    private final Path path;
-    private final Path customSessionsDir;
-    private final ToolsMode toolsMode;
-    private final boolean confine;
-    private final boolean loadResources;
-    private final boolean fsyncSessions;
-    private final boolean inheritFullBashEnv;
-    private final Set<String> bashEnvAllowlist;
-    private volatile JsonlSessionStore cachedStore;
-
-    private Workspace(
+    private record Config(
             Path path,
             Path customSessionsDir,
             ToolsMode toolsMode,
@@ -51,21 +43,104 @@ public final class Workspace implements AgentPlugin {
             boolean fsyncSessions,
             boolean inheritFullBashEnv,
             Set<String> bashEnvAllowlist) {
-        this.path = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
-        this.customSessionsDir = customSessionsDir == null
-                ? null
-                : customSessionsDir.toAbsolutePath().normalize();
-        this.toolsMode = Objects.requireNonNull(toolsMode, "toolsMode");
-        this.confine = confine;
-        this.loadResources = loadResources;
-        this.fsyncSessions = fsyncSessions;
-        this.inheritFullBashEnv = inheritFullBashEnv;
-        this.bashEnvAllowlist = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
+
+        Config {
+            path = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
+            customSessionsDir = customSessionsDir == null
+                    ? null
+                    : customSessionsDir.toAbsolutePath().normalize();
+            toolsMode = Objects.requireNonNull(toolsMode, "toolsMode");
+            bashEnvAllowlist = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
+        }
+
+        Config withTools(ToolsMode mode) {
+            return new Config(
+                    path,
+                    customSessionsDir,
+                    mode,
+                    confine,
+                    loadResources,
+                    fsyncSessions,
+                    inheritFullBashEnv,
+                    bashEnvAllowlist);
+        }
+
+        Config withConfine(boolean value) {
+            return new Config(
+                    path,
+                    customSessionsDir,
+                    toolsMode,
+                    value,
+                    loadResources,
+                    fsyncSessions,
+                    inheritFullBashEnv,
+                    bashEnvAllowlist);
+        }
+
+        Config withLoadResources(boolean value) {
+            return new Config(
+                    path,
+                    customSessionsDir,
+                    toolsMode,
+                    confine,
+                    value,
+                    fsyncSessions,
+                    inheritFullBashEnv,
+                    bashEnvAllowlist);
+        }
+
+        Config withSessionsDirectory(Path directory) {
+            return new Config(
+                    path,
+                    Objects.requireNonNull(directory, "directory"),
+                    toolsMode,
+                    confine,
+                    loadResources,
+                    fsyncSessions,
+                    inheritFullBashEnv,
+                    bashEnvAllowlist);
+        }
+
+        Config withFsyncSessions(boolean value) {
+            return new Config(
+                    path,
+                    customSessionsDir,
+                    toolsMode,
+                    confine,
+                    loadResources,
+                    value,
+                    inheritFullBashEnv,
+                    bashEnvAllowlist);
+        }
+
+        Config withBashEnvAllowlist(Set<String> values) {
+            return new Config(
+                    path,
+                    customSessionsDir,
+                    toolsMode,
+                    confine,
+                    loadResources,
+                    fsyncSessions,
+                    inheritFullBashEnv,
+                    values);
+        }
+
+        Config withInheritFullBashEnv(boolean value) {
+            return new Config(
+                    path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, value, bashEnvAllowlist);
+        }
+    }
+
+    private final Config config;
+    private volatile JsonlSessionStore cachedStore;
+
+    private Workspace(Config config) {
+        this.config = Objects.requireNonNull(config, "config");
     }
 
     /** Creates a workspace defaulting to confined {@link ToolsMode#READ_ONLY} file tools. */
     public static Workspace of(Path path) {
-        return new Workspace(path, null, ToolsMode.READ_ONLY, true, true, false, false, Set.of());
+        return new Workspace(new Config(path, null, ToolsMode.READ_ONLY, true, true, false, false, Set.of()));
     }
 
     public static Workspace readOnly(Path path) {
@@ -74,51 +149,45 @@ public final class Workspace implements AgentPlugin {
 
     /** Creates a workspace explicitly opting into {@link ToolsMode#ALL} (including non-OS-sandboxed {@code bash}). */
     public static Workspace allTools(Path path) {
-        return new Workspace(path, null, ToolsMode.ALL, true, true, false, false, Set.of());
+        return new Workspace(new Config(path, null, ToolsMode.ALL, true, true, false, false, Set.of()));
     }
 
     public Path path() {
-        return path;
+        return config.path();
     }
 
     public Path sessionsDirectory() {
-        return customSessionsDir != null ? customSessionsDir : path.resolve(".ji/sessions");
+        return config.customSessionsDir() != null
+                ? config.customSessionsDir()
+                : config.path().resolve(".ji/sessions");
     }
 
     public ToolsMode toolsMode() {
-        return toolsMode;
+        return config.toolsMode();
     }
 
     public boolean confine() {
-        return confine;
+        return config.confine();
     }
 
     public boolean loadResources() {
-        return loadResources;
+        return config.loadResources();
     }
 
     public boolean fsyncSessions() {
-        return fsyncSessions;
+        return config.fsyncSessions();
     }
 
     public boolean inheritFullBashEnv() {
-        return inheritFullBashEnv;
+        return config.inheritFullBashEnv();
     }
 
     public Set<String> bashEnvAllowlist() {
-        return bashEnvAllowlist;
+        return config.bashEnvAllowlist();
     }
 
     public Workspace withTools(ToolsMode mode) {
-        return new Workspace(
-                path,
-                customSessionsDir,
-                mode,
-                confine,
-                loadResources,
-                fsyncSessions,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+        return new Workspace(config.withTools(mode));
     }
 
     public Workspace allTools() {
@@ -134,108 +203,68 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withConfine(boolean confine) {
-        return new Workspace(
-                path,
-                customSessionsDir,
-                toolsMode,
-                confine,
-                loadResources,
-                fsyncSessions,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+        return new Workspace(config.withConfine(confine));
     }
 
     public Workspace withLoadResources(boolean loadResources) {
-        return new Workspace(
-                path,
-                customSessionsDir,
-                toolsMode,
-                confine,
-                loadResources,
-                fsyncSessions,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+        return new Workspace(config.withLoadResources(loadResources));
     }
 
     public Workspace withSessionsDirectory(Path directory) {
-        return new Workspace(
-                path,
-                Objects.requireNonNull(directory, "directory"),
-                toolsMode,
-                confine,
-                loadResources,
-                fsyncSessions,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+        return new Workspace(config.withSessionsDirectory(directory));
     }
 
     /** Enables or disables {@code fsync} on the workspace's {@link JsonlSessionStore} (default {@code false}). */
     public Workspace withFsyncSessions(boolean fsync) {
-        return new Workspace(
-                path,
-                customSessionsDir,
-                toolsMode,
-                confine,
-                loadResources,
-                fsync,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+        return new Workspace(config.withFsyncSessions(fsync));
     }
 
     /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
     public Workspace withBashEnvAllowlist(String... variableNames) {
-        Set<String> merged = new LinkedHashSet<>(bashEnvAllowlist);
-        if (variableNames != null) {
-            for (String v : variableNames) {
-                if (v != null && !v.isBlank()) merged.add(v);
-            }
-        }
-        return new Workspace(
-                path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, inheritFullBashEnv, merged);
+        return withBashEnvAllowlist(variableNames == null ? List.of() : Arrays.asList(variableNames));
     }
 
     /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
     public Workspace withBashEnvAllowlist(Collection<String> variableNames) {
-        Set<String> merged = new LinkedHashSet<>(bashEnvAllowlist);
+        Set<String> merged = new LinkedHashSet<>(config.bashEnvAllowlist());
         if (variableNames != null) {
             for (String v : variableNames) {
                 if (v != null && !v.isBlank()) merged.add(v);
             }
         }
-        return new Workspace(
-                path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, inheritFullBashEnv, merged);
+        return new Workspace(config.withBashEnvAllowlist(merged));
     }
 
     /** Opts out of default secret environment scrubbing for {@code bash} (default {@code false}). */
     public Workspace withInheritFullBashEnv(boolean inherit) {
-        return new Workspace(
-                path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, inherit, bashEnvAllowlist);
+        return new Workspace(config.withInheritFullBashEnv(inherit));
     }
 
     /** Derives an isolated child workspace under {@code <path>/<name>} (and {@code <sessionsDir>/<name>}). */
     public Workspace resolve(String name) {
         JsonlSessionStore.validateIdentifier(name, "workspace name");
-        Path childSessions = customSessionsDir != null ? customSessionsDir.resolve(name) : null;
-        return new Workspace(
-                path.resolve(name),
+        Path childSessions =
+                config.customSessionsDir() != null ? config.customSessionsDir().resolve(name) : null;
+        return new Workspace(new Config(
+                config.path().resolve(name),
                 childSessions,
-                toolsMode,
-                confine,
-                loadResources,
-                fsyncSessions,
-                inheritFullBashEnv,
-                bashEnvAllowlist);
+                config.toolsMode(),
+                config.confine(),
+                config.loadResources(),
+                config.fsyncSessions(),
+                config.inheritFullBashEnv(),
+                config.bashEnvAllowlist()));
     }
 
     public WorkspaceResources resources() {
-        return WorkspaceResources.discover(path);
+        return WorkspaceResources.discover(path());
     }
 
     public JsonlSessionStore sessionStore() {
         JsonlSessionStore s = cachedStore;
         if (s != null) return s;
         synchronized (this) {
-            if (cachedStore == null) cachedStore = new JsonlSessionStore(sessionsDirectory(), fsyncSessions);
+            if (cachedStore == null) cachedStore = new JsonlSessionStore(sessionsDirectory(), fsyncSessions());
             return cachedStore;
         }
     }
@@ -243,7 +272,7 @@ public final class Workspace implements AgentPlugin {
     /** Creates a {@link SessionManager.Builder} pre-bound to {@link #sessionStore()} and {@link #path()}. */
     public SessionManager.Builder sessions(Agent agent) {
         return SessionManager.builder(Objects.requireNonNull(agent, "agent"), sessionStore())
-                .cwd(path.toString());
+                .cwd(path().toString());
     }
 
     /**
@@ -253,8 +282,8 @@ public final class Workspace implements AgentPlugin {
      */
     public AgentInterceptor offloadToolOutput(int maxChars) {
         return Interceptors.offloadToolOutput(maxChars, (call, fullText) -> {
-            Path base = WorkspaceFs.realOrNormalized(path);
-            Path artifactsDir = WorkspaceFs.resolve(path, ".ji/artifacts", true);
+            Path base = WorkspaceFs.realOrNormalized(path());
+            Path artifactsDir = WorkspaceFs.resolve(path(), ".ji/artifacts", true);
             Files.createDirectories(artifactsDir);
             Path realArtifacts = artifactsDir.toRealPath();
             if (!realArtifacts.startsWith(base)) {
@@ -278,11 +307,11 @@ public final class Workspace implements AgentPlugin {
     @Override
     public void configure(Agent.Builder builder) {
         Objects.requireNonNull(builder, "builder");
-        switch (toolsMode) {
-            case ALL -> builder.tools(StandardTools.all(path, confine, inheritFullBashEnv, bashEnvAllowlist));
-            case READ_ONLY -> builder.tools(StandardTools.readOnly(path, confine));
+        switch (config.toolsMode()) {
+            case ALL -> builder.tools(StandardTools.all(path(), confine(), inheritFullBashEnv(), bashEnvAllowlist()));
+            case READ_ONLY -> builder.tools(StandardTools.readOnly(path(), confine()));
             case NONE -> {}
         }
-        if (loadResources) WorkspaceResources.discover(path).configure(builder);
+        if (config.loadResources()) WorkspaceResources.discover(path()).configure(builder);
     }
 }

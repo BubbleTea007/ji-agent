@@ -39,7 +39,7 @@
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Chain`, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
 * `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff`), `RunContext`, `AgentTool`, `ToolSearch`, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`.
-* `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionInterceptor`, `Compactor`.
+* `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionInterceptor`; `Compactor` lives in `ji.core` alongside `Compaction`.
 * `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
@@ -226,7 +226,8 @@ AgentTool<CalcInput> addTool = AgentTool.of(
 ```
 
 * **Annotations (`AgentTool.Annotations`)**: `.readOnly()`, `.destructive()`, `.withMetadata(...)`, consumed by `Approval` policies.
-* **Execution policy (`AgentTool.ExecutionPolicy`)**: local trust policy (`eagerEligible`, `cacheable`, `parallelGuardExempt`) deliberately decoupled from the untrusted `Annotations` hints. Local tools derive it from annotations by default (so `.readOnly()` also enables eager dispatch and caching); override explicitly with `.withExecutionPolicy(...)`. Remote MCP tools always start from `ExecutionPolicy.CONSERVATIVE` unless trust is opted into (see §8.2).
+* **Trusted annotations**: local `.readOnly()` / `.destructive()` / `.withMetadata(...)` are the single source of truth for approval, caching, guard exemptions, and per-tool scheduling. Remote MCP tools default to `Annotations.UNTRUSTED` (not read-only, destructive, not idempotent, open-world) unless a trusted server opts in via `McpPlugin.withTrustAnnotations(true)` or `withAnnotationsMapper(...)` (see §8.2).
+* **Concurrency (`AgentTool.ToolConcurrency`)**: `AUTO` (default) runs destructive tools sequentially and others in parallel; `PARALLEL` explicitly overrides the destructive default; `SEQUENTIAL` forces a barrier. Declarative tools can use `@Tool(concurrency = AgentTool.ToolConcurrency.PARALLEL)`.
 * **Exposure (`AgentTool.Exposure`)**:
   * `DIRECT` (default): declared to the model and callable via nested `ctx.callTool(name, args)`.
   * `MODEL_ONLY`: declared to the model, blocked from nested `ctx.callTool(...)`.
@@ -316,26 +317,26 @@ AgentResponse response = agent.stream("Analyze the architecture")
 CompletableFuture<AgentResponse> future = agent.stream("Background task").completeAsync();
 ```
 
-> **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel/eager tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. Spring Boot 4 `ji.agent.executor-mode` defaults to `auto`, which uses Boot's `applicationTaskExecutor` only when `spring.threads.virtual.enabled=true`; applications that rely on a `TaskDecorator` for context propagation without virtual threads should set `executor-mode: spring` explicitly (AUTO deliberately does not adopt arbitrary bounded Executors). `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
+> **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. Spring Boot 4 `ji.agent.executor-mode` defaults to `auto`, which uses Boot's `applicationTaskExecutor` only when `spring.threads.virtual.enabled=true`; applications that rely on a `TaskDecorator` for context propagation without virtual threads should set `executor-mode: spring` explicitly (AUTO deliberately does not adopt arbitrary bounded Executors). `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
 
-### 5.2 Guardrails, Eager Dispatch, ToolSearch & Kernel Metrics
+### 5.2 Guardrails, ToolSearch & Kernel Metrics
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // default; locally-trusted readOnly()+idempotent tools (ExecutionPolicy.eagerEligible) dispatch eagerly during streaming
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // default; destructive tools still form sequential barriers
         .plugin(ToolSearch.of(manyMcpTools))                 // mounts catalog as DEFERRED + fixed search_tools/invoke_tool (KV-cache stable)
         .maxTurns(20)                                        // 0 = unlimited
         .runTimeout(Duration.ofSeconds(60))                  // per-run wall-clock timeout
         .maxTotalTokens(100_000)                             // throws BUDGET_EXCEEDED when exceeded
         .onEvent(event -> {
             // Fault-isolated global listener covering AgentStart, TurnStart, MessageStart,
-            // MessageUpdate, MessageEnd, ToolExecutionStart, ToolExecutionProgress,
+            // MessageUpdate (delta-only), MessageEnd, ToolExecutionStart, ToolExecutionProgress,
             // ToolExecutionEnd, TurnEnd, AgentEnd, and AgentFailed
         })
         .build();
 
 AgentResponse res = agent.run("Analyze the incident");
-AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors, eagerToolHits
+AgentResponse.Metrics m = res.metrics(); // firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors
 double cacheHitRate = res.cacheHitRate();
 
 // Derive an immutable variant from a shared singleton Agent via toBuilder()
@@ -344,7 +345,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 > **Runtime performance & accuracy guarantees**:
 > * `JsonCodec` enforces deterministic sorted map keys across all outbound provider payloads, `loopGuard` keys, and VCR fingerprints; OpenAI Responses places system instructions as the leading `developer` message for prefix cache hits; `AnthropicProtocol` enables top-level automatic `cache_control` by default (overridable via `extraBody`, e.g. `ttl: "1h"`).
-> * Under `ToolExecutionMode.PARALLEL`, locally registered tools whose `ExecutionPolicy.eagerEligible` is true (derived by default from `.readOnly()` + `idempotent = true`; remote MCP tools are excluded unless trust is opted into per §8.2) dispatch eagerly via the configured `Executor` (virtual threads by default) as soon as their streaming `ToolCallEnd` seals across all 4 wire protocols (OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini), enforcing a read-after-write barrier; mixed batches with `.sequential()` tools use segmented barrier scheduling instead of degrading the entire batch to sequential.
+> * Under `ToolExecutionMode.PARALLEL`, non-destructive tools run concurrently via the configured `Executor` (virtual threads by default), while destructive or explicitly `.sequential()` tools form a read-after-write barrier. `ToolConcurrency.PARALLEL` can explicitly override a destructive tool when safe. Mixed batches use segmented barrier scheduling instead of degrading the entire batch to sequential.
 > * `ToolSearch` ranks deferred tools with zero-dependency camelCase/snake_case + CJK bigram tokenization and BM25 IDF scoring (plus an optional pluggable `ToolSearch.Retriever`).
 > * `Schema.validateToolArguments` applies lossless scalar coercion (`"42"` → `42L`, `"3.5"` → `3.5`, `"true"` → `true`) before validation, and unknown tool calls suggest closest visible names via edit distance (`Did you mean: "..."?`).
 > * Model-supplied regexes in `grep` and `Schema` pattern validation run through `BoundedRegex`: pattern length capped at 2,048 chars and a 250 ms per-line deadline, so catastrophic backtracking fails fast (tool error / validation timeout) instead of pinning a thread. Apply the same treatment to any regex built from untrusted input.
@@ -356,7 +357,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 ### 6.1 Four-Stage Stack-Scoped Interceptors (`AgentInterceptor` & `Interceptors`)
 
-Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`. Built-in production middleware is collected in `Interceptors`. Each interceptor declares its stages via `stages()` (conservative default: all four stages). The `aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` factories declare exactly their own stage; a custom interceptor that wants eager parallel tool preflight to stay enabled must explicitly declare a `stages()` set that omits `Stage.TOOL`.
+Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`. Built-in production middleware is collected in `Interceptors`; the `aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` factories and the default hooks are the complete interceptor contract.
 
 ```java
 // 1) Ephemeral dynamic tail context (preserves static systemPrompt KV-cache & does not pollute history)
@@ -554,7 +555,7 @@ try (McpPlugin mcp = McpPlugin.connect(
 }
 ```
 
-MCP-reported `ToolAnnotations` are untrusted hints: by default every discovered MCP tool receives `AgentTool.ExecutionPolicy.CONSERVATIVE`, so remote declarations of `readOnly`/`idempotent` never trigger eager pre-execution, result caching, or guard exemptions on their own. Only for fully trusted servers, opt in via `McpPlugin.withTrustAnnotations(true)` (Spring: `ji.mcp.trust-annotations: true`) to derive the execution policy from the reported annotations, or use `McpPlugin.withExecutionPolicy(...)` for per-tool control.
+MCP-reported `ToolAnnotations` are untrusted hints: by default every discovered MCP tool receives `AgentTool.Annotations.UNTRUSTED` (`readOnly=false`, `destructive=true`, `idempotent=false`, `openWorld=true`), so remote declarations never bypass approval, result caching, guard exemptions, or sequential scheduling. Only for fully trusted servers, opt in via `McpPlugin.withTrustAnnotations(true)` (Spring: `ji.mcp.trust-annotations: true`) to pass the reported annotations through, or use `McpPlugin.withAnnotationsMapper(...)` for per-tool control.
 
 ### 8.3 Agent Client Protocol (ACP v1) Server (`ji-acp`)
 
@@ -606,7 +607,7 @@ Eval.Report report = Eval.suite("support-eval")
 
 ## 9. Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)
 
-Adding `ji-spring-boot-starter` activates `JiAutoConfiguration` and ships `META-INF/spring-configuration-metadata.json` for IDE property completion.
+Adding `ji-spring-boot-starter` activates four ordered auto-configurations — `JiModelsAutoConfiguration`, `JiWorkspaceAutoConfiguration`, `JiMcpAutoConfiguration`, and `JiAutoConfiguration` — and ships `META-INF/spring-configuration-metadata.json` for IDE property completion. Missing optional dependencies are rendered by `JiFailureAnalyzer` as a Spring Boot `APPLICATION FAILED TO START` diagnosis.
 
 ### 9.1 Full `application.yml` Reference
 
@@ -747,7 +748,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
         //   ttft:           m.firstTokenMs()
         //   modelDuration:  m.modelDurationMs()
         //   toolDuration:   m.toolDurationMs()
-        //   toolCalls/Err:  m.toolCalls(), m.toolErrors(), m.eagerToolHits()
+        //   toolCalls/Err:  m.toolCalls(), m.toolErrors()
         //   tokens/cache:   res.usage().input(), res.usage().output(), res.cacheHitRate()
         //   stopReason:     res.stopReason()
         return res;
