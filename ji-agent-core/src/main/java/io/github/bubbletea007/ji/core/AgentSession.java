@@ -212,7 +212,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         for (StateListener listener : stateListeners) {
             try {
                 listener.onStateChanged(previous, next);
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException e) {
+                currentAgent.get().reportError(e);
             }
         }
     }

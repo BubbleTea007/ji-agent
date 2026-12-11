@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -18,7 +19,9 @@ import io.github.bubbletea007.ji.ai.TypeToken;
 
 /**
  * Fluent single-run handle for streaming callbacks, per-request overrides, and typed structured
- * output.
+ * output. This handle is lazy: constructing it (via {@code Agent#stream} or
+ * {@code AgentSession#stream}) performs no model call; execution starts only when
+ * {@link #complete()} or {@link #completeAsync()} is invoked.
  */
 public final class AgentStream {
     private final BooleanSupplier hasBaseTools;
@@ -169,13 +172,21 @@ public final class AgentStream {
         future.whenComplete((res, err) -> {
             if (future.isCancelled()) asyncCancel.cancel();
         });
-        executor.execute(() -> {
-            try (asyncCancel) {
-                future.complete(task.apply(asyncCancel));
-            } catch (Throwable e) {
-                future.completeExceptionally(e);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try (asyncCancel) {
+                    future.complete(task.apply(asyncCancel));
+                } catch (Throwable e) {
+                    future.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            asyncCancel.close();
+            future.completeExceptionally(rejected);
+        } catch (RuntimeException | Error failure) {
+            asyncCancel.close();
+            throw failure;
+        }
         return future;
     }
 

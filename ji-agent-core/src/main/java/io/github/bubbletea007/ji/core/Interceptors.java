@@ -14,6 +14,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -127,7 +128,8 @@ public final class Interceptors {
                 Object guardLock = new Object();
                 Thread[] guardThread = new Thread[1];
                 boolean[] cancelledBeforeStart = {false};
-                call.agent().executor().execute(() -> {
+                boolean[] inline = {false};
+                Runnable guardTask = () -> {
                     synchronized (guardLock) {
                         if (cancelledBeforeStart[0]) return;
                         guardThread[0] = Thread.currentThread();
@@ -149,9 +151,18 @@ public final class Interceptors {
                         synchronized (guardLock) {
                             guardThread[0] = null;
                         }
-                        Thread.interrupted();
+                        if (!inline[0]) Thread.interrupted();
                     }
-                });
+                };
+                try {
+                    call.agent().executor().execute(guardTask);
+                } catch (RejectedExecutionException rejected) {
+                    inline[0] = true;
+                    guardTask.run();
+                }
+                if (inline[0]) {
+                    throwIfTripped(verdict.getNow(null));
+                }
                 try {
                     AgentResponse response = next.proceed(call);
                     throwIfTripped(awaitVerdict(verdict, call.cancellation()));

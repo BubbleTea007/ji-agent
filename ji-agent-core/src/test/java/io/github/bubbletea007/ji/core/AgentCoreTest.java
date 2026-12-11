@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -967,5 +968,71 @@ class AgentCoreTest {
         assertThat(results).hasSize(1);
         assertThat(results.getFirst().isError()).isFalse();
         assertThat(results.getFirst().text()).isEqualTo("ok");
+    }
+
+    @Test
+    void rejectedAsyncExecutorCompletesFutureExceptionallyWithoutCancellingParent() {
+        Executor rejecting = task -> {
+            throw new RejectedExecutionException("no capacity");
+        };
+        CancellationToken parent = new CancellationToken();
+        Agent agent = Agent.builder(new FauxChatModel().enqueueText("never"))
+                .executor(rejecting)
+                .build();
+
+        CompletableFuture<AgentResponse> future =
+                agent.stream("go").cancellation(parent).completeAsync();
+
+        assertThatThrownBy(() -> future.get(2, TimeUnit.SECONDS))
+                .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                .hasCauseInstanceOf(RejectedExecutionException.class);
+        assertThat(parent.isCancelled()).isFalse();
+    }
+
+    @Test
+    void rejectedParallelGuardExecutorFallsBackSynchronouslyAndShortCircuitsViolations() {
+        FauxChatModel blockedModel = new FauxChatModel().enqueueText("should-not-run");
+        Executor rejecting = task -> {
+            throw new RejectedExecutionException("no capacity");
+        };
+        Agent blocked = Agent.builder(blockedModel)
+                .executor(rejecting)
+                .interceptor(Interceptors.parallelGuard(call -> "blocked"))
+                .build();
+
+        assertThatThrownBy(() -> blocked.run("go"))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.GUARDRAIL));
+        assertThat(blockedModel.requests()).isEmpty();
+
+        FauxChatModel safeModel = new FauxChatModel().enqueueText("ok");
+        Agent healthy = Agent.builder(safeModel)
+                .executor(rejecting)
+                .interceptor(Interceptors.parallelGuard(call -> null))
+                .build();
+
+        assertThat(healthy.run("go").text()).isEqualTo("ok");
+        assertThat(safeModel.requests()).hasSize(1);
+    }
+
+    @Test
+    void stateListenerFailuresAreReportedThroughAgentOnError() {
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        Agent agent = Agent.builder(new FauxChatModel().enqueueText("ok"))
+                .onError(errors::add)
+                .build();
+        AgentSession session = agent.newSession();
+        try {
+            session.onStateChange((previous, next) -> {
+                throw new IllegalStateException("state boom");
+            });
+
+            session.setModel(new FauxChatModel());
+
+            assertThat(errors).hasSize(1);
+            assertThat(errors.getFirst()).hasMessage("state boom");
+        } finally {
+            session.close();
+        }
     }
 }
