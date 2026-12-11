@@ -1,9 +1,8 @@
 package io.github.bubbletea007.ji.ai;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -24,9 +23,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -34,26 +40,47 @@ import tools.jackson.databind.JsonNode;
 
 /** Package-private JDK 21 HTTP/2 SSE {@link ChatModel} shared by OpenAI, Anthropic, and Gemini protocols. */
 final class HttpChatModel implements ChatModel {
+    static final int DEFAULT_MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024;
     private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
+    private static final int READ_BUFFER_BYTES = 8 * 1024;
     private static final int MAX_PROXIED_CLIENTS = 16;
+    private static final Set<String> RETRYABLE_TYPES = Set.of(
+            "overloaded_error",
+            "rate_limit_error",
+            "api_error",
+            "server_error",
+            "upstream_error",
+            "resource_exhausted",
+            "unavailable",
+            "internal");
+    private static final Set<String> RETRYABLE_CODES = Set.of(
+            "rate_limit_exceeded",
+            "slow_down",
+            "server_error",
+            "upstream_error",
+            "service_unavailable",
+            "temporarily_unavailable",
+            "429",
+            "503");
+    private static final List<String> RETRYABLE_PHRASES = List.of(
+            "temporarily unavailable",
+            "upstream sse",
+            "request rate increased too quickly",
+            "overloaded",
+            "too many requests");
     private static final HttpClient SHARED = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_2)
             .connectTimeout(Duration.ofSeconds(30))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
-    private static final Map<String, HttpClient> PROXIED =
-            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, HttpClient> eldest) {
-                    return size() > MAX_PROXIED_CLIENTS;
-                }
-            });
+    private static final LinkedHashMap<String, HttpClient> PROXIED = new LinkedHashMap<>(16, 0.75f, true);
 
     record Config(
             ModelInfo info,
             String baseUrl,
             Map<String, String> headers,
-            Duration timeout,
+            Timeouts timeouts,
+            int maxSseFrameBytes,
             String httpProxy,
             Integer defaultMaxTokens,
             Supplier<String> apiKeySupplier,
@@ -64,6 +91,8 @@ final class HttpChatModel implements ChatModel {
             Objects.requireNonNull(baseUrl, "baseUrl");
             baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
             headers = headers == null ? Map.of() : Map.copyOf(headers);
+            timeouts = timeouts == null ? Timeouts.defaults() : timeouts;
+            maxSseFrameBytes = maxSseFrameBytes >= 1024 ? maxSseFrameBytes : DEFAULT_MAX_SSE_FRAME_BYTES;
             interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
             extraBody = JsonCodec.immutableMap(extraBody);
         }
@@ -112,27 +141,15 @@ final class HttpChatModel implements ChatModel {
                     config.defaultMaxTokens(), null, null, List.of(), null, null, null, config.extraBody());
             opts = defaults.merge(opts);
         }
-        ChatModel.Request req = new ChatModel.Request(config.info(), request.context(), opts, request.sessionId());
+        ChatModel.Request req = new ChatModel.Request(config.info(), request.prompt(), opts, request.sessionId());
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
         Consumer<AssistantEvent> emit = onEvent == null ? e -> {} : onEvent;
 
+        Map<String, Object> body = new LinkedHashMap<>(protocol.buildBody(req));
+        body.putAll(req.options().extraBody());
         HttpInterceptor.Call initial = new HttpInterceptor.Call(
-                req,
-                protocol.endpoint(config.baseUrl()),
-                resolveInitialHeaders(),
-                protocol.buildBody(req),
-                cancel,
-                null,
-                null);
-
-        HttpInterceptor.Chain chain = call -> dispatch(call, emit);
-        List<HttpInterceptor> interceptors = config.interceptors();
-        for (int i = interceptors.size() - 1; i >= 0; i--) {
-            HttpInterceptor interceptor = interceptors.get(i);
-            HttpInterceptor.Chain next = chain;
-            chain = call -> interceptor.intercept(call, next);
-        }
-        return chain.proceed(initial);
+                req, protocol.endpoint(config.baseUrl()), resolveInitialHeaders(), body, cancel, null, null);
+        return Chain.execute(config.interceptors(), initial, call -> dispatch(call, emit));
     }
 
     private Message.Assistant dispatch(HttpInterceptor.Call call, Consumer<AssistantEvent> emit) {
@@ -146,31 +163,145 @@ final class HttpChatModel implements ChatModel {
                 .POST(HttpRequest.BodyPublishers.ofString(JsonCodec.write(call.body()), StandardCharsets.UTF_8))
                 .setHeader("Content-Type", "application/json")
                 .setHeader("Accept", "text/event-stream");
-        Duration timeout = config.timeout();
-        if (timeout != null && !timeout.isNegative() && !timeout.isZero()) rb.timeout(timeout);
         call.headers().forEach((k, v) -> {
             if (k != null && v != null && !k.equalsIgnoreCase("content-type")) rb.setHeader(k, v);
         });
 
+        Timeouts timeouts = config.timeouts();
+        long startNanos = System.nanoTime();
+        boolean hasTotal = timeouts.total() != null;
+        long totalDeadlineNanos = hasTotal ? startNanos + timeouts.total().toNanos() : 0L;
+
         CancellationToken cancel = call.cancellation();
         AssistantStream stream = new AssistantStream(config.info().id(), emit);
-        HttpResponse<InputStream> resp =
-                sendOnce(clientFor(config.httpProxy()), rb.build(), cancel, call.responseObserver());
-        try (InputStream in = resp.body()) {
-            Runnable closer = () -> closeQuietly(in);
-            cancel.onCancel(closer);
+        HttpResponse<InputStream> resp = sendOnce(
+                clientFor(config.httpProxy()),
+                rb.build(),
+                timeouts,
+                hasTotal,
+                totalDeadlineNanos,
+                cancel,
+                call.responseObserver());
+
+        long idleNanos = timeouts.idle() != null ? timeouts.idle().toNanos() : 0L;
+        StreamWatchdog watchdog = (idleNanos > 0 || hasTotal)
+                ? new StreamWatchdog(idleNanos, hasTotal, totalDeadlineNanos, resp.body())
+                : null;
+        try (InputStream in = resp.body();
+                CancellationToken.Subscription ignored = cancel.onCancel(() -> closeQuietly(in))) {
             try {
-                readSse(in, resp.headers(), cancel, stream, protocol, call.sseObserver());
+                readSse(
+                        in,
+                        resp.headers(),
+                        cancel,
+                        stream,
+                        protocol,
+                        call.sseObserver(),
+                        watchdog,
+                        hasTotal,
+                        totalDeadlineNanos,
+                        timeouts.total(),
+                        config.maxSseFrameBytes());
             } finally {
-                cancel.removeListener(closer);
+                if (watchdog != null) watchdog.close();
             }
         } catch (IOException e) {
+            if (watchdog != null) {
+                StreamWatchdog.Reason reason = watchdog.reason();
+                if (reason == StreamWatchdog.Reason.TOTAL) {
+                    throw JiException.retryable(
+                            JiException.Code.TIMEOUT, "Total request timed out after " + timeouts.total(), e, null);
+                }
+                if (reason == StreamWatchdog.Reason.IDLE) {
+                    throw JiException.retryable(
+                            JiException.Code.TIMEOUT, "SSE stream idle timed out after " + timeouts.idle(), e, null);
+                }
+            }
             throw cancel.isCancelled()
                     ? new JiException(JiException.Code.ABORTED, "Request aborted", e)
                     : JiException.retryable(
                             JiException.Code.PROVIDER, "Stream read failed: " + e.getMessage(), e, null);
         }
         return stream.finish(config.info().provider());
+    }
+
+    private static final class StreamWatchdog implements AutoCloseable {
+        enum Reason {
+            NONE,
+            IDLE,
+            TOTAL
+        }
+
+        private final long idleNanos;
+        private final boolean hasTotal;
+        private final long totalDeadlineNanos;
+        private final InputStream stream;
+        private final AtomicLong lastActivity = new AtomicLong(System.nanoTime());
+        private final AtomicReference<Reason> reason = new AtomicReference<>(Reason.NONE);
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicReference<ScheduledFuture<?>> pending = new AtomicReference<>();
+
+        StreamWatchdog(long idleNanos, boolean hasTotal, long totalDeadlineNanos, InputStream stream) {
+            this.idleNanos = idleNanos;
+            this.hasTotal = hasTotal;
+            this.totalDeadlineNanos = totalDeadlineNanos;
+            this.stream = stream;
+            long initial = nextDelayNanos(System.nanoTime());
+            if (initial <= 0) {
+                check();
+            } else {
+                arm(initial);
+            }
+        }
+
+        void touch() {
+            lastActivity.set(System.nanoTime());
+        }
+
+        Reason reason() {
+            return reason.get();
+        }
+
+        private long nextDelayNanos(long now) {
+            long delay = Long.MAX_VALUE;
+            if (idleNanos > 0) {
+                delay = Math.min(delay, idleNanos - (now - lastActivity.get()));
+            }
+            if (hasTotal) {
+                delay = Math.min(delay, totalDeadlineNanos - now);
+            }
+            return delay;
+        }
+
+        private void arm(long delayNanos) {
+            if (closed.get() || delayNanos == Long.MAX_VALUE) return;
+            ScheduledFuture<?> next =
+                    CancellationToken.schedule(this::check, Math.max(1L, delayNanos), TimeUnit.NANOSECONDS);
+            ScheduledFuture<?> prev = pending.getAndSet(next);
+            if (prev != null) prev.cancel(false);
+            if (closed.get()) next.cancel(false);
+        }
+
+        private void check() {
+            if (closed.get()) return;
+            long now = System.nanoTime();
+            if (hasTotal && now - totalDeadlineNanos >= 0) {
+                if (reason.compareAndSet(Reason.NONE, Reason.TOTAL)) closeQuietly(stream);
+                return;
+            }
+            if (idleNanos > 0 && now - lastActivity.get() >= idleNanos) {
+                if (reason.compareAndSet(Reason.NONE, Reason.IDLE)) closeQuietly(stream);
+                return;
+            }
+            arm(nextDelayNanos(now));
+        }
+
+        @Override
+        public void close() {
+            closed.set(true);
+            ScheduledFuture<?> f = pending.getAndSet(null);
+            if (f != null) f.cancel(false);
+        }
     }
 
     private Map<String, String> resolveInitialHeaders() {
@@ -197,15 +328,27 @@ final class HttpChatModel implements ChatModel {
     private static HttpResponse<InputStream> sendOnce(
             HttpClient client,
             HttpRequest request,
+            Timeouts timeouts,
+            boolean hasTotal,
+            long totalDeadlineNanos,
             CancellationToken cancel,
             HttpInterceptor.ResponseObserver responseObserver) {
         cancel.throwIfCancelled();
         CompletableFuture<HttpResponse<InputStream>> future =
                 client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
-        Runnable onCancel = () -> future.cancel(true);
-        cancel.onCancel(onCancel);
-        try {
-            HttpResponse<InputStream> resp = future.get();
+        try (CancellationToken.Subscription ignored = cancel.onCancel(() -> future.cancel(true))) {
+            HttpResponse<InputStream> resp;
+            long waitNanos = computeHeaderWaitNanos(timeouts, hasTotal, totalDeadlineNanos);
+            if (waitNanos < 0) {
+                future.cancel(true);
+                throw JiException.retryable(
+                        JiException.Code.TIMEOUT, "Total request timed out after " + timeouts.total(), null, null);
+            }
+            if (waitNanos == Long.MAX_VALUE) {
+                resp = future.get();
+            } else {
+                resp = future.get(waitNanos, TimeUnit.NANOSECONDS);
+            }
             if (responseObserver != null) {
                 Map<String, List<String>> map = new LinkedHashMap<>();
                 resp.headers().map().forEach((name, values) -> map.put(name, List.copyOf(values)));
@@ -219,6 +362,13 @@ final class HttpChatModel implements ChatModel {
             boolean retryable = isRetryableStatus(st, resp.headers());
             Duration retryAfter = retryable ? parseRetryAfter(resp.headers()) : null;
             throw new JiException(code, msg, null, retryable, retryAfter);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            boolean totalExceeded = hasTotal && System.nanoTime() - totalDeadlineNanos >= 0;
+            String msg = totalExceeded
+                    ? "Total request timed out after " + timeouts.total()
+                    : "HTTP response headers (TTFB) timed out after " + timeouts.ttfb();
+            throw JiException.retryable(JiException.Code.TIMEOUT, msg, e, null);
         } catch (CancellationException e) {
             throw new JiException(JiException.Code.ABORTED, "Request aborted", e);
         } catch (InterruptedException e) {
@@ -238,9 +388,20 @@ final class HttpChatModel implements ChatModel {
             }
             if (cause instanceof JiException ji) throw ji;
             throw new JiException(JiException.Code.PROVIDER, "HTTP request failed: " + cause.getMessage(), cause);
-        } finally {
-            cancel.removeListener(onCancel);
         }
+    }
+
+    private static long computeHeaderWaitNanos(Timeouts timeouts, boolean hasTotal, long totalDeadlineNanos) {
+        long wait = Long.MAX_VALUE;
+        if (timeouts.ttfb() != null) {
+            wait = Math.min(wait, timeouts.ttfb().toNanos());
+        }
+        if (hasTotal) {
+            long rem = totalDeadlineNanos - System.nanoTime();
+            if (rem <= 0) return -1L;
+            wait = Math.min(wait, rem);
+        }
+        return wait;
     }
 
     private static void readSse(
@@ -249,7 +410,12 @@ final class HttpChatModel implements ChatModel {
             CancellationToken cancel,
             AssistantStream stream,
             Protocol protocol,
-            HttpInterceptor.SseObserver sseObserver)
+            HttpInterceptor.SseObserver sseObserver,
+            StreamWatchdog watchdog,
+            boolean hasTotal,
+            long totalDeadlineNanos,
+            Duration totalBudget,
+            int maxSseFrameBytes)
             throws IOException {
         String contentType = headers.firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
         if (contentType.contains("application/json")) {
@@ -270,12 +436,17 @@ final class HttpChatModel implements ChatModel {
                     JiException.Code.PROVIDER,
                     "Unexpected JSON response instead of SSE stream" + (raw.isEmpty() ? "" : ": " + raw));
         }
-        BufferedReader r = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8));
+        BoundedLineReader reader = new BoundedLineReader(body, maxSseFrameBytes, watchdog);
         String eventType = null;
         StringBuilder data = new StringBuilder();
+        int frameBytes = 0;
         boolean firstLine = true;
-        for (String line; (line = r.readLine()) != null; ) {
+        for (String line; (line = reader.readLine()) != null; ) {
             cancel.throwIfCancelled();
+            if (hasTotal && System.nanoTime() - totalDeadlineNanos >= 0) {
+                throw JiException.retryable(
+                        JiException.Code.TIMEOUT, "Total request timed out after " + totalBudget, null, null);
+            }
             if (firstLine) {
                 firstLine = false;
                 if (line.startsWith("\uFEFF")) line = line.substring(1);
@@ -286,16 +457,86 @@ final class HttpChatModel implements ChatModel {
                     data.setLength(0);
                 }
                 eventType = null;
+                frameBytes = 0;
             } else if (line.startsWith("event:")) {
                 eventType = line.substring(6).trim();
             } else if (line.startsWith("data:")) {
                 String chunk = line.substring(5);
                 if (chunk.startsWith(" ")) chunk = chunk.substring(1);
+                frameBytes += chunk.getBytes(StandardCharsets.UTF_8).length + (data.isEmpty() ? 0 : 1);
+                if (frameBytes > maxSseFrameBytes) {
+                    throw new JiException(
+                            JiException.Code.PROVIDER,
+                            "SSE frame exceeds maximum size (" + maxSseFrameBytes + " bytes)");
+                }
                 if (!data.isEmpty()) data.append('\n');
                 data.append(chunk);
             }
         }
         if (!data.isEmpty()) dispatchFrame(eventType, data.toString(), stream, protocol, sseObserver);
+    }
+
+    /** Byte-bounded UTF-8 line reader preventing OOM on streams without newline delimiters. */
+    private static final class BoundedLineReader {
+        private final InputStream in;
+        private final int maxLineBytes;
+        private final StreamWatchdog watchdog;
+        private final byte[] buf = new byte[READ_BUFFER_BYTES];
+        private final ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        private int pos;
+        private int len;
+        private boolean eof;
+
+        BoundedLineReader(InputStream in, int maxLineBytes, StreamWatchdog watchdog) {
+            this.in = in;
+            this.maxLineBytes = maxLineBytes;
+            this.watchdog = watchdog;
+        }
+
+        String readLine() throws IOException {
+            if (eof && pos >= len) return null;
+            lineBuf.reset();
+            boolean sawAny = false;
+            while (true) {
+                if (pos >= len) {
+                    int n = in.read(buf);
+                    if (n < 0) {
+                        eof = true;
+                        return sawAny ? finishLine() : null;
+                    }
+                    if (watchdog != null) watchdog.touch();
+                    pos = 0;
+                    len = n;
+                }
+                sawAny = true;
+                int start = pos;
+                while (pos < len) {
+                    byte b = buf[pos++];
+                    if (b == '\n') {
+                        int count = pos - start - 1;
+                        appendChecked(start, count);
+                        return finishLine();
+                    }
+                }
+                appendChecked(start, pos - start);
+            }
+        }
+
+        private void appendChecked(int offset, int count) {
+            if (count <= 0) return;
+            if (lineBuf.size() + count > maxLineBytes) {
+                throw new JiException(
+                        JiException.Code.PROVIDER, "SSE line exceeds maximum size (" + maxLineBytes + " bytes)");
+            }
+            lineBuf.write(buf, offset, count);
+        }
+
+        private String finishLine() {
+            byte[] raw = lineBuf.toByteArray();
+            int end = raw.length;
+            if (end > 0 && raw[end - 1] == '\r') end--;
+            return new String(raw, 0, end, StandardCharsets.UTF_8);
+        }
     }
 
     private static void dispatchFrame(
@@ -316,34 +557,31 @@ final class HttpChatModel implements ChatModel {
         return st == 408 || st == 409 || st == 429 || st >= 500;
     }
 
+    static JiException streamError(String type, String code, String message) {
+        boolean retryable = isRetryableStreamError(type, code, message);
+        return new JiException(JiException.Code.PROVIDER, message, null, retryable, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    static void appendGroupedRole(
+            List<Map<String, Object>> out, String role, String field, List<Map<String, Object>> items) {
+        if (!out.isEmpty() && role.equals(out.getLast().get("role"))) {
+            ((List<Map<String, Object>>) out.getLast().get(field)).addAll(items);
+        } else {
+            out.add(Map.of("role", role, field, new java.util.ArrayList<>(items)));
+        }
+    }
+
     /** Classifies transient inline SSE/gateway error frames eligible for pre-first-delta retry. */
     static boolean isRetryableStreamError(String type, String code, String message) {
         String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
         String c = code == null ? "" : code.toLowerCase(Locale.ROOT);
-        if (t.equals("overloaded_error")
-                || t.equals("rate_limit_error")
-                || t.equals("api_error")
-                || t.equals("server_error")
-                || t.equals("upstream_error")
-                || t.equals("resource_exhausted")
-                || t.equals("unavailable")
-                || t.equals("internal")
-                || c.equals("rate_limit_exceeded")
-                || c.equals("slow_down")
-                || c.equals("server_error")
-                || c.equals("upstream_error")
-                || c.equals("service_unavailable")
-                || c.equals("temporarily_unavailable")
-                || c.equals("429")
-                || c.equals("503")) {
-            return true;
-        }
+        if (RETRYABLE_TYPES.contains(t) || RETRYABLE_CODES.contains(c)) return true;
         String m = message == null ? "" : message.toLowerCase(Locale.ROOT);
-        return m.contains("temporarily unavailable")
-                || m.contains("upstream sse")
-                || m.contains("request rate increased too quickly")
-                || m.contains("overloaded")
-                || m.contains("too many requests");
+        for (String phrase : RETRYABLE_PHRASES) {
+            if (m.contains(phrase)) return true;
+        }
+        return false;
     }
 
     private static Duration parseRetryAfter(HttpHeaders h) {
@@ -398,13 +636,26 @@ final class HttpChatModel implements ChatModel {
     private static HttpClient clientFor(String proxy) {
         if (proxy == null || proxy.isBlank()) return SHARED;
         String key = proxy.trim();
+        HttpClient evicted = null;
+        HttpClient result;
         synchronized (PROXIED) {
             HttpClient cached = PROXIED.get(key);
             if (cached != null) return cached;
-            HttpClient created = buildProxiedClient(key);
-            PROXIED.put(key, created);
-            return created;
+            result = buildProxiedClient(key);
+            PROXIED.put(key, result);
+            if (PROXIED.size() > MAX_PROXIED_CLIENTS) {
+                var it = PROXIED.entrySet().iterator();
+                if (it.hasNext()) {
+                    evicted = it.next().getValue();
+                    it.remove();
+                }
+            }
         }
+        if (evicted != null) {
+            HttpClient toClose = evicted;
+            Thread.ofVirtual().name("ji-http-close").start(toClose::close);
+        }
+        return result;
     }
 
     private static HttpClient buildProxiedClient(String p) {
@@ -422,7 +673,7 @@ final class HttpChatModel implements ChatModel {
         return HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_2)
                 .connectTimeout(Duration.ofSeconds(30))
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .proxy(ProxySelector.of(new InetSocketAddress(u.getHost(), port)))
                 .build();
     }

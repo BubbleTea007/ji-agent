@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -12,25 +13,24 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.Context;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
-import io.github.bubbletea007.ji.core.AgentInterceptor.Chain;
 import io.github.bubbletea007.ji.core.AgentInterceptor.ModelCall;
 import io.github.bubbletea007.ji.core.AgentInterceptor.RunCall;
 import io.github.bubbletea007.ji.core.AgentInterceptor.TurnCall;
@@ -38,58 +38,45 @@ import io.github.bubbletea007.ji.core.AgentInterceptor.TurnOutcome;
 
 /**
  * Package-private per-invocation execution state and four-stage onion turn loop
- * ({@code Run -> Turn -> Model -> Tool}).
+ * ({@code Run -> Turn -> Model -> Tool}) with native peer-to-peer {@link Handoff} support.
  */
 final class Run {
-    private static final ScheduledThreadPoolExecutor SCHEDULER = createScheduler();
-
-    private static ScheduledThreadPoolExecutor createScheduler() {
-        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
-            Thread t = new Thread(r, "ji-agent-timeout");
-            t.setDaemon(true);
-            return t;
-        });
-        exec.setRemoveOnCancelPolicy(true);
-        return exec;
-    }
+    static final RunContext.Key<Consumer<Throwable>> ERROR_HANDLER_KEY = RunContext.Key.of("ji.internal.errorHandler");
 
     record Config(
             ChatOptions options,
             List<AgentTool<?>> extraTools,
             List<AgentInterceptor> extraInterceptors,
-            AgentEvent.Listener events,
+            List<Consumer<AgentEvent>> eventListeners,
             CancellationToken cancellation,
             String parentToolCallId) {
-        static final Config EMPTY = new Config(null, List.of(), List.of(), AgentEvent.Listener.NONE, null, null);
+        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null);
 
         Config {
             extraTools = extraTools == null ? List.of() : List.copyOf(extraTools);
             extraInterceptors = extraInterceptors == null ? List.of() : List.copyOf(extraInterceptors);
-            events = AgentEvent.Listener.safe(events);
+            eventListeners = eventListeners == null ? List.of() : List.copyOf(eventListeners);
         }
-    }
-
-    @FunctionalInterface
-    interface Invoker<C, R> {
-        R invoke(AgentInterceptor interceptor, C call, Chain<C, R> next);
     }
 
     private static final class TurnTracker {
         boolean started;
         boolean batchTerminated;
         boolean hadToolCalls;
+        Handoff.Transfer handoff;
         Message.Assistant reply;
         List<Message.ToolResult> toolResults = List.of();
         Throwable failure;
     }
 
-    private final Agent agent;
+    private Agent agent;
     private final AgentSession session;
     private final Config config;
-    private final List<AgentInterceptor> interceptors;
+    private List<AgentInterceptor> interceptors;
     private final AgentEvent.Listener emit;
     private final Thread thread;
     private final CancellationToken cancel;
+    private final RunContext runContext = new RunContext();
     private final CompletableFuture<Void> done = new CompletableFuture<>();
     private final AtomicBoolean timedOut = new AtomicBoolean();
     private final Set<String> pendingToolIds = ConcurrentHashMap.newKeySet();
@@ -112,19 +99,82 @@ final class Run {
         this.config = config;
         this.thread = Thread.currentThread();
         this.cancel = CancellationToken.linked(config.cancellation());
-        List<AgentInterceptor> all = new ArrayList<>(
-                agent.interceptors().size() + config.extraInterceptors().size());
-        all.addAll(agent.interceptors());
-        all.addAll(config.extraInterceptors());
-        this.interceptors = List.copyOf(all);
-        AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit).andThen(config.events());
+        this.interceptors = mergeInterceptors(agent, config);
+        Consumer<Throwable> onError = err -> session.agent().reportError(err);
+        this.runContext.set(ERROR_HANDLER_KEY, onError);
+        AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit, onError);
+        for (Consumer<AgentEvent> listener : config.eventListeners()) {
+            downstream = downstream.andThen(AgentEvent.Listener.safe(listener, onError));
+        }
+        AgentEvent.Listener finalDownstream = downstream;
         this.emit = event -> {
             if (event instanceof AgentEvent.ToolExecutionStart s)
                 pendingToolIds.add(s.toolCall().id());
             else if (event instanceof AgentEvent.ToolExecutionEnd e)
                 pendingToolIds.remove(e.toolCall().id());
-            downstream.accept(event);
+            finalDownstream.accept(event);
         };
+    }
+
+    private static List<AgentInterceptor> mergeInterceptors(Agent a, Config cfg) {
+        List<AgentInterceptor> all = new ArrayList<>(
+                a.interceptors().size() + cfg.extraInterceptors().size());
+        flattenInto(a.interceptors(), all);
+        flattenInto(cfg.extraInterceptors(), all);
+        return List.copyOf(all);
+    }
+
+    private static void flattenInto(List<AgentInterceptor> source, List<AgentInterceptor> target) {
+        for (AgentInterceptor i : source) {
+            if (i instanceof CompositeInterceptor c) target.addAll(c.members);
+            else target.add(i);
+        }
+    }
+
+    static AgentInterceptor compose(AgentInterceptor first, AgentInterceptor after) {
+        List<AgentInterceptor> members = new ArrayList<>(4);
+        if (first instanceof CompositeInterceptor c) members.addAll(c.members);
+        else members.add(first);
+        if (after instanceof CompositeInterceptor c) members.addAll(c.members);
+        else members.add(after);
+        return new CompositeInterceptor(List.copyOf(members));
+    }
+
+    private static final class CompositeInterceptor implements AgentInterceptor {
+        final List<AgentInterceptor> members;
+
+        CompositeInterceptor(List<AgentInterceptor> members) {
+            this.members = members;
+        }
+
+        @Override
+        public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+            return Chain.execute(members, AgentInterceptor::interceptRun, call, next::proceed);
+        }
+
+        @Override
+        public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
+            return Chain.execute(members, AgentInterceptor::interceptTurn, call, next::proceed);
+        }
+
+        @Override
+        public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
+            return Chain.execute(members, AgentInterceptor::interceptModel, call, next::proceed);
+        }
+
+        @Override
+        public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+            return Chain.execute(members, AgentInterceptor::interceptTool, call, next::proceed);
+        }
+
+        @Override
+        public EnumSet<Stage> stages() {
+            EnumSet<Stage> union = EnumSet.noneOf(Stage.class);
+            for (AgentInterceptor member : members) {
+                if (member != null) union.addAll(member.stages());
+            }
+            return union;
+        }
     }
 
     Thread thread() {
@@ -156,21 +206,21 @@ final class Run {
         emit.accept(new AgentEvent.AgentStart(session.id()));
         try {
             String initialPrompt = session.systemPrompt();
-            RunCall runCall = new RunCall(session.id(), agent, inputMessages, initialPrompt, List.of(), cancel);
+            RunCall runCall =
+                    new RunCall(session.id(), agent, inputMessages, initialPrompt, List.of(), cancel, runContext);
 
-            AgentResponse response = buildChain(interceptors, AgentInterceptor::interceptRun, c -> {
-                        this.history = new ArrayList<>(session.history().snapshot());
-                        if (!Objects.equals(c.systemPrompt(), initialPrompt)) {
-                            this.runPromptBase = initialPrompt;
-                            this.runPromptOverride = c.systemPrompt();
-                        }
-                        List<Message> initial = new ArrayList<>(
-                                c.inputMessages().size() + c.injectedMessages().size());
-                        initial.addAll(c.inputMessages());
-                        initial.addAll(c.injectedMessages());
-                        return executeLoop(initial, skipInitialSteeringPoll);
-                    })
-                    .proceed(runCall);
+            AgentResponse response = Chain.execute(interceptors, AgentInterceptor::interceptRun, runCall, c -> {
+                this.history = new ArrayList<>(session.visibleHistory());
+                if (!Objects.equals(c.systemPrompt(), initialPrompt)) {
+                    this.runPromptBase = initialPrompt;
+                    this.runPromptOverride = c.systemPrompt();
+                }
+                List<Message> initial = new ArrayList<>(
+                        c.inputMessages().size() + c.injectedMessages().size());
+                initial.addAll(c.inputMessages());
+                initial.addAll(c.injectedMessages());
+                return executeLoop(initial, skipInitialSteeringPoll);
+            });
 
             emit.accept(new AgentEvent.AgentEnd(response));
             return response;
@@ -182,13 +232,24 @@ final class Run {
 
     private AgentResponse executeLoop(List<Message> initialMessages, boolean skipInitialSteeringPoll) {
         Instant started = Instant.now();
-        ScheduledFuture<?> timer = scheduleTimeout(agent.runTimeout());
-        try {
+        Duration runTimeout = agent.runTimeout();
+        CancellationToken timeoutToken = (runTimeout != null && !runTimeout.isZero() && !runTimeout.isNegative())
+                ? CancellationToken.withTimeout(runTimeout)
+                : CancellationToken.none();
+        if (timeoutToken != CancellationToken.none()) {
+            timeoutToken.onCancel(() -> {
+                timedOut.set(true);
+                cancel.cancel();
+            });
+        }
+        int maxHandoffs = agent.maxHandoffs();
+        try (timeoutToken) {
             List<Message> pending = new ArrayList<>(initialMessages);
             boolean steeringAlreadyPolled = skipInitialSteeringPoll;
             Message.Assistant last = null;
             TurnOutcome lastOutcome = null;
             int turn = 0;
+            int handoffs = 0;
 
             while (true) {
                 checkGuards(turn);
@@ -205,7 +266,8 @@ final class Run {
                         baseState,
                         List.copyOf(pending),
                         Optional.ofNullable(lastOutcome),
-                        cancel);
+                        cancel,
+                        runContext);
                 pending.clear();
 
                 boolean pollSteeringThisTurn = !steeringAlreadyPolled;
@@ -214,11 +276,11 @@ final class Run {
                 TurnTracker tracker = new TurnTracker();
                 TurnOutcome outcome = null;
                 try {
-                    outcome = buildChain(
-                                    interceptors,
-                                    AgentInterceptor::interceptTurn,
-                                    tc -> executeSingleTurn(tc, pollSteeringThisTurn, tracker))
-                            .proceed(turnCall);
+                    outcome = Chain.execute(
+                            interceptors,
+                            AgentInterceptor::interceptTurn,
+                            turnCall,
+                            tc -> executeSingleTurn(tc, pollSteeringThisTurn, tracker));
                 } finally {
                     livePartial = null;
                     if (tracker.started) {
@@ -239,7 +301,30 @@ final class Run {
                 lastOutcome = outcome;
                 last = outcome != null ? outcome.assistant() : null;
 
-                if (last == null || last.isError() || outcome.action() == TurnOutcome.Action.END) break;
+                if (last == null || last.isError() || last.isRefusal() || outcome.action() == TurnOutcome.Action.END) {
+                    break;
+                }
+
+                if (tracker.handoff != null) {
+                    handoffs++;
+                    if (handoffs > maxHandoffs) {
+                        throw new JiException(
+                                JiException.Code.BUDGET_EXCEEDED,
+                                "Exceeded maxHandoffs (" + maxHandoffs + ") at tool " + tracker.handoff.toolName());
+                    }
+                    Agent from = this.agent;
+                    Agent to = tracker.handoff.target();
+                    this.agent = to;
+                    this.interceptors = mergeInterceptors(to, config);
+                    this.runPromptBase = null;
+                    this.runPromptOverride = null;
+                    session.switchAgent(to, tracker.handoff.agentKey(), tracker.handoff.inputFilter());
+                    this.history = new ArrayList<>(session.visibleHistory());
+                    emit.accept(new AgentEvent.Handoff(
+                            from, to, tracker.handoff.toolName(), tracker.handoff.reason(), handoffs));
+                    pending.addAll(outcome.followUpMessages());
+                    continue;
+                }
 
                 if (tracker.batchTerminated) {
                     if (outcome.action() == TurnOutcome.Action.CONTINUE) {
@@ -276,7 +361,7 @@ final class Run {
             return new AgentResponse(
                     last,
                     newMessages,
-                    history,
+                    session.history().snapshot(),
                     totalUsage,
                     turn,
                     Duration.between(started, Instant.now()),
@@ -285,8 +370,6 @@ final class Run {
         } catch (JiException e) {
             JiException normalized = normalizeTimeout(e);
             throw normalized != null ? normalized : e;
-        } finally {
-            if (timer != null) timer.cancel(false);
         }
     }
 
@@ -344,7 +427,9 @@ final class Run {
                                         callable,
                                         cancel,
                                         session.signals(),
-                                        emit)
+                                        runContext,
+                                        emit,
+                                        agent.executor())
                                 .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), eager, entry -> {
                                     Message.ToolResult msg = entry.msg();
                                     toolCalls++;
@@ -370,6 +455,7 @@ final class Run {
                     totalUsage = totalUsage.plus(batch.usage());
                     eagerToolHits += batch.eagerHits();
                     tracker.batchTerminated = batch.terminated();
+                    tracker.handoff = batch.handoff();
                     if (batch.terminalError() != null) throw batch.terminalError();
                 }
             } else {
@@ -386,6 +472,7 @@ final class Run {
                     history,
                     totalUsage,
                     cancel,
+                    runContext,
                     TurnOutcome.Action.DEFAULT,
                     List.of());
         } catch (RuntimeException | Error error) {
@@ -416,6 +503,7 @@ final class Run {
                     history,
                     totalUsage,
                     cancel,
+                    runContext,
                     TurnOutcome.Action.END,
                     List.of());
         }
@@ -520,10 +608,9 @@ final class Run {
         String initialPrompt = assembleSystemPrompt(state.systemPrompt(), initialTools);
         var req = new ChatModel.Request(
                 state.model().info(),
-                Context.of(initialPrompt, history, AgentTool.declarations(initialTools)),
+                Prompt.of(initialPrompt, history, AgentTool.declarations(initialTools)),
                 resolveTurnOptions(state.thinkingLevel()),
                 session.id());
-        var call = new ModelCall(session.id(), turn, state.model(), req, initialTools, cancel);
         var binding = new ModelCall.CompactionBinding(() -> session.history().snapshot(), (compReq, summarizer) -> {
             AtomicReference<Usage> compactUsage = new AtomicReference<>();
             Optional<List<Message>> applied = session.history().compact(compReq, () -> {
@@ -538,72 +625,76 @@ final class Run {
             });
             return applied;
         });
+        runContext.set(ModelCall.COMPACTION_BINDING_KEY, binding);
+        var call = new ModelCall(session.id(), turn, state.model(), req, initialTools, cancel, runContext);
 
-        ModelCall.CompactionBinding previous = ModelCall.ACTIVE_COMPACTOR.get();
-        ModelCall.ACTIVE_COMPACTOR.set(binding);
-        try {
-            return buildChain(interceptors, AgentInterceptor::interceptModel, c -> {
-                        ChatModel.Request finalReq = c.request();
-                        if (!c.tools().equals(initialTools)) {
-                            for (String name : declared.keySet()) callable.remove(name);
-                            declared.clear();
-                            for (AgentTool<?> t : c.tools()) {
-                                if (t.metadata().exposure() != AgentTool.Exposure.HIDDEN) declared.put(t.name(), t);
-                                if (t.metadata().exposure().isNestedCallable()) callable.put(t.name(), t);
-                            }
-                            if (Objects.equals(finalReq.context().systemPrompt(), initialPrompt)) {
-                                String refreshedPrompt = assembleSystemPrompt(state.systemPrompt(), declared.values());
-                                finalReq = finalReq.withContext(Context.of(
-                                        refreshedPrompt,
-                                        finalReq.context().messages(),
-                                        finalReq.context().tools()));
-                            }
-                        }
-                        ModelInfo info = c.model().info();
-                        activeModelInfo.set(info);
-                        LivePartial partial = new LivePartial(info.provider(), info.id());
-                        livePartial = partial;
-                        if (modelStarted.compareAndSet(false, true)) {
-                            emit.accept(new AgentEvent.MessageStart(partial.snapshot()));
-                        }
-                        discardEager(eagerRef);
-                        ToolBatch.EagerDispatcher eager = agent.toolExecutionMode() == Agent.ToolExecutionMode.PARALLEL
-                                ? new ToolBatch.EagerDispatcher(
-                                        interceptors,
-                                        session.id(),
-                                        turn,
-                                        Map.copyOf(declared),
-                                        Map.copyOf(callable),
-                                        c.cancellation(),
-                                        session.signals(),
-                                        config.parentToolCallId())
-                                : null;
-                        eagerRef.set(eager);
-                        long modelT0 = System.nanoTime();
-                        try {
-                            return c.model().chat(finalReq, c.cancellation(), ev -> {
-                                if (firstTokenMs < 0) {
-                                    firstTokenMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
-                                }
-                                partial.apply(ev);
-                                emit.accept(new AgentEvent.MessageUpdate(partial.snapshot(), ev));
-                                if (eager != null && ev instanceof AssistantEvent.ToolCallEnd(var tc)) {
-                                    eager.onToolCallEnd(tc);
-                                }
-                            });
-                        } catch (RuntimeException | Error err) {
-                            discardEager(eagerRef);
-                            throw err;
-                        } finally {
-                            modelDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
-                            livePartial = null;
-                        }
-                    })
-                    .proceed(call);
-        } finally {
-            if (previous == null) ModelCall.ACTIVE_COMPACTOR.remove();
-            else ModelCall.ACTIVE_COMPACTOR.set(previous);
+        return Chain.execute(interceptors, AgentInterceptor::interceptModel, call, c -> {
+            ChatModel.Request finalReq = c.request();
+            if (!c.tools().equals(initialTools)) {
+                for (String name : declared.keySet()) callable.remove(name);
+                declared.clear();
+                for (AgentTool<?> t : c.tools()) {
+                    if (t.metadata().exposure() != AgentTool.Exposure.HIDDEN) declared.put(t.name(), t);
+                    if (t.metadata().exposure().isNestedCallable()) callable.put(t.name(), t);
+                }
+                if (Objects.equals(finalReq.prompt().systemPrompt(), initialPrompt)) {
+                    String refreshedPrompt = assembleSystemPrompt(state.systemPrompt(), declared.values());
+                    finalReq = finalReq.withPrompt(Prompt.of(
+                            refreshedPrompt,
+                            finalReq.prompt().messages(),
+                            finalReq.prompt().tools()));
+                }
+            }
+            ModelInfo info = c.model().info();
+            activeModelInfo.set(info);
+            LivePartial partial = new LivePartial(info.provider(), info.id());
+            livePartial = partial;
+            if (modelStarted.compareAndSet(false, true)) {
+                emit.accept(new AgentEvent.MessageStart(partial.snapshot()));
+            }
+            discardEager(eagerRef);
+            ToolBatch.EagerDispatcher eager =
+                    agent.toolExecutionMode() == Agent.ToolExecutionMode.PARALLEL && !hasToolInterceptors(interceptors)
+                            ? new ToolBatch.EagerDispatcher(
+                                    interceptors,
+                                    session.id(),
+                                    turn,
+                                    Map.copyOf(declared),
+                                    Map.copyOf(callable),
+                                    c.cancellation(),
+                                    session.signals(),
+                                    runContext,
+                                    config.parentToolCallId(),
+                                    agent.executor())
+                            : null;
+            eagerRef.set(eager);
+            long modelT0 = System.nanoTime();
+            try {
+                return c.model().chat(finalReq, c.cancellation(), ev -> {
+                    if (firstTokenMs < 0) {
+                        firstTokenMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
+                    }
+                    partial.apply(ev);
+                    emit.accept(new AgentEvent.MessageUpdate(partial.snapshot(), ev));
+                    if (eager != null && ev instanceof AssistantEvent.ToolCallEnd(var tc)) {
+                        eager.onToolCallEnd(tc);
+                    }
+                });
+            } catch (RuntimeException | Error err) {
+                discardEager(eagerRef);
+                throw err;
+            } finally {
+                modelDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
+                livePartial = null;
+            }
+        });
+    }
+
+    static boolean hasToolInterceptors(List<AgentInterceptor> list) {
+        for (AgentInterceptor interceptor : list) {
+            if (interceptor != null && interceptor.stages().contains(AgentInterceptor.Stage.TOOL)) return true;
         }
+        return false;
     }
 
     private void commit(List<? extends Message> items, boolean emitStart) {
@@ -632,28 +723,6 @@ final class Run {
             throw new JiException(
                     JiException.Code.BUDGET_EXCEEDED, "Exceeded maxTotalTokens (" + agent.maxTotalTokens() + ")");
         }
-    }
-
-    static <C, R> Chain<C, R> buildChain(List<AgentInterceptor> list, Invoker<C, R> invoker, Chain<C, R> terminal) {
-        Chain<C, R> cur = terminal;
-        for (int i = list.size() - 1; i >= 0; i--) {
-            AgentInterceptor interceptor = list.get(i);
-            Chain<C, R> next = cur;
-            cur = call -> invoker.invoke(interceptor, call, next);
-        }
-        return cur;
-    }
-
-    private ScheduledFuture<?> scheduleTimeout(Duration d) {
-        return d == null || d.isNegative() || d.isZero()
-                ? null
-                : SCHEDULER.schedule(
-                        () -> {
-                            timedOut.set(true);
-                            cancel.cancel();
-                        },
-                        d.toMillis(),
-                        TimeUnit.MILLISECONDS);
     }
 
     private static final class LivePartial {

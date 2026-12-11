@@ -3,6 +3,7 @@ package io.github.bubbletea007.ji.core;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +15,7 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JsonCodec;
@@ -25,13 +27,16 @@ import io.github.bubbletea007.ji.ai.Usage;
  *
  * <p>Models execution as four symmetric around-interception stages—
  * {@link #interceptRun} → {@link #interceptTurn} → {@link #interceptModel} → {@link #interceptTool}—
- * each carrying two pure Java 21 {@code record}s ({@code Call} → {@code Result}).
+ * backed by the shared {@link Chain} primitive and per-run {@link RunContext}.
  */
 public interface AgentInterceptor {
 
-    @FunctionalInterface
-    interface Chain<C, R> {
-        R proceed(C call);
+    /** Lifecycle stages that an {@link AgentInterceptor} participates in. */
+    enum Stage {
+        RUN,
+        TURN,
+        MODEL,
+        TOOL
     }
 
     default AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
@@ -50,57 +55,98 @@ public interface AgentInterceptor {
         return next.proceed(call);
     }
 
+    /**
+     * Declares which lifecycle {@link Stage}s this interceptor participates in (conservative default:
+     * all stages). Omitting {@link Stage#TOOL} lets {@link Agent} keep eager parallel tool
+     * preflight enabled without reflection.
+     */
+    default EnumSet<Stage> stages() {
+        return EnumSet.allOf(Stage.class);
+    }
+
     /** Composes this interceptor before {@code after} across all four lifecycle stages. */
     default AgentInterceptor andThen(AgentInterceptor after) {
         Objects.requireNonNull(after, "after");
-        AgentInterceptor first = this;
-        return new FunctionalInterceptor(
-                (c, next) -> first.interceptRun(c, x -> after.interceptRun(x, next)),
-                (c, next) -> first.interceptTurn(c, x -> after.interceptTurn(x, next)),
-                (c, next) -> first.interceptModel(c, x -> after.interceptModel(x, next)),
-                (c, next) -> first.interceptTool(c, x -> after.interceptTool(x, next)));
+        return Run.compose(this, after);
     }
 
     static AgentInterceptor aroundRun(BiFunction<RunCall, Chain<RunCall, AgentResponse>, AgentResponse> fn) {
-        return new FunctionalInterceptor(Objects.requireNonNull(fn, "fn"), null, null, null);
+        Objects.requireNonNull(fn, "fn");
+        return new AgentInterceptor() {
+            @Override
+            public EnumSet<Stage> stages() {
+                return EnumSet.of(Stage.RUN);
+            }
+
+            @Override
+            public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+                return fn.apply(call, next);
+            }
+        };
     }
 
     static AgentInterceptor aroundTurn(BiFunction<TurnCall, Chain<TurnCall, TurnOutcome>, TurnOutcome> fn) {
-        return new FunctionalInterceptor(null, Objects.requireNonNull(fn, "fn"), null, null);
+        Objects.requireNonNull(fn, "fn");
+        return new AgentInterceptor() {
+            @Override
+            public EnumSet<Stage> stages() {
+                return EnumSet.of(Stage.TURN);
+            }
+
+            @Override
+            public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
+                return fn.apply(call, next);
+            }
+        };
     }
 
     static AgentInterceptor aroundModel(
             BiFunction<ModelCall, Chain<ModelCall, Message.Assistant>, Message.Assistant> fn) {
-        return new FunctionalInterceptor(null, null, Objects.requireNonNull(fn, "fn"), null);
+        Objects.requireNonNull(fn, "fn");
+        return new AgentInterceptor() {
+            @Override
+            public EnumSet<Stage> stages() {
+                return EnumSet.of(Stage.MODEL);
+            }
+
+            @Override
+            public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
+                return fn.apply(call, next);
+            }
+        };
     }
 
     static AgentInterceptor aroundTool(BiFunction<ToolCall, Chain<ToolCall, ToolResult>, ToolResult> fn) {
-        return new FunctionalInterceptor(null, null, null, Objects.requireNonNull(fn, "fn"));
+        Objects.requireNonNull(fn, "fn");
+        return new AgentInterceptor() {
+            @Override
+            public EnumSet<Stage> stages() {
+                return EnumSet.of(Stage.TOOL);
+            }
+
+            @Override
+            public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+                return fn.apply(call, next);
+            }
+        };
     }
 
     static AgentInterceptor beforeRun(UnaryOperator<RunCall> transform) {
         Objects.requireNonNull(transform, "transform");
-        return aroundRun((call, next) -> {
-            RunCall u = transform.apply(call);
-            return next.proceed(u != null ? u : call);
-        });
+        return aroundRun((call, next) -> next.proceed(Objects.requireNonNullElse(transform.apply(call), call)));
     }
 
     static AgentInterceptor afterRun(BiFunction<RunCall, AgentResponse, AgentResponse> handler) {
         Objects.requireNonNull(handler, "handler");
         return aroundRun((call, next) -> {
             AgentResponse r = next.proceed(call);
-            AgentResponse u = handler.apply(call, r);
-            return u != null ? u : r;
+            return Objects.requireNonNullElse(handler.apply(call, r), r);
         });
     }
 
     static AgentInterceptor beforeTurn(UnaryOperator<TurnCall> transform) {
         Objects.requireNonNull(transform, "transform");
-        return aroundTurn((call, next) -> {
-            TurnCall u = transform.apply(call);
-            return next.proceed(u != null ? u : call);
-        });
+        return aroundTurn((call, next) -> next.proceed(Objects.requireNonNullElse(transform.apply(call), call)));
     }
 
     static AgentInterceptor afterTurn(UnaryOperator<TurnOutcome> handler) {
@@ -112,35 +158,26 @@ public interface AgentInterceptor {
         Objects.requireNonNull(handler, "handler");
         return aroundTurn((call, next) -> {
             TurnOutcome o = next.proceed(call);
-            TurnOutcome u = handler.apply(call, o);
-            return u != null ? u : o;
+            return Objects.requireNonNullElse(handler.apply(call, o), o);
         });
     }
 
     static AgentInterceptor beforeModel(UnaryOperator<ModelCall> transform) {
         Objects.requireNonNull(transform, "transform");
-        return aroundModel((call, next) -> {
-            ModelCall u = transform.apply(call);
-            return next.proceed(u != null ? u : call);
-        });
+        return aroundModel((call, next) -> next.proceed(Objects.requireNonNullElse(transform.apply(call), call)));
     }
 
     static AgentInterceptor afterModel(BiFunction<ModelCall, Message.Assistant, Message.Assistant> handler) {
         Objects.requireNonNull(handler, "handler");
         return aroundModel((call, next) -> {
             Message.Assistant r = next.proceed(call);
-            Message.Assistant u = handler.apply(call, r);
-            return u != null ? u : r;
+            return Objects.requireNonNullElse(handler.apply(call, r), r);
         });
     }
 
-    /** Transforms {@link ToolCall} (e.g. rewriting arguments) before downstream execution. */
     static AgentInterceptor beforeTool(UnaryOperator<ToolCall> transform) {
         Objects.requireNonNull(transform, "transform");
-        return aroundTool((call, next) -> {
-            ToolCall u = transform.apply(call);
-            return next.proceed(u != null ? u : call);
-        });
+        return aroundTool((call, next) -> next.proceed(Objects.requireNonNullElse(transform.apply(call), call)));
     }
 
     /** Short-circuits tool execution when {@code guard} returns a non-null {@link ToolResult}. */
@@ -156,8 +193,7 @@ public interface AgentInterceptor {
         Objects.requireNonNull(transform, "transform");
         return aroundTool((call, next) -> {
             ToolResult r = next.proceed(call);
-            ToolResult u = transform.apply(call, r);
-            return u != null ? u : r;
+            return Objects.requireNonNullElse(transform.apply(call, r), r);
         });
     }
 
@@ -167,27 +203,28 @@ public interface AgentInterceptor {
             List<Message> inputMessages,
             String systemPrompt,
             List<Message> injectedMessages,
-            CancellationToken cancellation) {
+            CancellationToken cancellation,
+            RunContext context) {
         public RunCall {
             Objects.requireNonNull(agent, "agent");
             inputMessages = inputMessages == null ? List.of() : List.copyOf(inputMessages);
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             injectedMessages = injectedMessages == null ? List.of() : List.copyOf(injectedMessages);
             cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            context = context == null ? new RunContext() : context;
         }
 
         public RunCall withInputMessages(List<Message> updated) {
-            return new RunCall(sessionId, agent, updated, systemPrompt, injectedMessages, cancellation);
+            return new RunCall(sessionId, agent, updated, systemPrompt, injectedMessages, cancellation, context);
         }
 
         public RunCall withSystemPrompt(String updated) {
-            return new RunCall(sessionId, agent, inputMessages, updated, injectedMessages, cancellation);
+            return new RunCall(sessionId, agent, inputMessages, updated, injectedMessages, cancellation, context);
         }
 
         public RunCall appendSystemPrompt(String section) {
             if (section == null || section.isBlank()) return this;
-            String merged = systemPrompt.isBlank() ? section : systemPrompt + "\n\n" + section;
-            return withSystemPrompt(merged);
+            return withSystemPrompt(systemPrompt.isBlank() ? section : systemPrompt + "\n\n" + section);
         }
 
         public RunCall injectContext(Message... extra) {
@@ -199,23 +236,25 @@ public interface AgentInterceptor {
                             inputMessages,
                             systemPrompt,
                             append(injectedMessages, extra),
-                            cancellation);
+                            cancellation,
+                            context);
         }
     }
 
-    /** Immutable per-turn context entering {@link #interceptTurn} prior to {@link AgentEvent.TurnStart}. */
     record TurnCall(
             String sessionId,
             int turn,
             SessionState state,
             List<Message> pendingMessages,
             Optional<TurnOutcome> previousTurn,
-            CancellationToken cancellation) {
+            CancellationToken cancellation,
+            RunContext context) {
         public TurnCall {
             Objects.requireNonNull(state, "state");
             pendingMessages = pendingMessages == null ? List.of() : List.copyOf(pendingMessages);
             previousTurn = previousTurn == null ? Optional.empty() : previousTurn;
             cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            context = context == null ? new RunContext() : context;
         }
 
         public TurnCall withState(SessionState updated) {
@@ -225,7 +264,8 @@ public interface AgentInterceptor {
                     Objects.requireNonNull(updated, "updated"),
                     pendingMessages,
                     previousTurn,
-                    cancellation);
+                    cancellation,
+                    context);
         }
 
         public TurnCall withState(UnaryOperator<SessionState> transform) {
@@ -233,7 +273,7 @@ public interface AgentInterceptor {
         }
 
         public TurnCall withPendingMessages(List<Message> updated) {
-            return new TurnCall(sessionId, turn, state, updated, previousTurn, cancellation);
+            return new TurnCall(sessionId, turn, state, updated, previousTurn, cancellation, context);
         }
 
         public TurnCall injectMessages(Message... extra) {
@@ -241,17 +281,7 @@ public interface AgentInterceptor {
         }
     }
 
-    /** Completed turn snapshot + loop continuation control returned from {@link #interceptTurn}. */
-    record TurnOutcome(
-            String sessionId,
-            int turn,
-            Message.Assistant assistant,
-            List<Message.ToolResult> toolResults,
-            List<Message> history,
-            Usage cumulativeUsage,
-            CancellationToken cancellation,
-            Action action,
-            List<Message> followUpMessages) {
+    final class TurnOutcome {
 
         public enum Action {
             DEFAULT,
@@ -259,13 +289,78 @@ public interface AgentInterceptor {
             END
         }
 
-        public TurnOutcome {
-            toolResults = toolResults == null ? List.of() : List.copyOf(toolResults);
-            history = history == null ? List.of() : List.copyOf(history);
-            cumulativeUsage = cumulativeUsage == null ? Usage.ZERO : cumulativeUsage;
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            action = action == null ? Action.DEFAULT : action;
-            followUpMessages = followUpMessages == null ? List.of() : List.copyOf(followUpMessages);
+        private final String sessionId;
+        private final int turn;
+        private final Message.Assistant assistant;
+        private final List<Message.ToolResult> toolResults;
+        private final List<Message> history;
+        private final Usage cumulativeUsage;
+        private final CancellationToken cancellation;
+        private final RunContext context;
+        private final Action action;
+        private final List<Message> followUpMessages;
+
+        TurnOutcome(
+                String sessionId,
+                int turn,
+                Message.Assistant assistant,
+                List<Message.ToolResult> toolResults,
+                List<Message> history,
+                Usage cumulativeUsage,
+                CancellationToken cancellation,
+                RunContext context,
+                Action action,
+                List<Message> followUpMessages) {
+            this.sessionId = sessionId;
+            this.turn = turn;
+            this.assistant = assistant;
+            this.toolResults = toolResults == null ? List.of() : List.copyOf(toolResults);
+            this.history = history == null ? List.of() : List.copyOf(history);
+            this.cumulativeUsage = cumulativeUsage == null ? Usage.ZERO : cumulativeUsage;
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.context = context == null ? new RunContext() : context;
+            this.action = action == null ? Action.DEFAULT : action;
+            this.followUpMessages = followUpMessages == null ? List.of() : List.copyOf(followUpMessages);
+        }
+
+        public String sessionId() {
+            return sessionId;
+        }
+
+        public int turn() {
+            return turn;
+        }
+
+        public Message.Assistant assistant() {
+            return assistant;
+        }
+
+        public List<Message.ToolResult> toolResults() {
+            return toolResults;
+        }
+
+        public List<Message> history() {
+            return history;
+        }
+
+        public Usage cumulativeUsage() {
+            return cumulativeUsage;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public RunContext context() {
+            return context;
+        }
+
+        public Action action() {
+            return action;
+        }
+
+        public List<Message> followUpMessages() {
+            return followUpMessages;
         }
 
         public TurnOutcome withAction(Action nextAction, List<Message> nextFollowUps) {
@@ -277,6 +372,7 @@ public interface AgentInterceptor {
                     history,
                     cumulativeUsage,
                     cancellation,
+                    context,
                     nextAction,
                     nextFollowUps);
         }
@@ -296,28 +392,67 @@ public interface AgentInterceptor {
         public TurnOutcome continueWith(Message... messages) {
             return withAction(Action.CONTINUE, List.of(messages));
         }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof TurnOutcome other)) return false;
+            return turn == other.turn
+                    && Objects.equals(sessionId, other.sessionId)
+                    && Objects.equals(assistant, other.assistant)
+                    && Objects.equals(toolResults, other.toolResults)
+                    && Objects.equals(history, other.history)
+                    && Objects.equals(cumulativeUsage, other.cumulativeUsage)
+                    && Objects.equals(cancellation, other.cancellation)
+                    && Objects.equals(context, other.context)
+                    && action == other.action
+                    && Objects.equals(followUpMessages, other.followUpMessages);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                    sessionId,
+                    turn,
+                    assistant,
+                    toolResults,
+                    history,
+                    cumulativeUsage,
+                    cancellation,
+                    context,
+                    action,
+                    followUpMessages);
+        }
+
+        @Override
+        public String toString() {
+            return "TurnOutcome[sessionId=" + sessionId + ", turn=" + turn + ", assistant=" + assistant
+                    + ", toolResults=" + toolResults + ", action=" + action + "]";
+        }
     }
 
-    /** Immutable model call record; {@link #compact} binds to the active {@code Run} on the interceptor thread. */
     record ModelCall(
             String sessionId,
             int turn,
             ChatModel model,
             ChatModel.Request request,
             List<AgentTool<?>> tools,
-            CancellationToken cancellation) {
-
-        static final ThreadLocal<CompactionBinding> ACTIVE_COMPACTOR = new ThreadLocal<>();
+            CancellationToken cancellation,
+            RunContext context) {
 
         record CompactionBinding(
                 Supplier<List<Message>> persistedHistory,
                 BiFunction<Compaction.Request, Supplier<Compaction>, Optional<List<Message>>> dispatch) {}
+
+        static final RunContext.Key<CompactionBinding> COMPACTION_BINDING_KEY =
+                RunContext.Key.of("ji.internal.compactionBinding");
 
         public ModelCall {
             Objects.requireNonNull(model, "model");
             Objects.requireNonNull(request, "request");
             tools = tools == null ? List.of() : List.copyOf(tools);
             cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            context = context == null ? new RunContext() : context;
         }
 
         public ModelCall withModel(ChatModel other) {
@@ -326,17 +461,18 @@ public interface AgentInterceptor {
                     sessionId,
                     turn,
                     other,
-                    new ChatModel.Request(other.info(), request.context(), request.options(), sessionId),
+                    new ChatModel.Request(other.info(), request.prompt(), request.options(), sessionId),
                     tools,
-                    cancellation);
+                    cancellation,
+                    context);
         }
 
         public ModelCall withRequest(ChatModel.Request updated) {
             return new ModelCall(
-                    sessionId, turn, model, Objects.requireNonNull(updated, "updated"), tools, cancellation);
+                    sessionId, turn, model, Objects.requireNonNull(updated, "updated"), tools, cancellation, context);
         }
 
-        /** Replaces or appends tools active for this turn (both declared to the model and executable). */
+        /** Replaces tools active for this turn (both declared to the model and executable). */
         public ModelCall withTools(Collection<? extends AgentTool<?>> updatedTools) {
             Objects.requireNonNull(updatedTools, "updatedTools");
             Map<String, AgentTool<?>> merged = new LinkedHashMap<>();
@@ -347,9 +483,10 @@ public interface AgentInterceptor {
                     sessionId,
                     turn,
                     model,
-                    request.withContext(request.context().withTools(AgentTool.declarations(nextTools))),
+                    request.withPrompt(request.prompt().withTools(AgentTool.declarations(nextTools))),
                     nextTools,
-                    cancellation);
+                    cancellation,
+                    context);
         }
 
         public ModelCall withTool(AgentTool<?> tool) {
@@ -360,32 +497,34 @@ public interface AgentInterceptor {
             return withTools(combined);
         }
 
-        /** Applies an already-computed {@link Compaction} to the active session history and request context. */
         public ModelCall compact(Compaction compaction) {
             Objects.requireNonNull(compaction, "compaction");
             return compact(Compaction.Request.manual(cancellation), ignored -> compaction);
         }
 
         /**
-         * Triggers compaction with a lazy {@code summarizer} evaluated only if no {@code SessionInterceptor}
-         * vetoes or overrides it, computing indices against the true persisted history.
+         * Triggers compaction with a lazy {@code summarizer} evaluated only if no
+         * {@code SessionInterceptor} vetoes or overrides it, computing indices against the true
+         * persisted history.
          */
         public ModelCall compact(Compaction.Request compactionRequest, Function<List<Message>, Compaction> summarizer) {
             Objects.requireNonNull(compactionRequest, "compactionRequest");
             Objects.requireNonNull(summarizer, "summarizer");
-            CompactionBinding binding = ACTIVE_COMPACTOR.get();
-            if (binding == null) {
-                List<Message> base = request.context().messages();
+            CompactionBinding compactionBinding = context.get(COMPACTION_BINDING_KEY);
+            if (compactionBinding == null) {
+                List<Message> base = request.prompt().messages();
                 Compaction c = summarizer.apply(base);
-                if (c == null) return this;
-                return withRequest(request.withContext(request.context().withMessages(c.applyTo(base))));
+                return c == null
+                        ? this
+                        : withRequest(request.withPrompt(request.prompt().withMessages(c.applyTo(base))));
             }
-            return binding.dispatch()
+            return compactionBinding
+                    .dispatch()
                     .apply(
                             compactionRequest,
-                            () -> summarizer.apply(binding.persistedHistory().get()))
-                    .map(msgs ->
-                            withRequest(request.withContext(request.context().withMessages(msgs))))
+                            () -> summarizer.apply(
+                                    compactionBinding.persistedHistory().get()))
+                    .map(msgs -> withRequest(request.withPrompt(request.prompt().withMessages(msgs))))
                     .orElse(this);
         }
     }
@@ -397,15 +536,17 @@ public interface AgentInterceptor {
             Content.ToolCall toolCall,
             AgentTool<?> tool,
             Map<String, Object> arguments,
-            CancellationToken cancellation) {
+            CancellationToken cancellation,
+            RunContext context) {
         public ToolCall {
             Objects.requireNonNull(toolCall, "toolCall");
             arguments = JsonCodec.immutableMap(arguments);
             cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            context = context == null ? new RunContext() : context;
         }
 
         public ToolCall withArguments(Map<String, Object> updated) {
-            return new ToolCall(sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation);
+            return new ToolCall(sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation, context);
         }
     }
 
@@ -414,46 +555,5 @@ public interface AgentInterceptor {
         merged.addAll(base);
         Collections.addAll(merged, extra);
         return merged;
-    }
-}
-
-record FunctionalInterceptor(
-        BiFunction<
-                        AgentInterceptor.RunCall,
-                        AgentInterceptor.Chain<AgentInterceptor.RunCall, AgentResponse>,
-                        AgentResponse>
-                runFn,
-        BiFunction<
-                        AgentInterceptor.TurnCall,
-                        AgentInterceptor.Chain<AgentInterceptor.TurnCall, AgentInterceptor.TurnOutcome>,
-                        AgentInterceptor.TurnOutcome>
-                turnFn,
-        BiFunction<
-                        AgentInterceptor.ModelCall,
-                        AgentInterceptor.Chain<AgentInterceptor.ModelCall, Message.Assistant>,
-                        Message.Assistant>
-                modelFn,
-        BiFunction<AgentInterceptor.ToolCall, AgentInterceptor.Chain<AgentInterceptor.ToolCall, ToolResult>, ToolResult>
-                toolFn)
-        implements AgentInterceptor {
-
-    @Override
-    public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
-        return runFn != null ? runFn.apply(call, next) : next.proceed(call);
-    }
-
-    @Override
-    public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
-        return turnFn != null ? turnFn.apply(call, next) : next.proceed(call);
-    }
-
-    @Override
-    public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
-        return modelFn != null ? modelFn.apply(call, next) : next.proceed(call);
-    }
-
-    @Override
-    public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
-        return toolFn != null ? toolFn.apply(call, next) : next.proceed(call);
     }
 }

@@ -1,18 +1,20 @@
 package io.github.bubbletea007.ji.session;
 
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.Context;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
@@ -79,12 +81,12 @@ public final class Compactor implements AgentInterceptor {
         return total;
     }
 
-    public int estimateTokens(Context context) {
-        if (context == null) return 0;
-        int total = estimateTokens(context.messages());
-        String sys = context.effectiveSystemPrompt();
+    public int estimateTokens(Prompt prompt) {
+        if (prompt == null) return 0;
+        int total = estimateTokens(prompt.messages());
+        String sys = prompt.effectiveSystemPrompt();
         if (!sys.isEmpty()) total += estimateTextTokens(sys) + 4;
-        for (ToolDefinition td : context.tools()) {
+        for (ToolDefinition td : prompt.tools()) {
             total += estimateTextTokens(td.name())
                     + estimateTextTokens(td.description())
                     + estimateTextTokens(JsonCodec.write(td.parameters().toMap()));
@@ -98,10 +100,10 @@ public final class Compactor implements AgentInterceptor {
         return estimateTokens(messages) >= threshold;
     }
 
-    public boolean shouldCompact(Context context, int contextWindow) {
-        if (contextWindow <= 0 || context == null) return false;
+    public boolean shouldCompact(Prompt prompt, int contextWindow) {
+        if (contextWindow <= 0 || prompt == null) return false;
         int threshold = Math.max(1, contextWindow - reserveTokens);
-        return estimateTokens(context) >= threshold;
+        return estimateTokens(prompt) >= threshold;
     }
 
     public List<Message> compact(List<Message> messages) {
@@ -123,11 +125,16 @@ public final class Compactor implements AgentInterceptor {
     }
 
     @Override
+    public EnumSet<Stage> stages() {
+        return EnumSet.of(Stage.MODEL);
+    }
+
+    @Override
     public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
         int window = contextWindowOverride > 0
                 ? contextWindowOverride
                 : call.model().info().contextWindow();
-        Context ctx = call.request().context();
+        Prompt ctx = call.request().prompt();
         CancellationToken cancel = call.cancellation();
         if (ctx.messages().size() > 1 && shouldCompact(ctx, window)) {
             call = call.compact(
@@ -137,7 +144,7 @@ public final class Compactor implements AgentInterceptor {
         try {
             return next.proceed(call);
         } catch (JiException error) {
-            if (isContextOverflow(error) && call.request().context().messages().size() > 1) {
+            if (isContextOverflow(error) && call.request().prompt().messages().size() > 1) {
                 ModelCall recovered = call.compact(
                         new Compaction.Request(Compaction.Reason.OVERFLOW, true, cancel),
                         persisted -> buildCompaction(persisted, null, cancel, true));
@@ -159,8 +166,8 @@ public final class Compactor implements AgentInterceptor {
         String prompt = buildPrompt(older, customInstructions);
         CancellationToken tok = cancel == null ? CancellationToken.none() : cancel;
         Message.Assistant reply = summarizer.chat(
-                Context.of(SUMMARY_SYSTEM, List.of(Message.user(prompt)), List.of()), summarizerOptions, tok, null);
-        if (reply.isError() || reply.stopReason() == StopReason.LENGTH) {
+                Prompt.of(SUMMARY_SYSTEM, List.of(Message.user(prompt)), List.of()), summarizerOptions, tok, null);
+        if (reply.isError() || reply.stopReason() == StopReason.LENGTH || reply.stopReason() == StopReason.REFUSAL) {
             throw new JiException(
                     JiException.Code.SESSION,
                     "Compaction summarizer failed: "

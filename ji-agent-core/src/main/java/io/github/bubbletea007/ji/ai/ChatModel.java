@@ -1,194 +1,219 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.function.Supplier;
 
 /**
- * Stateless, provider-agnostic chat model SPI designed natively for Java 21 virtual threads:
+ * Unified provider-agnostic streaming LLM interface designed natively for Java 21 virtual threads:
  * streams delta events synchronously via {@code onEvent} with zero intermediate queues or extra
- * thread hops.
+ * thread hops, then returns the finalized {@link Message.Assistant}.
  */
 public interface ChatModel {
 
-    /** Immutable snapshot of a single model invocation. */
-    record Request(ModelInfo model, Context context, ChatOptions options, String sessionId) {
+    /** Immutable per-call request envelope passed to {@link #chat}. */
+    record Request(ModelInfo model, Prompt prompt, ChatOptions options, String sessionId) {
         public Request {
             Objects.requireNonNull(model, "model");
-            Objects.requireNonNull(context, "context");
+            Objects.requireNonNull(prompt, "prompt");
             options = options == null ? ChatOptions.defaults() : options;
         }
 
-        public Request(ModelInfo model, Context context, ChatOptions options) {
-            this(model, context, options, null);
+        public Request(ModelInfo model, Prompt prompt, ChatOptions options) {
+            this(model, prompt, options, null);
         }
 
-        public Request withContext(Context updated) {
+        public Request withPrompt(Prompt updated) {
             return new Request(model, updated, options, sessionId);
         }
 
         public Request withOptions(ChatOptions updated) {
-            return new Request(model, context, updated, sessionId);
-        }
-
-        public Request withSessionId(String id) {
-            return new Request(model, context, options, id);
+            return new Request(model, prompt, updated, sessionId);
         }
     }
 
+    /** Model metadata (provider, id, context window, reasoning capability). */
     ModelInfo info();
 
-    /** Executes one model turn from a canonical {@link Request}, pushing incremental {@link AssistantEvent}s. */
+    /** Streams a model response into {@code onEvent} and returns the finalized assistant message. */
     Message.Assistant chat(Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent);
 
+    default Message.Assistant chat(Prompt prompt, ChatOptions options, Consumer<AssistantEvent> onEvent) {
+        return chat(prompt, options, CancellationToken.none(), onEvent);
+    }
+
     default Message.Assistant chat(
-            Context context, ChatOptions options, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
-        return chat(new Request(info(), context, options), cancellation, onEvent);
+            Prompt prompt, ChatOptions options, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
+        return chat(new Request(info(), prompt, options, null), cancellation, onEvent);
     }
 
-    default Message.Assistant chat(Context context, ChatOptions options, Consumer<AssistantEvent> onEvent) {
-        return chat(new Request(info(), context, options), CancellationToken.none(), onEvent);
+    default Message.Assistant complete(Prompt prompt) {
+        return chat(prompt, ChatOptions.defaults(), CancellationToken.none(), e -> {});
     }
 
-    default Message.Assistant complete(Context context) {
-        return chat(new Request(info(), context, ChatOptions.defaults()), CancellationToken.none(), null);
+    default Message.Assistant complete(Prompt prompt, ChatOptions options) {
+        return chat(prompt, options, CancellationToken.none(), e -> {});
     }
 
-    default Message.Assistant complete(Context context, ChatOptions options) {
-        return chat(new Request(info(), context, options), CancellationToken.none(), null);
+    default Message.Assistant complete(Prompt prompt, ChatOptions options, CancellationToken cancellation) {
+        return chat(prompt, options, cancellation, e -> {});
     }
 
-    default <T> T complete(Context context, Class<T> outputType) {
-        return complete(context, ChatOptions.defaults(), TypeToken.of(outputType));
+    default <T> T complete(Prompt prompt, Class<T> outputType) {
+        return complete(prompt, ChatOptions.defaults(), TypeToken.of(outputType));
     }
 
-    default <T> T complete(Context context, TypeToken<T> outputType) {
-        return complete(context, ChatOptions.defaults(), outputType);
+    default <T> T complete(Prompt prompt, TypeToken<T> outputType) {
+        return complete(prompt, ChatOptions.defaults(), outputType);
     }
 
-    default <T> T complete(Context context, ChatOptions options, Class<T> outputType) {
-        return complete(context, options, TypeToken.of(outputType));
+    default <T> T complete(Prompt prompt, ChatOptions options, Class<T> outputType) {
+        return complete(prompt, options, TypeToken.of(outputType));
     }
 
-    default <T> T complete(Context context, ChatOptions options, TypeToken<T> outputType) {
-        Objects.requireNonNull(context, "context");
+    default <T> T complete(Prompt prompt, ChatOptions options, TypeToken<T> outputType) {
+        Objects.requireNonNull(prompt, "prompt");
         Objects.requireNonNull(outputType, "outputType");
         ChatOptions withFormat = (options == null ? ChatOptions.defaults() : options)
                 .toBuilder().responseFormat(outputType.jsonSchema()).build();
-        return outputType.parse(complete(context, withFormat));
+        Message.Assistant reply = complete(prompt, withFormat);
+        if (reply.isRefusal()) {
+            throw new JiException(
+                    JiException.Code.GUARDRAIL,
+                    reply.errorMessage() != null && !reply.errorMessage().isBlank()
+                            ? "Model refused structured output request: " + reply.errorMessage()
+                            : "Model refused structured output request");
+        }
+        return outputType.parse(reply);
     }
 
     /**
-     * Wraps this model with the single stream-safe retry layer on retryable provider/timeout
-     * failures (honoring {@link JiException#retryable()} and {@link JiException#retryAfter()}).
-     * Retries occur only if no {@link AssistantEvent} delta has been emitted yet.
+     * Returns a stream-safe retrying wrapper using {@link RetryPolicy#of(int)} default backoff settings.
      */
-    default ChatModel withRetry(int maxAttempts) {
-        int limit = Math.max(1, maxAttempts);
-        ChatModel primary = this;
-        return wrap(primary::info, (request, cancellation, onEvent) -> {
-            CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
-            JiException last = null;
-            for (int i = 0; i < limit; i++) {
-                cancel.throwIfCancelled();
-                AtomicBoolean emitted = new AtomicBoolean();
-                try {
-                    return primary.chat(request, cancel, trackEmitted(onEvent, emitted));
-                } catch (JiException e) {
-                    if (emitted.get() || (!e.retryable() && !e.is(JiException.Code.TIMEOUT))) throw e;
-                    last = e;
-                    if (i + 1 < limit) cancel.sleep(computeRetryDelay(e, i));
-                }
-            }
-            throw last;
-        });
+    default ChatModel withRetry(int maxRetries) {
+        return withRetry(RetryPolicy.of(maxRetries));
     }
 
     /**
-     * Wraps this model with a stream-safe fallback to {@code backup} on provider/timeout/auth
-     * errors. Falls back only if no {@link AssistantEvent} delta has been emitted yet.
+     * Returns a stream-safe retrying wrapper using {@code policy}: retries retryable
+     * {@link JiException}s with jittered exponential backoff (honoring capped {@code Retry-After})
+     * ONLY if no {@link AssistantEvent} has been emitted yet, preventing duplicate mid-stream output.
      */
-    default ChatModel withFallback(ChatModel backup) {
-        Objects.requireNonNull(backup, "backup");
-        ChatModel primary = this;
-        return wrap(primary::info, (request, cancellation, onEvent) -> {
-            CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
-            cancel.throwIfCancelled();
-            AtomicBoolean emitted = new AtomicBoolean();
-            try {
-                return primary.chat(request, cancel, trackEmitted(onEvent, emitted));
-            } catch (JiException e) {
-                boolean eligible = e.is(JiException.Code.PROVIDER)
-                        || e.is(JiException.Code.TIMEOUT)
-                        || e.is(JiException.Code.AUTH);
-                if (emitted.get() || !eligible) throw e;
-                cancel.throwIfCancelled();
-                return backup.chat(
-                        new Request(backup.info(), request.context(), request.options(), request.sessionId()),
-                        cancel,
-                        onEvent);
-            }
-        });
-    }
-
-    /** Creates a virtual/routing {@link ChatModel} that selects a target physical model per request. */
-    static ChatModel routed(ModelInfo virtualInfo, Function<Request, ChatModel> router) {
-        Objects.requireNonNull(virtualInfo, "virtualInfo");
-        Objects.requireNonNull(router, "router");
-        return wrap(() -> virtualInfo, (request, cancellation, onEvent) -> {
-            Objects.requireNonNull(request, "request");
-            ChatModel target = Objects.requireNonNull(router.apply(request), "router returned null ChatModel");
-            return target.chat(
-                    new Request(target.info(), request.context(), request.options(), request.sessionId()),
-                    cancellation,
-                    onEvent);
-        });
-    }
-
-    private static ChatModel wrap(Supplier<ModelInfo> info, ChatFn fn) {
+    default ChatModel withRetry(RetryPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        if (policy.maxRetries() == 0) return this;
+        ChatModel self = this;
         return new ChatModel() {
             @Override
             public ModelInfo info() {
-                return info.get();
+                return self.info();
             }
 
             @Override
             public Message.Assistant chat(
                     Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
-                return fn.call(request, cancellation, onEvent);
+                CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
+                Consumer<AssistantEvent> sink = onEvent == null ? e -> {} : onEvent;
+                int attempt = 0;
+                while (true) {
+                    AtomicBoolean emitted = new AtomicBoolean();
+                    try {
+                        return self.chat(request, cancel, ev -> {
+                            emitted.set(true);
+                            sink.accept(ev);
+                        });
+                    } catch (JiException err) {
+                        if (!err.retryable() || emitted.get() || attempt >= policy.maxRetries()) throw err;
+                        attempt++;
+                        Duration delay = policy.computeDelay(attempt, err.retryAfter());
+                        cancel.sleep(delay);
+                    }
+                }
             }
         };
     }
 
-    private static Consumer<AssistantEvent> trackEmitted(Consumer<AssistantEvent> onEvent, AtomicBoolean emitted) {
-        return onEvent == null
-                ? null
-                : ev -> {
-                    emitted.set(true);
-                    onEvent.accept(ev);
-                };
+    /**
+     * Returns a failover wrapper that tries {@code this} followed by {@code backups} in order when a
+     * model fails with a non-abort {@link JiException} before emitting any {@link AssistantEvent}.
+     */
+    default ChatModel withFallback(ChatModel... backups) {
+        Objects.requireNonNull(backups, "backups");
+        return withFallback(List.of(backups));
     }
 
-    private static Duration computeRetryDelay(JiException e, int attempt) {
-        Duration hinted = e.retryAfter();
-        if (hinted != null) {
-            if (hinted.toMillis() > 60_000) {
-                throw new JiException(
-                        JiException.Code.PROVIDER, "Retry delay exceeds 60s cap: " + hinted.toMillis() + "ms", e);
-            }
-            return hinted.isNegative() ? Duration.ZERO : hinted;
+    /**
+     * Returns a failover wrapper that tries {@code this} followed by {@code backups} in order when a
+     * model fails with a non-abort {@link JiException} before emitting any {@link AssistantEvent}.
+     */
+    default ChatModel withFallback(List<ChatModel> backups) {
+        Objects.requireNonNull(backups, "backups");
+        List<ChatModel> chain = new ArrayList<>(1 + backups.size());
+        chain.add(this);
+        for (ChatModel backup : backups) {
+            chain.add(Objects.requireNonNull(backup, "backup"));
         }
-        double exp = Math.min(0.5 * Math.pow(2, attempt), 8.0) * 1000.0;
-        return Duration.ofMillis(
-                (long) (exp * (1.0 - ThreadLocalRandom.current().nextDouble() * 0.25)));
-    }
-}
+        if (chain.size() == 1) return this;
+        List<ChatModel> immutableChain = List.copyOf(chain);
+        ChatModel primary = this;
+        return new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return primary.info();
+            }
 
-@FunctionalInterface
-interface ChatFn {
-    Message.Assistant call(ChatModel.Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent);
+            @Override
+            public Message.Assistant chat(
+                    Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
+                Consumer<AssistantEvent> sink = onEvent == null ? e -> {} : onEvent;
+                JiException lastError = null;
+                for (int i = 0; i < immutableChain.size(); i++) {
+                    ChatModel target = immutableChain.get(i);
+                    AtomicBoolean emitted = new AtomicBoolean();
+                    Request targetReq = target == primary
+                            ? request
+                            : new Request(target.info(), request.prompt(), request.options(), request.sessionId());
+                    try {
+                        return target.chat(targetReq, cancellation, ev -> {
+                            emitted.set(true);
+                            sink.accept(ev);
+                        });
+                    } catch (JiException err) {
+                        if (err.code() == JiException.Code.ABORTED || emitted.get() || i == immutableChain.size() - 1) {
+                            throw err;
+                        }
+                        lastError = err;
+                    }
+                }
+                throw lastError != null
+                        ? lastError
+                        : new JiException(JiException.Code.PROVIDER, "All fallback models failed");
+            }
+        };
+    }
+
+    /** Dynamically resolves a {@link ChatModel} per request (for multi-tenant or hot-swapped routing). */
+    static ChatModel dynamic(ModelInfo defaultInfo, java.util.function.Function<Request, ChatModel> router) {
+        Objects.requireNonNull(defaultInfo, "defaultInfo");
+        Objects.requireNonNull(router, "router");
+        return new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return defaultInfo;
+            }
+
+            @Override
+            public Message.Assistant chat(
+                    Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
+                ChatModel target = Objects.requireNonNull(router.apply(request), "router returned null ChatModel");
+                return target.chat(
+                        new Request(target.info(), request.prompt(), request.options(), request.sessionId()),
+                        cancellation,
+                        onEvent);
+            }
+        };
+    }
 }

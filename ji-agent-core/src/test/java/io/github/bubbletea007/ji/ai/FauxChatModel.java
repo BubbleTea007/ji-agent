@@ -11,10 +11,10 @@ import java.util.function.Consumer;
 /** Deterministic in-memory {@link ChatModel} for unit tests. */
 public final class FauxChatModel implements ChatModel {
     private final ModelInfo info;
-    private final ConcurrentLinkedQueue<BiFunction<Context, ChatOptions, Message.Assistant>> queue =
+    private final ConcurrentLinkedQueue<BiFunction<Prompt, ChatOptions, Message.Assistant>> queue =
             new ConcurrentLinkedQueue<>();
     private final CopyOnWriteArrayList<ChatModel.Request> requests = new CopyOnWriteArrayList<>();
-    private volatile BiFunction<Context, ChatOptions, Message.Assistant> fallback;
+    private volatile BiFunction<Prompt, ChatOptions, Message.Assistant> fallback;
 
     public FauxChatModel() {
         this(ModelInfo.of("faux", "faux-model"));
@@ -44,7 +44,7 @@ public final class FauxChatModel implements ChatModel {
         return this;
     }
 
-    public FauxChatModel onRequest(BiFunction<Context, ChatOptions, Message.Assistant> responder) {
+    public FauxChatModel onRequest(BiFunction<Prompt, ChatOptions, Message.Assistant> responder) {
         this.fallback = Objects.requireNonNull(responder, "responder");
         return this;
     }
@@ -72,16 +72,16 @@ public final class FauxChatModel implements ChatModel {
     public Message.Assistant chat(
             ChatModel.Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
         Objects.requireNonNull(request, "request");
-        Context context = request.context();
+        Prompt prompt = request.prompt();
         ChatOptions opts = request.options();
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
-        requests.add(new ChatModel.Request(info, context, opts, request.sessionId()));
+        requests.add(new ChatModel.Request(info, prompt, opts, request.sessionId()));
         Consumer<AssistantEvent> emit = onEvent == null ? e -> {} : onEvent;
         cancel.throwIfCancelled();
-        BiFunction<Context, ChatOptions, Message.Assistant> fn = queue.poll();
+        BiFunction<Prompt, ChatOptions, Message.Assistant> fn = queue.poll();
         if (fn == null) fn = fallback;
         if (fn == null) throw new IllegalStateException("FauxChatModel has no scripted response");
-        Message.Assistant reply = fn.apply(context, opts);
+        Message.Assistant reply = fn.apply(prompt, opts);
         for (Content b : reply.content()) {
             cancel.throwIfCancelled();
             switch (b) {

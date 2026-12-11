@@ -115,7 +115,9 @@ public final class AgentTools {
     private static AgentTool<Map<String, Object>> bind(Object target, Method invocable, Method meta, Tool ann) {
         String name = ann.name().isBlank() ? meta.getName() : ann.name().trim();
         Description dm = meta.getAnnotation(Description.class);
-        String desc = !ann.value().isBlank() ? ann.value() : (dm != null ? dm.value() : "");
+        String desc = !ann.description().isBlank()
+                ? ann.description()
+                : (!ann.value().isBlank() ? ann.value() : (dm != null ? dm.value() : ""));
         Parameter[] params = invocable.getParameterCount() == meta.getParameterCount()
                 ? meta.getParameters()
                 : invocable.getParameters();

@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -21,21 +22,23 @@ import io.github.bubbletea007.ji.ai.TypeToken;
  */
 public final class AgentStream {
     private final BooleanSupplier hasBaseTools;
+    private final Executor executor;
     private final Function<Run.Config, AgentResponse> runner;
-    private AgentEvent.Listener sink = AgentEvent.Listener.NONE;
+    private final List<Consumer<AgentEvent>> eventListeners = new ArrayList<>();
     private final List<AgentTool<?>> extraTools = new ArrayList<>();
     private final List<AgentInterceptor> extraInterceptors = new ArrayList<>();
     private ChatOptions optionOverrides;
     private CancellationToken cancellation;
     private String parentToolCallId;
 
-    AgentStream(BooleanSupplier hasBaseTools, Function<Run.Config, AgentResponse> runner) {
+    AgentStream(BooleanSupplier hasBaseTools, Executor executor, Function<Run.Config, AgentResponse> runner) {
         this.hasBaseTools = Objects.requireNonNull(hasBaseTools);
+        this.executor = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
         this.runner = Objects.requireNonNull(runner);
     }
 
     public AgentStream onEvent(Consumer<AgentEvent> h) {
-        sink = sink.andThen(Objects.requireNonNull(h));
+        eventListeners.add(Objects.requireNonNull(h));
         return this;
     }
 
@@ -73,32 +76,39 @@ public final class AgentStream {
         });
     }
 
-    public AgentStream withOptions(ChatOptions opts) {
+    public AgentStream onHandoff(Consumer<AgentEvent.Handoff> h) {
+        Objects.requireNonNull(h);
+        return onEvent(e -> {
+            if (e instanceof AgentEvent.Handoff handoff) h.accept(handoff);
+        });
+    }
+
+    public AgentStream options(ChatOptions opts) {
         optionOverrides = opts == null ? null : (optionOverrides == null ? opts : optionOverrides.merge(opts));
         return this;
     }
 
-    public AgentStream withTools(AgentTool<?>... tools) {
+    public AgentStream tools(AgentTool<?>... tools) {
         if (tools != null) for (var t : tools) extraTools.add(Objects.requireNonNull(t));
         return this;
     }
 
-    public AgentStream withToolsFrom(Object target) {
+    public AgentStream toolsFrom(Object target) {
         extraTools.addAll(AgentTools.from(target));
         return this;
     }
 
-    public AgentStream withInterceptor(AgentInterceptor i) {
+    public AgentStream interceptor(AgentInterceptor i) {
         extraInterceptors.add(Objects.requireNonNull(i));
         return this;
     }
 
-    public AgentStream withCancellation(CancellationToken token) {
+    public AgentStream cancellation(CancellationToken token) {
         cancellation = token;
         return this;
     }
 
-    AgentStream withParentToolCallId(String id) {
+    AgentStream parentToolCallId(String id) {
         parentToolCallId = id;
         return this;
     }
@@ -123,26 +133,15 @@ public final class AgentStream {
 
     public CompletableFuture<AgentResponse> completeAsync() {
         Run.Config base = buildConfig();
-        CancellationToken asyncCancel = CancellationToken.linked(base.cancellation());
-        Run.Config asyncCfg = new Run.Config(
-                base.options(),
-                base.extraTools(),
-                base.extraInterceptors(),
-                base.events(),
-                asyncCancel,
-                base.parentToolCallId());
-        CompletableFuture<AgentResponse> future = new CompletableFuture<>();
-        future.whenComplete((res, err) -> {
-            if (future.isCancelled()) asyncCancel.cancel();
-        });
-        Thread.ofVirtual().name("ji-agent-async").start(() -> {
-            try (asyncCancel) {
-                future.complete(runner.apply(asyncCfg));
-            } catch (Throwable e) {
-                future.completeExceptionally(e);
-            }
-        });
-        return future;
+        return runAsync(
+                base.cancellation(),
+                asyncCancel -> runner.apply(new Run.Config(
+                        base.options(),
+                        base.extraTools(),
+                        base.extraInterceptors(),
+                        base.eventListeners(),
+                        asyncCancel,
+                        base.parentToolCallId())));
     }
 
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(Class<T> type) {
@@ -152,21 +151,27 @@ public final class AgentStream {
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(TypeToken<T> type, Agent.OutputMode mode) {
         Objects.requireNonNull(type, "type");
         Run.Config base = buildConfig();
-        CancellationToken asyncCancel = CancellationToken.linked(base.cancellation());
-        AgentStream snapshot = new AgentStream(hasBaseTools, runner);
-        snapshot.sink = base.events();
-        snapshot.extraTools.addAll(base.extraTools());
-        snapshot.extraInterceptors.addAll(base.extraInterceptors());
-        snapshot.optionOverrides = base.options();
-        snapshot.cancellation = asyncCancel;
-        snapshot.parentToolCallId = base.parentToolCallId();
-        CompletableFuture<AgentResponse.Structured<T>> future = new CompletableFuture<>();
+        return runAsync(base.cancellation(), asyncCancel -> {
+            AgentStream snapshot = new AgentStream(hasBaseTools, executor, runner);
+            snapshot.eventListeners.addAll(base.eventListeners());
+            snapshot.extraTools.addAll(base.extraTools());
+            snapshot.extraInterceptors.addAll(base.extraInterceptors());
+            snapshot.optionOverrides = base.options();
+            snapshot.cancellation = asyncCancel;
+            snapshot.parentToolCallId = base.parentToolCallId();
+            return snapshot.complete(type, mode);
+        });
+    }
+
+    private <R> CompletableFuture<R> runAsync(CancellationToken parent, Function<CancellationToken, R> task) {
+        CancellationToken asyncCancel = CancellationToken.linked(parent);
+        CompletableFuture<R> future = new CompletableFuture<>();
         future.whenComplete((res, err) -> {
             if (future.isCancelled()) asyncCancel.cancel();
         });
-        Thread.ofVirtual().name("ji-agent-async").start(() -> {
+        executor.execute(() -> {
             try (asyncCancel) {
-                future.complete(snapshot.complete(type, mode));
+                future.complete(task.apply(asyncCancel));
             } catch (Throwable e) {
                 future.completeExceptionally(e);
             }
@@ -183,7 +188,7 @@ public final class AgentStream {
                 optionOverrides,
                 List.copyOf(extraTools),
                 List.copyOf(extraInterceptors),
-                sink,
+                List.copyOf(eventListeners),
                 cancellation,
                 parentToolCallId);
     }

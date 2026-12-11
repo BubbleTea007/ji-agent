@@ -30,8 +30,25 @@ public final class ModelRegistry {
         return registry;
     }
 
-    /** Registers a model under its canonical {@code provider/id} key. */
+    /**
+     * Registers a model under its canonical {@code provider/id} key, failing fast if a different
+     * {@link ChatModel} instance is already registered under that key (use {@link #replace(ChatModel)}
+     * to overwrite intentionally).
+     */
     public ModelRegistry register(ChatModel model) {
+        Objects.requireNonNull(model, "model");
+        String key = canonicalKey(model.info().provider(), model.info().id());
+        ChatModel existing = models.putIfAbsent(key, model);
+        if (existing != null && existing != model) {
+            throw new JiException(
+                    JiException.Code.INVALID_CONFIG,
+                    "Duplicate model key '" + key + "' in ModelRegistry; assign a distinct provider or use replace()");
+        }
+        return this;
+    }
+
+    /** Registers or replaces a model under its canonical {@code provider/id} key. */
+    public ModelRegistry replace(ChatModel model) {
         Objects.requireNonNull(model, "model");
         models.put(canonicalKey(model.info().provider(), model.info().id()), model);
         return this;

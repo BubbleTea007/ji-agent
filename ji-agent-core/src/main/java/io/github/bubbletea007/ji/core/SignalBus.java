@@ -28,8 +28,15 @@ public final class SignalBus implements AutoCloseable {
 
     private record EntryKey(Key<?> signal, String id) {}
 
+    private static final int MAX_BUFFERED_SIGNALS = 1024;
+
     private final Map<EntryKey, CompletableFuture<Object>> waiters = new HashMap<>();
-    private final Map<EntryKey, Object> buffered = new HashMap<>();
+    private final Map<EntryKey, Object> buffered = new LinkedHashMap<>(16, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<EntryKey, Object> eldest) {
+            return size() > MAX_BUFFERED_SIGNALS;
+        }
+    };
     private boolean closed;
 
     public <T> DeliveryStatus deliver(Key<T> signal, String id, T payload) {
@@ -62,9 +69,7 @@ public final class SignalBus implements AutoCloseable {
             future = new CompletableFuture<>();
             if (waiters.putIfAbsent(k, future) != null) throw new IllegalStateException("Duplicate waiter: " + id);
         }
-        Runnable onCancel = () -> future.cancel(false);
-        tok.onCancel(onCancel);
-        try {
+        try (CancellationToken.Subscription ignored = tok.onCancel(() -> future.cancel(false))) {
             Object raw =
                     timeout == null ? future.get() : future.get(Math.max(0, timeout.toMillis()), TimeUnit.MILLISECONDS);
             return Optional.of(signal.type().cast(raw));
@@ -83,7 +88,6 @@ public final class SignalBus implements AutoCloseable {
         } catch (ExecutionException e) {
             throw new JiException(JiException.Code.INTERNAL, "Signal wait failed", e.getCause());
         } finally {
-            tok.removeListener(onCancel);
             synchronized (this) {
                 waiters.remove(k, future);
             }

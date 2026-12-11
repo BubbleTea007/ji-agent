@@ -18,86 +18,47 @@ import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Schema;
 
 /**
- * KV-cache-preserving progressive tool discovery plugin for large tool catalogs (e.g. dozens or
- * hundreds of MCP / domain tools).
+ * KV-cache-stable progressive tool discovery {@link AgentPlugin}.
  *
- * <p>Registers every catalog tool with {@link AgentTool.Exposure#DEFERRED} so it never enters the
- * model's prompt prefix, exposing only two fixed meta-tools ({@code search_tools} and
- * {@code invoke_tool}). Default retrieval uses zero-dependency camelCase/snake_case + CJK bigram
- * tokenization with BM25 IDF scoring, and supports an optional pluggable {@link Retriever} for
- * custom semantic/embedding reranking.
+ * <p>Registers large tool catalogs as {@link AgentTool.Exposure#DEFERRED} and exposes only two
+ * fixed top-level tools ({@code search_tools} and {@code invoke_tool}), preserving prompt prefix
+ * cache hits while supporting zero-dependency camelCase/snake_case + CJK bigram BM25 search or a
+ * custom {@link Retriever}.
  */
 public final class ToolSearch implements AgentPlugin {
-    public static final String DEFAULT_SEARCH_TOOL = "search_tools";
-    public static final String DEFAULT_INVOKE_TOOL = "invoke_tool";
-    public static final int DEFAULT_MAX_RESULTS = 8;
+    private static final int DEFAULT_LIMIT = 5;
     private static final double BM25_K1 = 1.5;
     private static final double BM25_B = 0.75;
+    private static final Schema SEARCH_SCHEMA = Schema.object()
+            .required("query", Schema.string("Keywords describing the capability or tool needed."))
+            .optional("limit", Schema.integer("Maximum number of matching tools to return (1..20, default 5)."))
+            .build();
 
-    /** Pluggable custom retriever (e.g. embedding / reranker) overriding built-in BM25 ranking. */
+    /** Pluggable retrieval backend for ranking deferred tools against a natural-language query. */
     @FunctionalInterface
     public interface Retriever {
-        List<AgentTool<?>> retrieve(String query, List<AgentTool<?>> catalog, int limit);
+        List<AgentTool<?>> search(String query, List<AgentTool<?>> catalog, int limit);
     }
 
     public record SearchInput(
-            @Description("Keywords describing the capability, domain, or tool name to search for. Use '*' to list.")
+            @Description("Keywords describing the capability or tool needed.")
             String query,
 
-            @Description("Optional maximum number of matching tools to return.")
+            @Description("Maximum number of matching tools to return (1..20, default 5).")
             Optional<Integer> limit) {}
 
-    private record IndexedTool(
-            AgentTool<?> tool,
-            String nameLower,
-            String descLower,
-            Set<String> nameTokens,
-            Set<String> paramTokens,
-            Map<String, Integer> termFreq,
-            int docLength) {}
+    private final List<AgentTool<?>> catalog;
+    private final Retriever retriever;
+    private final int defaultLimit;
 
-    private final List<IndexedTool> catalog;
-    private final List<AgentTool<?>> catalogTools;
-    private final Set<String> catalogNames;
-    private final Map<String, Integer> docFreq;
-    private final double avgDocLength;
-    private final Retriever customRetriever;
-    private final int maxResults;
-    private final String searchToolName;
-    private final String invokeToolName;
-
-    private ToolSearch(
-            Collection<? extends AgentTool<?>> tools,
-            int maxResults,
-            String searchToolName,
-            String invokeToolName,
-            Retriever customRetriever) {
+    private ToolSearch(List<AgentTool<?>> catalog, Retriever retriever, int defaultLimit) {
         Map<String, AgentTool<?>> dedup = new LinkedHashMap<>();
-        if (tools != null) {
-            for (AgentTool<?> t : tools) {
-                Objects.requireNonNull(t, "tool");
-                if (t.metadata().exposure() != AgentTool.Exposure.HIDDEN) {
-                    dedup.put(t.name(), t);
-                }
-            }
+        for (AgentTool<?> tool : catalog) {
+            if (tool != null) dedup.put(tool.name(), tool.withExposure(AgentTool.Exposure.DEFERRED));
         }
-        this.catalog = dedup.values().stream().map(ToolSearch::index).toList();
-        this.catalogTools = this.catalog.stream().map(IndexedTool::tool).toList();
-        this.catalogNames = Set.copyOf(dedup.keySet());
-        Map<String, Integer> df = new HashMap<>();
-        long totalLen = 0;
-        for (IndexedTool item : this.catalog) {
-            totalLen += item.docLength();
-            for (String term : item.termFreq().keySet()) {
-                df.merge(term, 1, Integer::sum);
-            }
-        }
-        this.docFreq = Map.copyOf(df);
-        this.avgDocLength = this.catalog.isEmpty() ? 1.0 : Math.max(1.0, (double) totalLen / this.catalog.size());
-        this.customRetriever = customRetriever;
-        this.maxResults = maxResults;
-        this.searchToolName = searchToolName;
-        this.invokeToolName = invokeToolName;
+        this.catalog = List.copyOf(dedup.values());
+        this.retriever = retriever != null ? retriever : new Bm25Retriever(this.catalog);
+        this.defaultLimit = defaultLimit;
     }
 
     public static ToolSearch of(AgentTool<?>... tools) {
@@ -112,317 +73,230 @@ public final class ToolSearch implements AgentPlugin {
         return new Builder();
     }
 
-    public int size() {
-        return catalog.size();
+    public List<AgentTool<?>> catalog() {
+        return catalog;
     }
 
-    /** Ranks and returns up to {@code limit} matching tools from the deferred catalog. */
     public List<AgentTool<?>> search(String query, int limit) {
-        if (catalog.isEmpty()) return List.of();
-        int cap = Math.max(1, Math.min(limit <= 0 ? maxResults : limit, catalog.size()));
-        String q = query == null ? "" : query.trim();
-        if (q.isEmpty() || "*".equals(q) || "all".equalsIgnoreCase(q)) {
-            return catalogTools.subList(0, cap);
-        }
-        if (customRetriever != null) {
-            List<AgentTool<?>> custom = customRetriever.retrieve(q, catalogTools, cap);
-            return custom == null ? List.of() : custom.stream().limit(cap).toList();
-        }
-        String qLower = q.toLowerCase(Locale.ROOT);
-        List<String> queryTerms = tokenizeUnique(q);
-        record Scored(AgentTool<?> tool, double score, int order) {}
-        List<Scored> matches = new ArrayList<>();
-        for (int i = 0; i < catalog.size(); i++) {
-            IndexedTool item = catalog.get(i);
-            double s = score(item, qLower, queryTerms);
-            if (s > 0.0) matches.add(new Scored(item.tool(), s, i));
-        }
-        matches.sort(Comparator.comparingDouble(Scored::score).reversed().thenComparingInt(Scored::order));
-        return matches.stream().limit(cap).map(Scored::tool).toList();
+        int capped = Math.max(1, Math.min(20, limit <= 0 ? defaultLimit : limit));
+        if (query == null || query.isBlank() || catalog.isEmpty()) return List.of();
+        List<AgentTool<?>> hits = retriever.search(query, catalog, capped);
+        if (hits == null || hits.isEmpty()) return List.of();
+        return hits.size() <= capped ? List.copyOf(hits) : List.copyOf(hits.subList(0, capped));
     }
 
     @Override
     public void configure(Agent.Builder builder) {
         Objects.requireNonNull(builder, "builder");
-        for (IndexedTool item : catalog) {
-            builder.tool(item.tool().exposure(AgentTool.Exposure.DEFERRED));
+        builder.tools(catalog);
+        builder.tool(searchTool());
+        builder.tool(invokeTool());
+        if (!catalog.isEmpty()) {
+            builder.appendSystemPrompt("Additional deferred tools ("
+                    + catalog.size()
+                    + " total) are available via `search_tools` and executed via `invoke_tool`.");
         }
+    }
 
-        AgentTool<SearchInput> searchTool = AgentTool.of(
-                        searchToolName,
-                        "Search the on-demand tool catalog by keyword and return matching tool names and JSON schemas.",
-                        SearchInput.class,
-                        (input, ctx) -> {
-                            int requested = input.limit().orElse(maxResults);
-                            int effective = Math.max(1, Math.min(requested, maxResults * 2));
-                            List<AgentTool<?>> found = search(input.query(), effective);
-                            List<Map<String, Object>> specs = new ArrayList<>(found.size());
-                            for (AgentTool<?> t : found) {
-                                Map<String, Object> spec = new LinkedHashMap<>();
-                                spec.put("name", t.name());
-                                spec.put("description", t.description());
-                                spec.put("readOnly", t.metadata().annotations().readOnly());
-                                spec.put(
-                                        "destructive",
-                                        t.metadata().annotations().destructive());
-                                spec.put("parameters", t.parameters().toMap());
-                                specs.add(spec);
+    private AgentTool<SearchInput> searchTool() {
+        return AgentTool.of(
+                        "search_tools",
+                        "Search available deferred tools by keyword and return their names, descriptions, and JSON parameter schemas.",
+                        SEARCH_SCHEMA,
+                        args -> {
+                            String query = args != null && args.get("query") instanceof String s ? s : "";
+                            Optional<Integer> limit = args != null && args.get("limit") instanceof Number n
+                                    ? Optional.of(n.intValue())
+                                    : Optional.empty();
+                            return new SearchInput(query, limit);
+                        },
+                        (in, ctx) -> {
+                            int lim = in.limit().orElse(defaultLimit);
+                            List<AgentTool<?>> matches = search(in.query(), lim);
+                            if (matches.isEmpty()) {
+                                return ToolResult.text("No matching tools found for query: " + in.query());
                             }
-                            Map<String, Object> payload = new LinkedHashMap<>();
-                            payload.put("totalCatalogTools", catalog.size());
-                            payload.put("returned", specs.size());
-                            payload.put("matches", specs);
+                            List<Map<String, Object>> payload = new ArrayList<>(matches.size());
+                            for (AgentTool<?> t : matches) {
+                                payload.add(JsonCodec.obj(
+                                        "name", t.name(),
+                                        "description", t.description(),
+                                        "parameters", t.parameters().toMap()));
+                            }
                             return ToolResult.text(JsonCodec.write(payload));
                         })
-                .readOnly()
-                .guidelines("There are "
-                        + catalog.size()
-                        + " specialized tools available on demand. Call `"
-                        + searchToolName
-                        + "` to discover tool names and exact parameter schemas before calling `"
-                        + invokeToolName
-                        + "`.");
+                .readOnly();
+    }
 
-        Schema invokeSchema = Schema.object()
-                .required("name", Schema.string("Exact tool name returned by " + searchToolName + "."))
-                .required(
-                        "arguments",
-                        Schema.object()
-                                .description("Arguments object matching the target tool's parameter schema.")
-                                .additionalProperties(true)
-                                .build())
+    private AgentTool<Map<String, Object>> invokeTool() {
+        Schema schema = Schema.object()
+                .required("name", Schema.string("Exact name of a deferred tool returned by search_tools."))
+                .optional(
+                        "arguments", Schema.object().additionalProperties(true).build())
                 .build();
-
-        @SuppressWarnings("unchecked")
-        AgentTool<Map<String, Object>> invokeTool = AgentTool.ofMap(
-                invokeToolName,
-                "Invoke a deferred tool discovered via " + searchToolName + " with its JSON arguments.",
-                invokeSchema,
+        return AgentTool.ofMap(
+                "invoke_tool",
+                "Invoke a deferred tool discovered via search_tools by exact name and JSON arguments.",
+                schema,
                 false,
-                (input, ctx) -> {
-                    Object rawName = input.get("name");
-                    if (!(rawName instanceof String name) || name.isBlank()) {
-                        return ToolResult.error("Missing required tool name.");
-                    }
-                    if (!catalogNames.contains(name)) {
-                        return ToolResult.error("Tool \""
-                                + name
-                                + "\" is not in the searchable catalog. Call `"
-                                + searchToolName
-                                + "` first.");
-                    }
-                    Object rawArgs = input.get("arguments");
-                    Map<String, Object> args = rawArgs instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
-                    return ctx.callTool(name, args);
+                (args, ctx) -> {
+                    String name = args.get("name") instanceof String s ? s : null;
+                    if (name == null || name.isBlank()) return ToolResult.error("Tool name is required.");
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> toolArgs =
+                            args.get("arguments") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+                    return ctx.callTool(name, toolArgs);
                 });
-
-        builder.tool(searchTool).tool(invokeTool);
     }
 
-    private double score(IndexedTool item, String qLower, List<String> queryTerms) {
-        double total = 0.0;
-        if (item.nameLower().equals(qLower)) total += 100.0;
-        else if (item.nameLower().contains(qLower)) total += 25.0;
-        if (item.descLower().contains(qLower)) total += 10.0;
+    public static final class Builder {
+        private final List<AgentTool<?>> tools = new ArrayList<>();
+        private Retriever retriever;
+        private int defaultLimit = DEFAULT_LIMIT;
 
-        int n = catalog.size();
-        for (String term : queryTerms) {
-            int df = docFreq.getOrDefault(term, 0);
-            if (df == 0) continue;
-            double idf = Math.log((n - df + 0.5) / (df + 0.5) + 1.0);
-            int tf = item.termFreq().getOrDefault(term, 0);
-            if (tf > 0) {
-                double norm = tf
-                        * (BM25_K1 + 1.0)
-                        / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (item.docLength() / avgDocLength)));
-                double fieldBoost = item.nameTokens().contains(term)
-                        ? 3.0
-                        : (item.paramTokens().contains(term) ? 1.6 : 1.0);
-                total += idf * norm * fieldBoost;
+        public Builder tool(AgentTool<?> tool) {
+            if (tool != null) tools.add(tool);
+            return this;
+        }
+
+        public Builder tools(AgentTool<?>... extra) {
+            if (extra != null) {
+                for (AgentTool<?> t : extra) if (t != null) tools.add(t);
             }
+            return this;
         }
-        return total;
-    }
 
-    private static IndexedTool index(AgentTool<?> tool) {
-        String nameLower = tool.name().toLowerCase(Locale.ROOT);
-        String descLower = tool.description().toLowerCase(Locale.ROOT);
-        List<String> nameToks = tokenize(tool.name());
-        List<String> descToks = tokenize(tool.description());
-        Map<String, Object> schemaMap = tool.parameters().toMap();
-        List<String> paramToks = extractPropertyTokens(schemaMap);
-
-        Map<String, Integer> tf = new HashMap<>();
-        int docLen = 0;
-        for (String t : nameToks) {
-            tf.merge(t, 2, Integer::sum); // name terms carry higher base weight
-            docLen += 2;
-        }
-        for (String t : paramToks) {
-            tf.merge(t, 1, Integer::sum);
-            docLen++;
-        }
-        for (String t : descToks) {
-            tf.merge(t, 1, Integer::sum);
-            docLen++;
-        }
-        return new IndexedTool(
-                tool,
-                nameLower,
-                descLower,
-                Set.copyOf(nameToks),
-                Set.copyOf(paramToks),
-                Map.copyOf(tf),
-                Math.max(1, docLen));
-    }
-
-    private static List<String> extractPropertyTokens(Map<String, Object> schemaMap) {
-        Object props = schemaMap.get("properties");
-        if (!(props instanceof Map<?, ?> map) || map.isEmpty()) return List.of();
-        List<String> out = new ArrayList<>();
-        for (var e : map.entrySet()) {
-            out.addAll(tokenize(String.valueOf(e.getKey())));
-            if (e.getValue() instanceof Map<?, ?> propSpec && propSpec.get("description") instanceof String d) {
-                out.addAll(tokenize(d));
+        public Builder tools(Collection<? extends AgentTool<?>> extra) {
+            if (extra != null) {
+                for (AgentTool<?> t : extra) if (t != null) tools.add(t);
             }
+            return this;
         }
-        return out;
+
+        public Builder retriever(Retriever retriever) {
+            this.retriever = retriever;
+            return this;
+        }
+
+        public Builder defaultLimit(int defaultLimit) {
+            if (defaultLimit < 1 || defaultLimit > 20) {
+                throw new IllegalArgumentException("defaultLimit must be in 1..20");
+            }
+            this.defaultLimit = defaultLimit;
+            return this;
+        }
+
+        public ToolSearch build() {
+            return new ToolSearch(tools, retriever, defaultLimit);
+        }
     }
 
-    private static List<String> tokenizeUnique(String text) {
-        List<String> all = tokenize(text);
-        if (all.size() <= 1) return all;
-        Set<String> seen = new HashSet<>();
-        List<String> out = new ArrayList<>(all.size());
-        for (String t : all) if (seen.add(t)) out.add(t);
-        return out;
+    private static final class Bm25Retriever implements Retriever {
+        private record Doc(AgentTool<?> tool, Map<String, Integer> tf, int length) {}
+
+        private final List<Doc> docs;
+        private final Map<String, Double> idf;
+        private final double avgLen;
+
+        Bm25Retriever(List<AgentTool<?>> catalog) {
+            this.docs = new ArrayList<>(catalog.size());
+            Map<String, Integer> df = new HashMap<>();
+            long totalLen = 0;
+            for (AgentTool<?> tool : catalog) {
+                List<String> tokens = new ArrayList<>();
+                // Weight tool name tokens higher than description tokens.
+                List<String> nameTokens = tokenize(tool.name());
+                tokens.addAll(nameTokens);
+                tokens.addAll(nameTokens);
+                tokens.addAll(tokenize(tool.description()));
+                Map<String, Integer> tf = new HashMap<>();
+                for (String tok : tokens) tf.merge(tok, 1, Integer::sum);
+                for (String unique : tf.keySet()) df.merge(unique, 1, Integer::sum);
+                docs.add(new Doc(tool, tf, tokens.size()));
+                totalLen += tokens.size();
+            }
+            int n = Math.max(1, docs.size());
+            this.avgLen = Math.max(1.0, (double) totalLen / n);
+            this.idf = new HashMap<>(df.size());
+            df.forEach((term, freq) -> idf.put(term, Math.log(1.0 + (n - freq + 0.5) / (freq + 0.5))));
+        }
+
+        @Override
+        public List<AgentTool<?>> search(String query, List<AgentTool<?>> catalog, int limit) {
+            Set<String> queryTerms = new HashSet<>(tokenize(query));
+            if (queryTerms.isEmpty()) return List.of();
+            record Scored(AgentTool<?> tool, double score) {}
+            List<Scored> scored = new ArrayList<>();
+            for (Doc doc : docs) {
+                double score = 0.0;
+                for (String term : queryTerms) {
+                    int tf = doc.tf().getOrDefault(term, 0);
+                    if (tf == 0) continue;
+                    double termIdf = idf.getOrDefault(term, 0.0);
+                    score += termIdf
+                            * ((tf * (BM25_K1 + 1.0))
+                                    / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc.length() / avgLen)));
+                }
+                if (score > 0.0) scored.add(new Scored(doc.tool(), score));
+            }
+            scored.sort(Comparator.comparingDouble(Scored::score).reversed());
+            List<AgentTool<?>> out = new ArrayList<>(Math.min(limit, scored.size()));
+            for (int i = 0; i < scored.size() && i < limit; i++)
+                out.add(scored.get(i).tool());
+            return out;
+        }
     }
 
-    /**
-     * Splits camelCase / PascalCase / snake_case identifiers into lowercase terms and emits
-     * overlapping character bigrams for CJK scripts so partial Chinese/Japanese queries match
-     * accurately without external tokenizer dependencies.
-     */
     static List<String> tokenize(String text) {
         if (text == null || text.isBlank()) return List.of();
         List<String> out = new ArrayList<>();
         StringBuilder latin = new StringBuilder();
         StringBuilder cjk = new StringBuilder();
-        int len = text.length();
-        for (int i = 0; i < len; ) {
-            int cp = text.codePointAt(i);
-            int charCount = Character.charCount(cp);
-            if (isCjk(cp)) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (isCjk(c)) {
                 flushLatin(latin, out);
-                cjk.appendCodePoint(cp);
-            } else if (Character.isLetterOrDigit(cp)) {
+                cjk.append(c);
+            } else if (Character.isLetterOrDigit(c)) {
                 flushCjk(cjk, out);
-                if (!latin.isEmpty() && isCamelBoundary(text, i, cp)) {
+                if (latin.length() > 0
+                        && Character.isUpperCase(c)
+                        && Character.isLowerCase(latin.charAt(latin.length() - 1))) {
                     flushLatin(latin, out);
                 }
-                latin.appendCodePoint(Character.toLowerCase(cp));
+                latin.append(Character.toLowerCase(c));
             } else {
                 flushLatin(latin, out);
                 flushCjk(cjk, out);
             }
-            i += charCount;
         }
         flushLatin(latin, out);
         flushCjk(cjk, out);
         return out;
     }
 
-    private static boolean isCamelBoundary(String text, int index, int cp) {
-        if (!Character.isUpperCase(cp)) return false;
-        int prev = text.codePointBefore(index);
-        if (Character.isLowerCase(prev) || Character.isDigit(prev)) return true;
-        int nextIdx = index + Character.charCount(cp);
-        return Character.isUpperCase(prev)
-                && nextIdx < text.length()
-                && Character.isLowerCase(text.codePointAt(nextIdx));
+    private static void flushLatin(StringBuilder sb, List<String> out) {
+        if (sb.length() >= 2) out.add(sb.toString().toLowerCase(Locale.ROOT));
+        sb.setLength(0);
     }
 
-    private static boolean isCjk(int cp) {
-        Character.UnicodeScript script = Character.UnicodeScript.of(cp);
-        return script == Character.UnicodeScript.HAN
-                || script == Character.UnicodeScript.HIRAGANA
-                || script == Character.UnicodeScript.KATAKANA
-                || script == Character.UnicodeScript.HANGUL;
+    private static void flushCjk(StringBuilder sb, List<String> out) {
+        int len = sb.length();
+        if (len == 1) {
+            out.add(sb.toString());
+        } else if (len >= 2) {
+            for (int i = 0; i < len - 1; i++) out.add(sb.substring(i, i + 2));
+        }
+        sb.setLength(0);
     }
 
-    private static void flushLatin(StringBuilder buf, List<String> out) {
-        if (!buf.isEmpty()) {
-            out.add(buf.toString());
-            buf.setLength(0);
-        }
-    }
-
-    private static void flushCjk(StringBuilder buf, List<String> out) {
-        if (buf.isEmpty()) return;
-        int[] cps = buf.codePoints().toArray();
-        if (cps.length == 1) {
-            out.add(new String(cps, 0, 1));
-        } else {
-            for (int i = 0; i < cps.length - 1; i++) {
-                out.add(new String(cps, i, 2));
-            }
-        }
-        buf.setLength(0);
-    }
-
-    public static final class Builder {
-        private final List<AgentTool<?>> tools = new ArrayList<>();
-        private Retriever retriever;
-        private int maxResults = DEFAULT_MAX_RESULTS;
-        private String searchToolName = DEFAULT_SEARCH_TOOL;
-        private String invokeToolName = DEFAULT_INVOKE_TOOL;
-
-        private Builder() {}
-
-        public Builder tool(AgentTool<?> tool) {
-            tools.add(Objects.requireNonNull(tool, "tool"));
-            return this;
-        }
-
-        public Builder tools(AgentTool<?>... values) {
-            if (values != null) for (AgentTool<?> t : values) tool(t);
-            return this;
-        }
-
-        public Builder tools(Collection<? extends AgentTool<?>> values) {
-            if (values != null) values.forEach(this::tool);
-            return this;
-        }
-
-        public Builder toolsFrom(Object target) {
-            return tools(AgentTools.from(target));
-        }
-
-        public Builder retriever(Retriever customRetriever) {
-            this.retriever = customRetriever;
-            return this;
-        }
-
-        public Builder maxResults(int value) {
-            if (value < 1) throw new IllegalArgumentException("maxResults must be >= 1");
-            this.maxResults = value;
-            return this;
-        }
-
-        public Builder searchToolName(String name) {
-            if (name == null || name.isBlank()) throw new IllegalArgumentException("searchToolName must not be blank");
-            this.searchToolName = name.trim();
-            return this;
-        }
-
-        public Builder invokeToolName(String name) {
-            if (name == null || name.isBlank()) throw new IllegalArgumentException("invokeToolName must not be blank");
-            this.invokeToolName = name.trim();
-            return this;
-        }
-
-        public ToolSearch build() {
-            return new ToolSearch(tools, maxResults, searchToolName, invokeToolName, retriever);
-        }
+    private static boolean isCjk(char c) {
+        Character.UnicodeBlock block = Character.UnicodeBlock.of(c);
+        return block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS
+                || block == Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS_EXTENSION_A
+                || block == Character.UnicodeBlock.CJK_COMPATIBILITY_IDEOGRAPHS
+                || block == Character.UnicodeBlock.HIRAGANA
+                || block == Character.UnicodeBlock.KATAKANA
+                || block == Character.UnicodeBlock.HANGUL_SYLLABLES;
     }
 }

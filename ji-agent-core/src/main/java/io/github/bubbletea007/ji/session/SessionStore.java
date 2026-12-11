@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.session;
 
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -24,10 +25,21 @@ public interface SessionStore {
 
     default void writeHeader(String sessionId, SessionHeader header) {}
 
+    /**
+     * Returns the last-modified timestamp for {@code sessionId} without forcing a full entry scan
+     * when the backing store can answer in O(1) (for example via file mtime).
+     */
+    default Optional<Instant> lastUpdatedAt(String sessionId) {
+        List<SessionEntry> entries = load(sessionId);
+        if (!entries.isEmpty()) return Optional.ofNullable(entries.getLast().timestamp());
+        return loadHeader(sessionId).map(SessionHeader::timestamp);
+    }
+
     static SessionStore inMemory() {
         return new SessionStore() {
             private final ConcurrentHashMap<String, SessionHeader> headers = new ConcurrentHashMap<>();
             private final ConcurrentHashMap<String, List<SessionEntry>> data = new ConcurrentHashMap<>();
+            private final ConcurrentHashMap<String, Instant> updatedAt = new ConcurrentHashMap<>();
 
             @Override
             public Optional<SessionHeader> loadHeader(String id) {
@@ -36,7 +48,16 @@ public interface SessionStore {
 
             @Override
             public void writeHeader(String id, SessionHeader header) {
-                headers.putIfAbsent(Objects.requireNonNull(id, "sessionId"), Objects.requireNonNull(header, "header"));
+                Objects.requireNonNull(id, "sessionId");
+                Objects.requireNonNull(header, "header");
+                if (headers.putIfAbsent(id, header) == null) {
+                    updatedAt.putIfAbsent(id, header.timestamp());
+                }
+            }
+
+            @Override
+            public Optional<Instant> lastUpdatedAt(String id) {
+                return Optional.ofNullable(updatedAt.get(Objects.requireNonNull(id, "sessionId")));
             }
 
             @Override
@@ -62,6 +83,7 @@ public interface SessionStore {
                 data.compute(id, (k, list) -> {
                     List<SessionEntry> target = list != null ? list : new ArrayList<>();
                     target.addAll(copy);
+                    updatedAt.put(id, copy.getLast().timestamp());
                     return target;
                 });
             }
@@ -71,6 +93,7 @@ public interface SessionStore {
                 Objects.requireNonNull(id, "sessionId");
                 data.compute(id, (k, v) -> {
                     headers.remove(id);
+                    updatedAt.remove(id);
                     return null;
                 });
             }

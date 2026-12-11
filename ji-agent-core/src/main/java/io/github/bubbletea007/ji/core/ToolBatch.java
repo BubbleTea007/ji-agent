@@ -5,8 +5,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -15,6 +15,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
@@ -23,9 +24,9 @@ import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
 import io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall;
 
 /**
- * Package-private cohesive tool batch scheduler handling argument preparation & validation,
+ * Package-private cohesive tool batch scheduler handling argument preparation and validation,
  * interceptor chain, serialized event delivery across sequential and parallel virtual-thread modes,
- * nested {@code ctx.callTool} dispatch, and deterministic settlement.
+ * nested {@code ctx.callTool} dispatch, native handoff detection, and deterministic settlement.
  */
 record ToolBatch(
         List<AgentInterceptor> interceptors,
@@ -35,21 +36,18 @@ record ToolBatch(
         Map<String, AgentTool<?>> callableTools,
         CancellationToken cancel,
         SignalBus bus,
-        Consumer<AgentEvent> emit) {
+        RunContext runContext,
+        Consumer<AgentEvent> emit,
+        Executor executor) {
 
     private static final int MAX_NESTING_DEPTH = 16;
 
-    record Batch(Usage usage, boolean terminated, JiException terminalError, int eagerHits) {}
+    record Batch(Usage usage, boolean terminated, Handoff.Transfer handoff, JiException terminalError, int eagerHits) {}
 
     record Entry(Message.ToolResult msg, ToolResult result, Usage usage, long durationMs, JiException terminalError) {}
 
     private record IndexedEntry(int index, Content.ToolCall call, Entry entry) {}
 
-    /**
-     * Thread-safe event buffer used by eager streaming tool dispatch: queues progress/nested
-     * events emitted during model decoding and flushes them in exact order once {@link ToolBatch}
-     * attaches the live sink after {@link AgentEvent.MessageEnd}.
-     */
     private static final class BufferedEventSink implements Consumer<AgentEvent> {
         private final ReentrantLock lock = new ReentrantLock();
         private final List<AgentEvent> queued = new ArrayList<>();
@@ -104,15 +102,11 @@ record ToolBatch(
         }
     }
 
-    /**
-     * Speculatively starts strictly {@code readOnly && idempotent} (non-{@code SEQUENTIAL}) tools
-     * as soon as their {@link io.github.bubbletea007.ji.ai.AssistantEvent.ToolCallEnd} seals during
-     * model streaming, enforcing a read-after-write barrier once any mutating/sequential call appears.
-     */
     static final class EagerDispatcher implements AutoCloseable {
         private final ToolBatch workerBatch;
         private final CancellationToken eagerCancel;
         private final String parentId;
+        private final Executor executor;
         private final Map<String, Preflight> preflights = new ConcurrentHashMap<>();
         private volatile boolean barrierClosed;
 
@@ -124,11 +118,23 @@ record ToolBatch(
                 Map<String, AgentTool<?>> callable,
                 CancellationToken parentCancel,
                 SignalBus bus,
-                String parentId) {
+                RunContext runContext,
+                String parentId,
+                Executor executor) {
             this.eagerCancel = CancellationToken.linked(parentCancel);
             this.parentId = parentId;
+            this.executor = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
             this.workerBatch = new ToolBatch(
-                    interceptors, sessionId, turn, declared, callable, eagerCancel, bus, AgentEvent.Listener.NONE);
+                    interceptors,
+                    sessionId,
+                    turn,
+                    declared,
+                    callable,
+                    eagerCancel,
+                    bus,
+                    runContext,
+                    AgentEvent.Listener.NONE,
+                    this.executor);
         }
 
         void onToolCallEnd(Content.ToolCall call) {
@@ -137,9 +143,7 @@ record ToolBatch(
             if (tool == null
                     || tool.metadata().exposure() == AgentTool.Exposure.HIDDEN
                     || tool.executionMode() == ToolExecutionMode.SEQUENTIAL
-                    || !tool.metadata().annotations().readOnly()
-                    || !tool.metadata().annotations().idempotent()) {
-                // Read-after-write barrier: do not overlap subsequent reads ahead of a mutating/sequential call.
+                    || !tool.metadata().executionPolicy().eagerEligible()) {
                 barrierClosed = true;
                 return;
             }
@@ -147,7 +151,7 @@ record ToolBatch(
             CompletableFuture<Entry> future = new CompletableFuture<>();
             Preflight preflight = new Preflight(sink, future);
             if (preflights.putIfAbsent(call.id(), preflight) != null) return;
-            Thread.ofVirtual().name("ji-eager-tool-" + call.name()).start(() -> {
+            executor.execute(() -> {
                 try {
                     future.complete(workerBatch.executeTimed(call, workerBatch.declaredTools, parentId, sink, 0));
                 } catch (Throwable t) {
@@ -184,9 +188,6 @@ record ToolBatch(
         if (mode == ToolExecutionMode.SEQUENTIAL || calls.size() <= 1) {
             return runSequential(calls, parentId, eager, onResult);
         }
-        // Segmented barrier scheduling: consecutive parallel-safe calls execute concurrently on
-        // virtual threads, while any SEQUENTIAL tool acts as an ordered barrier instead of
-        // degrading the entire batch to sequential execution.
         Usage usage = Usage.ZERO;
         int eagerHits = 0;
         boolean allTerminating = !calls.isEmpty();
@@ -207,35 +208,88 @@ record ToolBatch(
                 if (end < calls.size()) {
                     String skipReason = seg.terminalError() != null
                             ? terminalReason(seg.terminalError())
-                            : "Skipped after terminating tool result.";
-                    for (int j = end; j < calls.size(); j++) {
-                        Content.ToolCall rest = calls.get(j);
-                        emit.accept(new AgentEvent.ToolExecutionStart(rest, parentId));
-                        Entry sk = skippedEntry(rest, skipReason, 0, null);
-                        emit.accept(new AgentEvent.ToolExecutionEnd(rest, sk.result(), 0, parentId));
-                        onResult.accept(sk);
-                    }
+                            : (seg.handoff() != null
+                                    ? "Skipped after handoff transfer."
+                                    : "Skipped after terminating tool result.");
+                    skipRemaining(calls, end, skipReason, parentId, onResult);
                 }
                 return new Batch(
-                        usage, seg.terminalError() == null && seg.terminated(), seg.terminalError(), eagerHits);
+                        usage,
+                        seg.terminalError() == null && seg.terminated(),
+                        seg.handoff(),
+                        seg.terminalError(),
+                        eagerHits);
             }
             allTerminating = false;
             i = end;
         }
-        return new Batch(usage, allTerminating, null, eagerHits);
+        return new Batch(usage, allTerminating, null, null, eagerHits);
+    }
+
+    private void skipRemaining(
+            List<Content.ToolCall> calls, int fromIndex, String reason, String parentId, Consumer<Entry> onResult) {
+        for (int j = fromIndex; j < calls.size(); j++) {
+            Content.ToolCall rest = calls.get(j);
+            emit.accept(new AgentEvent.ToolExecutionStart(rest, parentId));
+            Entry sk = skippedEntry(rest, reason, 0, null);
+            emit.accept(new AgentEvent.ToolExecutionEnd(rest, sk.result(), 0, parentId));
+            onResult.accept(sk);
+        }
+    }
+
+    private static final class Settlement {
+        Usage usage = Usage.ZERO;
+        JiException terminalError;
+        Handoff.Transfer handoff;
+        boolean allTerminating;
+        boolean hardTerminated;
+
+        Settlement(boolean nonEmpty) {
+            this.allTerminating = nonEmpty;
+        }
+
+        void record(Entry e) {
+            usage = usage.plus(e.usage());
+            if (handoff == null) handoff = extractHandoff(e.result());
+            if (e.terminalError() != null) {
+                if (terminalError == null) terminalError = e.terminalError();
+                allTerminating = false;
+            } else {
+                if (e.result().isError() && e.result().terminating()) hardTerminated = true;
+                if (!e.result().terminating()) allTerminating = false;
+            }
+        }
+
+        boolean shouldStop() {
+            return terminalError != null || handoff != null || hardTerminated;
+        }
+
+        String skipReason() {
+            if (terminalError != null) return terminalReason(terminalError);
+            return handoff != null ? "Skipped after handoff transfer." : "Skipped after terminating denial.";
+        }
+
+        Batch finish(int eagerHits) {
+            return new Batch(
+                    usage,
+                    (allTerminating || hardTerminated || handoff != null) && terminalError == null,
+                    handoff,
+                    terminalError,
+                    eagerHits);
+        }
     }
 
     private boolean isSequentialTool(Content.ToolCall call) {
         AgentTool<?> tool = declaredTools.get(call.name());
-        return tool != null && tool.executionMode() == ToolExecutionMode.SEQUENTIAL;
+        if (tool == null) return false;
+        if (tool.executionMode() == ToolExecutionMode.SEQUENTIAL) return true;
+        return tool.executionMode() == null && tool.metadata().annotations().destructive();
     }
 
     private Batch runSequential(
             List<Content.ToolCall> calls, String parentId, EagerDispatcher eager, Consumer<Entry> onResult) {
-        Usage usage = Usage.ZERO;
+        Settlement settlement = new Settlement(!calls.isEmpty());
         int eagerHits = 0;
-        boolean allTerminating = !calls.isEmpty();
-        boolean hardTerminated = false;
         for (int i = 0; i < calls.size(); i++) {
             Content.ToolCall c = calls.get(i);
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
@@ -250,23 +304,13 @@ record ToolBatch(
             }
             emit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
             onResult.accept(e);
-            usage = usage.plus(e.usage());
-            if (e.terminalError() != null || (e.result().isError() && e.result().terminating())) {
-                String skipReason = e.terminalError() != null
-                        ? terminalReason(e.terminalError())
-                        : "Skipped after terminating denial.";
-                for (int j = i + 1; j < calls.size(); j++) {
-                    Content.ToolCall rest = calls.get(j);
-                    emit.accept(new AgentEvent.ToolExecutionStart(rest, parentId));
-                    Entry sk = skippedEntry(rest, skipReason, 0, null);
-                    emit.accept(new AgentEvent.ToolExecutionEnd(rest, sk.result(), 0, parentId));
-                    onResult.accept(sk);
-                }
-                return new Batch(usage, e.terminalError() == null, e.terminalError(), eagerHits);
+            settlement.record(e);
+            if (settlement.shouldStop()) {
+                skipRemaining(calls, i + 1, settlement.skipReason(), parentId, onResult);
+                return settlement.finish(eagerHits);
             }
-            if (!e.result().terminating()) allTerminating = false;
         }
-        return new Batch(usage, allTerminating || hardTerminated, null, eagerHits);
+        return settlement.finish(eagerHits);
     }
 
     private Batch runParallel(
@@ -283,48 +327,44 @@ record ToolBatch(
         };
         int submitted = 0;
         int eagerHits = 0;
-        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
-            var completion = new ExecutorCompletionService<IndexedEntry>(exec);
-            for (int i = 0; i < calls.size(); i++) {
-                Content.ToolCall c = calls.get(i);
-                serialEmit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
-                Preflight preflight = eager != null ? eager.take(c.id()) : null;
-                if (preflight != null) {
-                    eagerHits++;
-                    preflight.sink().attach(serialEmit);
-                }
-                int idx = i;
-                submitted++;
-                completion.submit(() -> {
-                    Entry e = preflight != null
-                            ? preflight.await(c, cancel)
-                            : executeTimed(c, declaredTools, parentId, serialEmit, 0);
-                    if (e.terminalError() != null) cancel.cancel();
-                    return new IndexedEntry(idx, c, e);
-                });
+        Executor exec = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
+        var completion = new ExecutorCompletionService<IndexedEntry>(exec);
+        for (int i = 0; i < calls.size(); i++) {
+            Content.ToolCall c = calls.get(i);
+            serialEmit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
+            Preflight preflight = eager != null ? eager.take(c.id()) : null;
+            if (preflight != null) {
+                eagerHits++;
+                preflight.sink().attach(serialEmit);
             }
-            for (int done = 0; done < submitted; done++) {
-                try {
-                    IndexedEntry finished = completion.take().get();
-                    Entry e = finished.entry();
-                    serialEmit.accept(
-                            new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
-                    ordered[finished.index()] = e;
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    cancel.cancel();
-                    break;
-                } catch (Exception ex) {
-                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                    if (cause instanceof VirtualMachineError vme) throw vme;
-                    if (cause instanceof JiException ji && isTerminal(ji)) cancel.cancel();
-                }
+            int idx = i;
+            submitted++;
+            completion.submit(() -> {
+                Entry e = preflight != null
+                        ? preflight.await(c, cancel)
+                        : executeTimed(c, declaredTools, parentId, serialEmit, 0);
+                if (e.terminalError() != null) cancel.cancel();
+                return new IndexedEntry(idx, c, e);
+            });
+        }
+        for (int done = 0; done < submitted; done++) {
+            try {
+                IndexedEntry finished = completion.take().get();
+                Entry e = finished.entry();
+                serialEmit.accept(
+                        new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
+                ordered[finished.index()] = e;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                cancel.cancel();
+                break;
+            } catch (Exception ex) {
+                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                if (cause instanceof VirtualMachineError vme) throw vme;
+                if (cause instanceof JiException ji && isTerminal(ji)) cancel.cancel();
             }
         }
-        Usage usage = Usage.ZERO;
-        JiException terminalError = null;
-        boolean allTerminating = !calls.isEmpty();
-        boolean hardTerminated = false;
+        Settlement settlement = new Settlement(!calls.isEmpty());
         for (int k = 0; k < calls.size(); k++) {
             if (ordered[k] == null) {
                 Content.ToolCall c = calls.get(k);
@@ -333,16 +373,9 @@ record ToolBatch(
             }
             Entry e = ordered[k];
             onResult.accept(e);
-            usage = usage.plus(e.usage());
-            if (e.terminalError() != null) {
-                if (terminalError == null) terminalError = e.terminalError();
-                allTerminating = false;
-            } else {
-                if (e.result().isError() && e.result().terminating()) hardTerminated = true;
-                if (!e.result().terminating()) allTerminating = false;
-            }
+            settlement.record(e);
         }
-        return new Batch(usage, (allTerminating || hardTerminated) && terminalError == null, terminalError, eagerHits);
+        return settlement.finish(eagerHits);
     }
 
     @SuppressWarnings("unchecked")
@@ -363,12 +396,12 @@ record ToolBatch(
             cancel.throwIfCancelled();
             Map<String, Object> validated =
                     tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(call.arguments()));
-            ToolCall initial = new ToolCall(sessionId, turn, parentId, call, tool, validated, cancel);
-            ToolResult res = Run.buildChain(
-                            interceptors,
-                            AgentInterceptor::interceptTool,
-                            tc -> invokeTool(tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage))
-                    .proceed(initial);
+            ToolCall initial = new ToolCall(sessionId, turn, parentId, call, tool, validated, cancel, runContext);
+            ToolResult res = Chain.execute(
+                    interceptors,
+                    AgentInterceptor::interceptTool,
+                    initial,
+                    tc -> invokeTool(tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage));
             ToolResult effective = res == null ? ToolResult.text("") : res;
             Usage total = nestedUsage.get().plus(effective.usage());
             return entryOf(call, effective, total, t0);
@@ -429,6 +462,7 @@ record ToolBatch(
                     call.name(),
                     cancel,
                     bus,
+                    runContext,
                     u -> {
                         if (progressOpen.get()) sink.accept(new AgentEvent.ToolExecutionProgress(call, u, parentId));
                     },
@@ -445,6 +479,15 @@ record ToolBatch(
         } finally {
             progressOpen.set(false);
         }
+    }
+
+    private static Handoff.Transfer extractHandoff(ToolResult result) {
+        return result != null
+                        && result.terminating()
+                        && !result.isError()
+                        && result.details() instanceof Handoff.Transfer t
+                ? t
+                : null;
     }
 
     private static Entry entryOf(Content.ToolCall c, ToolResult r, Usage usage, long t0) {

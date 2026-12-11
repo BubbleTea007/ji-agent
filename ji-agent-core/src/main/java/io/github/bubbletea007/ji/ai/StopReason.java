@@ -1,13 +1,11 @@
 package io.github.bubbletea007.ji.ai;
 
-import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonValue;
-
 /** Normalized reason why a model turn stopped. */
 public enum StopReason {
     STOP("stop"),
     LENGTH("length"),
-    TOOL_USE("toolUse"),
+    TOOL_USE("tool_use"),
+    REFUSAL("refusal"),
     ERROR("error"),
     ABORTED("aborted");
 
@@ -17,12 +15,10 @@ public enum StopReason {
         this.json = json;
     }
 
-    @JsonValue
     public String json() {
         return json;
     }
 
-    @JsonCreator
     public static StopReason from(String value) {
         if (value == null || value.isBlank()) return STOP;
         for (StopReason r : values()) {

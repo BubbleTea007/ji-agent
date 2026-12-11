@@ -29,7 +29,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
 
     @Override
     public Map<String, Object> buildBody(ChatModel.Request request) {
-        Context ctx = request.context();
+        Prompt ctx = request.prompt();
         ChatOptions opts = request.options();
         int maxTokens = opts.maxTokens() != null ? opts.maxTokens() : Models.ANTHROPIC_DEFAULT_MAX_TOKENS;
         String sys = ctx.effectiveSystemPrompt();
@@ -86,7 +86,6 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
         }
         if (!outputConfig.isEmpty()) body.put("output_config", outputConfig);
         body.put("messages", mapMessages(ctx.messages(), info.provider()));
-        body.putAll(opts.extraBody());
         return body;
     }
 
@@ -148,10 +147,8 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
             }
             case "error" -> {
                 JsonNode err = ev.path("error");
-                String errType = err.path("type").asString("");
-                String msg = err.path("message").asString("Anthropic stream error");
-                boolean retryable = HttpChatModel.isRetryableStreamError(errType, null, msg);
-                throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
+                throw HttpChatModel.streamError(
+                        err.path("type").asString(""), null, err.path("message").asString("Anthropic stream error"));
             }
             default -> {}
         }
@@ -164,7 +161,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 case Message.System ignored -> {}
                 case Message.User u -> {
                     var blocks = mapBlocks(u.content(), false);
-                    if (!blocks.isEmpty()) appendUserBlocks(out, blocks);
+                    if (!blocks.isEmpty()) HttpChatModel.appendGroupedRole(out, "user", "content", blocks);
                 }
                 case Message.Assistant a -> {
                     var blocks = mapBlocks(a.content(), Objects.equals(provider, a.provider()));
@@ -186,20 +183,11 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                         i++;
                     }
                     i--;
-                    appendUserBlocks(out, blocks);
+                    HttpChatModel.appendGroupedRole(out, "user", "content", blocks);
                 }
             }
         }
         return out;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void appendUserBlocks(List<Map<String, Object>> out, List<Map<String, Object>> blocks) {
-        if (!out.isEmpty() && "user".equals(out.getLast().get("role"))) {
-            ((List<Map<String, Object>>) out.getLast().get("content")).addAll(blocks);
-        } else {
-            out.add(Map.of("role", "user", "content", new ArrayList<>(blocks)));
-        }
     }
 
     private static List<Map<String, Object>> mapBlocks(List<Content> blocks, boolean includeThinking) {

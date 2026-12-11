@@ -151,8 +151,11 @@ final class AssistantStream {
         new ArrayList<>(tools.keySet()).forEach(i -> closeTool(i, null));
         flushPending();
         StopReason reason = stopReason(stopStatus);
-        String errMsg =
-                error != null ? error : (reason == StopReason.ERROR ? provider + " stopped: " + stopStatus : null);
+        String errMsg = error != null
+                ? error
+                : ((reason == StopReason.ERROR || reason == StopReason.REFUSAL)
+                        ? provider + " stopped: " + stopStatus
+                        : null);
         return new Message.Assistant(blocks, provider, model, usage, reason, errMsg);
     }
 
@@ -183,7 +186,8 @@ final class AssistantStream {
             case "", "stop", "completed", "end_turn" -> hasToolCall ? StopReason.TOOL_USE : StopReason.STOP;
             case "length", "max_tokens" -> StopReason.LENGTH;
             case "tool_calls", "function_call", "tool_use" -> StopReason.TOOL_USE;
-            case "content_filter", "error", "refusal" -> StopReason.ERROR;
+            case "content_filter", "refusal" -> StopReason.REFUSAL;
+            case "error" -> StopReason.ERROR;
             default -> hasToolCall ? StopReason.TOOL_USE : StopReason.STOP;
         };
     }

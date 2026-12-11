@@ -13,7 +13,7 @@
 
   <artifactId>ji-agent-core</artifactId>
   <name>ji-agent-core</name>
-  <description>Core Java 21 AI Agent SDK with zero-dependency OpenAI/Anthropic HTTP/2 SSE providers, @Tool binding, structured outputs, interceptors, and sessions</description>
+  <description>Core Java 21 AI Agent SDK with zero-dependency OpenAI/Anthropic/Gemini HTTP/2 SSE providers, @Tool binding, structured outputs, interceptors, and sessions</description>
 
   <dependencies>
     <!-- Single runtime dependency in the entire core SDK: Jackson 3 only! -->
@@ -51,6 +51,33 @@
             </manifestEntries>
           </archive>
         </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>check-coverage</id>
+            <phase>verify</phase>
+            <goals>
+              <goal>check</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <rule>
+                  <element>BUNDLE</element>
+                  <limits>
+                    <limit>
+                      <counter>LINE</counter>
+                      <value>COVEREDRATIO</value>
+                      <minimum>0.65</minimum>
+                    </limit>
+                  </limits>
+                </rule>
+              </rules>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

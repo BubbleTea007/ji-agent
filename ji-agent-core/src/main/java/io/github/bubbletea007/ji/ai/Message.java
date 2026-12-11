@@ -3,17 +3,7 @@ package io.github.bubbletea007.ji.ai;
 import java.util.List;
 import java.util.Objects;
 
-import com.fasterxml.jackson.annotation.JsonSubTypes;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
-
-/** Immutable conversation message sealed hierarchy. */
-@JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "role")
-@JsonSubTypes({
-    @JsonSubTypes.Type(value = Message.System.class, name = "system"),
-    @JsonSubTypes.Type(value = Message.User.class, name = "user"),
-    @JsonSubTypes.Type(value = Message.Assistant.class, name = "assistant"),
-    @JsonSubTypes.Type(value = Message.ToolResult.class, name = "toolResult")
-})
+/** Immutable conversation message sealed hierarchy (100% serialization-annotation free). */
 public sealed interface Message permits Message.System, Message.User, Message.Assistant, Message.ToolResult {
 
     record System(String text) implements Message {
@@ -72,6 +62,10 @@ public sealed interface Message permits Message.System, Message.User, Message.As
 
         public boolean isError() {
             return stopReason == StopReason.ERROR || stopReason == StopReason.ABORTED;
+        }
+
+        public boolean isRefusal() {
+            return stopReason == StopReason.REFUSAL;
         }
 
         public Assistant withContent(List<Content> updated) {

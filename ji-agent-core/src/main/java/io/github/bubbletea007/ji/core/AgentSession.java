@@ -24,7 +24,8 @@ import io.github.bubbletea007.ji.ai.Usage;
 
 /**
  * Stateful multi-turn conversation session bound to an immutable {@link Agent}, backed by a unified
- * {@link History} persistence SPI and a single immutable {@link SessionState} source of truth.
+ * {@link History} persistence SPI, a single immutable {@link SessionState} source of truth, and
+ * native sticky peer-to-peer {@link Handoff} support.
  */
 public final class AgentSession implements AgentRunner, AutoCloseable {
     public enum QueueMode {
@@ -61,61 +62,89 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         Optional<List<Message>> compact(Compaction compaction);
 
-        /**
-         * Lazy compaction entrypoint allowing {@code SessionInterceptor}s to veto or override before the
-         * default summarizer runs.
-         */
         default Optional<List<Message>> compact(Compaction.Request request, Supplier<Compaction> summarizer) {
             Compaction c = Objects.requireNonNull(summarizer, "summarizer").get();
             return c == null ? Optional.empty() : compact(c);
         }
 
-        /** Persists {@code state} under the session's state lock before in-memory publication. */
         default void persistState(SessionState state) {}
 
-        /** Records auxiliary model usage (e.g. subagent tool calls) outside main assistant messages. */
         default void appendUsage(String source, String provider, String modelId, Usage usage) {}
 
-        /** Resets history; returns {@code false} if vetoed by a {@code SessionInterceptor}. */
         default boolean reset() {
             return true;
+        }
+
+        default boolean reset(SessionState nextState) {
+            return reset();
+        }
+
+        /**
+         * Runs {@code action} under the backing store/log's per-session lock (if any), establishing
+         * a single global lock order ({@code history lock -> stateLock}) with branch navigation.
+         */
+        default <T> T withLock(Supplier<T> action) {
+            return action.get();
         }
 
         default void onClose() {}
 
         static History inMemory(List<Message> initial) {
+            ReentrantLock lock = new ReentrantLock();
             List<Message> store = new ArrayList<>();
             if (initial != null) store.addAll(initial);
             return new History() {
                 @Override
-                public synchronized List<Message> snapshot() {
-                    return List.copyOf(store);
+                public List<Message> snapshot() {
+                    lock.lock();
+                    try {
+                        return List.copyOf(store);
+                    } finally {
+                        lock.unlock();
+                    }
                 }
 
                 @Override
-                public synchronized void append(Message message) {
-                    store.add(message);
+                public void append(Message message) {
+                    lock.lock();
+                    try {
+                        store.add(message);
+                    } finally {
+                        lock.unlock();
+                    }
                 }
 
                 @Override
-                public synchronized Optional<List<Message>> compact(Compaction compaction) {
-                    List<Message> next =
-                            Objects.requireNonNull(compaction, "compaction").applyTo(store);
-                    store.clear();
-                    store.addAll(next);
-                    return Optional.of(next);
+                public Optional<List<Message>> compact(Compaction compaction) {
+                    lock.lock();
+                    try {
+                        List<Message> next =
+                                Objects.requireNonNull(compaction, "compaction").applyTo(store);
+                        store.clear();
+                        store.addAll(next);
+                        return Optional.of(next);
+                    } finally {
+                        lock.unlock();
+                    }
                 }
 
                 @Override
-                public synchronized boolean reset() {
-                    store.clear();
-                    return true;
+                public boolean reset() {
+                    lock.lock();
+                    try {
+                        store.clear();
+                        return true;
+                    } finally {
+                        lock.unlock();
+                    }
                 }
             };
         }
     }
 
-    private final Agent agent;
+    private final Agent initialAgent;
+    private final AtomicReference<Agent> currentAgent;
+    private final AtomicReference<UnaryOperator<List<Message>>> historyViewFilter = new AtomicReference<>();
     private final String id;
     private final History history;
     private final MessageQueue steering = new MessageQueue();
@@ -130,7 +159,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     AgentSession(Agent agent, String id, History history, SessionState initialState) {
-        this.agent = Objects.requireNonNull(agent, "agent");
+        this.initialAgent = Objects.requireNonNull(agent, "agent");
+        this.currentAgent = new AtomicReference<>(initialAgent);
         this.id = (id == null || id.isBlank()) ? UUID.randomUUID().toString() : id;
         this.history = Objects.requireNonNull(history, "history");
         this.state = new AtomicReference<>(initialState != null ? initialState : SessionState.fromAgent(agent));
@@ -140,8 +170,14 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         return id;
     }
 
+    /** Returns the currently active {@link Agent} (may change after a {@link Handoff}). */
     public Agent agent() {
-        return agent;
+        return currentAgent.get();
+    }
+
+    /** Returns the initial entry {@link Agent} this session started with. */
+    public Agent initialAgent() {
+        return initialAgent;
     }
 
     public SessionState state() {
@@ -153,22 +189,26 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         updateState(ignored -> next);
     }
 
-    /** Atomically computes, persists via {@link History#persistState}, and publishes a new {@link SessionState}. */
     public void updateState(UnaryOperator<SessionState> updater) {
         Objects.requireNonNull(updater, "updater");
-        SessionState previous;
-        SessionState next;
-        stateLock.lock();
-        try {
-            ensureOpen();
-            previous = state.get();
-            next = Objects.requireNonNull(updater.apply(previous), "next");
-            if (previous.equals(next)) return;
-            history.persistState(next);
-            state.set(next);
-        } finally {
-            stateLock.unlock();
-        }
+        SessionState[] transition = history.withLock(() -> {
+            stateLock.lock();
+            try {
+                ensureOpen();
+                SessionState previous = state.get();
+                SessionState next = Objects.requireNonNull(updater.apply(previous), "next");
+                if (previous.equals(next)) return null;
+                history.persistState(next);
+                state.set(next);
+                return new SessionState[] {previous, next};
+            } finally {
+                stateLock.unlock();
+            }
+        });
+        if (transition != null) notifyStateListeners(transition[0], transition[1]);
+    }
+
+    private void notifyStateListeners(SessionState previous, SessionState next) {
         for (StateListener listener : stateListeners) {
             try {
                 listener.onStateChanged(previous, next);
@@ -177,12 +217,19 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
     }
 
-    /** Restores configuration state from persisted history without triggering persistence writes or state listeners. */
     public void restoreState(SessionState restored) {
+        restoreState(restored, null);
+    }
+
+    public void restoreState(SessionState restored, Agent restoredAgent) {
         Objects.requireNonNull(restored, "restored");
         stateLock.lock();
         try {
             ensureOpen();
+            if (restoredAgent != null) {
+                currentAgent.set(restoredAgent);
+                historyViewFilter.set(null);
+            }
             state.set(restored);
         } finally {
             stateLock.unlock();
@@ -222,7 +269,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     public Set<String> activeToolNames() {
         Set<String> filter = state.get().activeTools();
         Set<String> active = new LinkedHashSet<>();
-        for (AgentTool<?> t : agent.tools()) {
+        for (AgentTool<?> t : currentAgent.get().tools()) {
             AgentTool.Exposure exp = t.metadata().exposure();
             boolean visible = filter != null
                     ? (filter.contains(t.name()) && exp != AgentTool.Exposure.HIDDEN)
@@ -313,23 +360,43 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (current != null) current.awaitDone();
     }
 
-    /** Resets conversation history and queues unless vetoed by a {@code SessionInterceptor}. */
+    /** Resets conversation history, queues, and restores control back to {@link #initialAgent()}. */
     public boolean reset() {
+        SessionState resetTargetState;
         stateLock.lock();
         try {
             ensureOpen();
             if (isRunning()) throw new IllegalStateException("AgentSession is running; wait for idle before resetting");
+            resetTargetState = currentAgent.get() != initialAgent ? SessionState.fromAgent(initialAgent) : state.get();
         } finally {
             stateLock.unlock();
         }
-        if (!history.reset()) return false;
+        if (!history.reset(resetTargetState)) return false;
         clearAllQueues();
         lastError.set(null);
+        historyViewFilter.set(null);
+        SessionState[] transition = history.withLock(() -> {
+            stateLock.lock();
+            try {
+                if (currentAgent.getAndSet(initialAgent) != initialAgent) {
+                    SessionState previous = state.get();
+                    SessionState next = SessionState.fromAgent(initialAgent);
+                    state.set(next);
+                    return previous.equals(next) ? null : new SessionState[] {previous, next};
+                }
+                return null;
+            } finally {
+                stateLock.unlock();
+            }
+        });
+        if (transition != null) notifyStateListeners(transition[0], transition[1]);
         return true;
     }
 
     public Subscription subscribe(Consumer<AgentEvent> listener) {
-        AgentEvent.Listener safe = AgentEvent.Listener.safe(Objects.requireNonNull(listener, "listener"));
+        AgentEvent.Listener safe = AgentEvent.Listener.safe(
+                Objects.requireNonNull(listener, "listener"),
+                err -> currentAgent.get().reportError(err));
         listeners.add(safe);
         return () -> listeners.remove(safe);
     }
@@ -340,7 +407,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     public AgentSession forkInMemory(String newSessionId) {
         ensureOpen();
-        return agent.newSession(newSessionId, History.inMemory(messages()), state.get())
+        return currentAgent
+                .get()
+                .newSession(newSessionId, History.inMemory(messages()), state.get())
                 .steeringMode(steering.mode)
                 .followUpMode(followUp.mode);
     }
@@ -352,7 +421,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     @Override
     public AgentStream stream(List<Message> input) {
         List<Message> snap = List.copyOf(Objects.requireNonNull(input, "input"));
-        return new AgentStream(() -> !activeToolNames().isEmpty(), config -> runWithConfig(config, snap, false));
+        return new AgentStream(
+                () -> !activeToolNames().isEmpty(),
+                currentAgent.get().executor(),
+                config -> runWithConfig(config, snap, false));
     }
 
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
@@ -406,6 +478,22 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         return history;
     }
 
+    List<Message> visibleHistory() {
+        List<Message> base = history.snapshot();
+        UnaryOperator<List<Message>> filter = historyViewFilter.get();
+        if (filter == null) return base;
+        List<Message> filtered = filter.apply(base);
+        return filtered == null ? base : List.copyOf(filtered);
+    }
+
+    void switchAgent(Agent target, String agentKey, UnaryOperator<List<Message>> inputFilter) {
+        Objects.requireNonNull(target, "target");
+        currentAgent.set(target);
+        historyViewFilter.set(inputFilter);
+        String persistedKey = (target == initialAgent) ? null : agentKey;
+        setState(SessionState.fromAgent(target).withActiveAgent(persistedKey));
+    }
+
     List<Message> drainSteering() {
         return steering.drain();
     }
@@ -416,7 +504,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     void emit(AgentEvent event) {
         if (event == null) return;
-        agent.events().accept(event);
+        currentAgent.get().events().accept(event);
         for (AgentEvent.Listener listener : listeners) listener.accept(event);
     }
 

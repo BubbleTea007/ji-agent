@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
+import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.TypeToken;
 import io.github.bubbletea007.ji.core.Agent.OutputMode;
 
@@ -54,7 +55,10 @@ final class StructuredOutput {
         List<AgentInterceptor> interceptors = new ArrayList<>(base.extraInterceptors());
         interceptors.add(AgentInterceptor.afterTurn(outcome -> {
             if (captured.get() != null) return outcome.end();
-            if (outcome.assistant() != null && outcome.assistant().isError()) return outcome;
+            if (outcome.assistant() != null
+                    && (outcome.assistant().isError() || outcome.assistant().isRefusal())) {
+                return outcome.end();
+            }
             if (!outcome.toolResults().isEmpty()) {
                 if (mode == OutputMode.FINAL_TOOL) {
                     var failed = outcome.toolResults().stream()
@@ -89,10 +93,24 @@ final class StructuredOutput {
         }));
 
         Run.Config effective = new Run.Config(
-                options, tools, interceptors, base.events(), base.cancellation(), base.parentToolCallId());
+                options, tools, interceptors, base.eventListeners(), base.cancellation(), base.parentToolCallId());
         AgentResponse response = stream.completeWith(effective);
         T value = captured.get();
-        if (value == null) value = outputType.parse(response.finalMessage());
+        if (value == null) {
+            if (response.stopReason() == StopReason.REFUSAL) {
+                throw new JiException(
+                        JiException.Code.GUARDRAIL,
+                        response.errorMessage().orElse("Model refused structured output request"));
+            }
+            if (response.isError()) {
+                throw new JiException(
+                        response.stopReason() == StopReason.ABORTED
+                                ? JiException.Code.ABORTED
+                                : JiException.Code.PROVIDER,
+                        response.errorMessage().orElse("Model failed before producing structured output"));
+            }
+            value = outputType.parse(response.finalMessage());
+        }
         return new AgentResponse.Structured<>(value, response);
     }
 }

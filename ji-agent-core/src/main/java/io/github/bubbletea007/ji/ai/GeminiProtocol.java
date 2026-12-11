@@ -39,7 +39,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
 
     @Override
     public Map<String, Object> buildBody(ChatModel.Request request) {
-        Context ctx = request.context();
+        Prompt ctx = request.prompt();
         ChatOptions opts = request.options();
         Map<String, Object> body = new LinkedHashMap<>();
 
@@ -72,7 +72,6 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
 
         Map<String, Object> genCfg = buildGenerationConfig(opts);
         if (!genCfg.isEmpty()) body.put("generationConfig", genCfg);
-        body.putAll(opts.extraBody());
         return body;
     }
 
@@ -81,11 +80,10 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         JsonNode ev = JsonCodec.parse(data);
         if (ev.hasNonNull("error")) {
             JsonNode err = ev.path("error");
-            String status = err.path("status").asString("");
-            String code = err.path("code").asString("");
-            String msg = err.path("message").asString("Gemini stream error");
-            boolean retryable = HttpChatModel.isRetryableStreamError(status, code, msg);
-            throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
+            throw HttpChatModel.streamError(
+                    err.path("status").asString(""),
+                    err.path("code").asString(""),
+                    err.path("message").asString("Gemini stream error"));
         }
         if (ev.hasNonNull("modelVersion")) {
             stream.model(ev.get("modelVersion").asString(""));
@@ -98,7 +96,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         if (!candidates.isArray() || candidates.isEmpty()) {
             JsonNode feedback = ev.path("promptFeedback");
             if (feedback.hasNonNull("blockReason")) {
-                stream.stopStatus("error");
+                stream.stopStatus("refusal");
                 stream.error(
                         "Gemini blocked prompt: " + feedback.get("blockReason").asString());
             }
@@ -116,7 +114,11 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
             switch (reason) {
                 case "STOP" -> stream.stopStatus("stop");
                 case "MAX_TOKENS" -> stream.stopStatus("length");
-                case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL" -> {
+                case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII" -> {
+                    stream.stopStatus("refusal");
+                    stream.error("Gemini refused response: " + reason);
+                }
+                case "MALFORMED_FUNCTION_CALL" -> {
                     stream.stopStatus("error");
                     stream.error("Gemini stopped: " + reason);
                 }
@@ -181,6 +183,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
     private Map<String, Object> buildThinkingConfig(ChatOptions opts) {
         ThinkingLevel level = opts.thinkingLevel();
         if (level == null || !info.reasoning()) return null;
+        // Gemini 3/4 cannot fully disable thinking and Gemini 4 rejects MINIMAL (400 INVALID_ARGUMENT);
+        // LOW with includeThoughts=false is the lowest universally supported level.
         if (level == ThinkingLevel.OFF) {
             return Map.of("includeThoughts", false, "thinkingLevel", "LOW");
         }
@@ -200,12 +204,12 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                 case Message.System ignored -> {}
                 case Message.User u -> {
                     List<Map<String, Object>> parts = mapUserBlocks(u.content());
-                    if (!parts.isEmpty()) appendParts(out, "user", parts);
+                    if (!parts.isEmpty()) HttpChatModel.appendGroupedRole(out, "user", "parts", parts);
                 }
                 case Message.Assistant a -> {
                     List<Map<String, Object>> parts =
                             mapAssistantBlocks(a.content(), Objects.equals(provider, a.provider()));
-                    if (!parts.isEmpty()) appendParts(out, "model", parts);
+                    if (!parts.isEmpty()) HttpChatModel.appendGroupedRole(out, "model", "parts", parts);
                 }
                 case Message.ToolResult ignored -> {
                     List<Map<String, Object>> parts = new ArrayList<>();
@@ -223,14 +227,12 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                                 respBody);
                         parts.add(Map.of("functionResponse", fnResp));
                         for (Content c : tr.content()) {
-                            if (c instanceof Content.Image img) {
-                                parts.add(inlineImage(img));
-                            }
+                            if (c instanceof Content.Image img) parts.add(inlineImage(img));
                         }
                         i++;
                     }
                     i--;
-                    appendParts(out, "user", parts);
+                    HttpChatModel.appendGroupedRole(out, "user", "parts", parts);
                 }
             }
         }
@@ -292,15 +294,6 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
 
     private static Map<String, Object> inlineImage(Content.Image img) {
         return Map.of("inlineData", Map.of("mimeType", img.mimeType(), "data", img.data()));
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void appendParts(List<Map<String, Object>> out, String role, List<Map<String, Object>> parts) {
-        if (!out.isEmpty() && role.equals(out.getLast().get("role"))) {
-            ((List<Map<String, Object>>) out.getLast().get("parts")).addAll(parts);
-        } else {
-            out.add(Map.of("role", role, "parts", new ArrayList<>(parts)));
-        }
     }
 
     @SuppressWarnings("unchecked")

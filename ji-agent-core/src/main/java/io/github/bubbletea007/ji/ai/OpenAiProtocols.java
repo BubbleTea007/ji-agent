@@ -36,14 +36,13 @@ final class OpenAiProtocols {
 
         @Override
         public Map<String, Object> buildBody(ChatModel.Request request) {
-            Context ctx = request.context();
+            Prompt ctx = request.prompt();
             ChatOptions opts = request.options();
             Map<String, Object> body = baseBody(info, ctx, opts, false);
             body.put("messages", mapChatMessages(ctx));
             body.put("stream_options", Map.of("include_usage", true));
             if (opts.maxTokens() != null) body.put("max_tokens", opts.maxTokens());
             if (!opts.stopSequences().isEmpty()) body.put("stop", opts.stopSequences());
-            body.putAll(opts.extraBody());
             return body;
         }
 
@@ -52,10 +51,10 @@ final class OpenAiProtocols {
             JsonNode c = JsonCodec.parse(data);
             if (c.hasNonNull("error")) {
                 JsonNode err = c.path("error");
-                String msg = err.path("message").asString("OpenAI stream error");
-                boolean retryable = HttpChatModel.isRetryableStreamError(
-                        err.path("type").asString(""), err.path("code").asString(""), msg);
-                throw new JiException(JiException.Code.PROVIDER, msg, null, retryable, null);
+                throw HttpChatModel.streamError(
+                        err.path("type").asString(""),
+                        err.path("code").asString(""),
+                        err.path("message").asString("OpenAI stream error"));
             }
             stream.model(c.path("model").asString(""));
             if (c.hasNonNull("usage")) {
@@ -100,7 +99,7 @@ final class OpenAiProtocols {
 
         @Override
         public Map<String, Object> buildBody(ChatModel.Request request) {
-            Context ctx = request.context();
+            Prompt ctx = request.prompt();
             ChatOptions opts = request.options();
             Map<String, Object> body = baseBody(info, ctx, opts, true);
             body.put("input", mapResponsesInput(ctx));
@@ -114,7 +113,6 @@ final class OpenAiProtocols {
                         : opts.thinkingLevel().json();
                 body.put("reasoning", Map.of("effort", effort));
             }
-            body.putAll(opts.extraBody());
             return body;
         }
 
@@ -156,22 +154,17 @@ final class OpenAiProtocols {
                 case "response.failed" -> {
                     captureResp(stream, ev.path("response"));
                     JsonNode err = ev.path("response").path("error");
-                    String msg = err.path("message").asString("OpenAI response failed");
-                    if (HttpChatModel.isRetryableStreamError(
-                            err.path("type").asString(""), err.path("code").asString(""), msg)) {
-                        throw JiException.retryable(JiException.Code.PROVIDER, msg, null, null);
-                    }
-                    stream.stopStatus("error");
-                    stream.error(msg);
+                    throw HttpChatModel.streamError(
+                            err.path("type").asString(""),
+                            err.path("code").asString(""),
+                            err.path("message").asString("OpenAI response failed"));
                 }
                 case "error" -> {
-                    String msg = ev.path("message").asString("OpenAI stream error");
-                    if (HttpChatModel.isRetryableStreamError(
-                            ev.path("type").asString(""), ev.path("code").asString(""), msg)) {
-                        throw JiException.retryable(JiException.Code.PROVIDER, msg, null, null);
-                    }
-                    stream.stopStatus("error");
-                    stream.error(msg);
+                    JsonNode err = ev.has("error") && ev.get("error").isObject() ? ev.get("error") : ev;
+                    throw HttpChatModel.streamError(
+                            err.path("type").asString(""),
+                            err.path("code").asString(""),
+                            err.path("message").asString("OpenAI stream error"));
                 }
                 default -> {}
             }
@@ -190,7 +183,7 @@ final class OpenAiProtocols {
         }
     }
 
-    private static Map<String, Object> baseBody(ModelInfo info, Context ctx, ChatOptions opts, boolean responses) {
+    private static Map<String, Object> baseBody(ModelInfo info, Prompt ctx, ChatOptions opts, boolean responses) {
         boolean suppressSampling = responses
                 && opts.thinkingLevel() != null
                 && opts.thinkingLevel().isEnabled();
@@ -237,7 +230,7 @@ final class OpenAiProtocols {
                 "strict", responses ? strict : null);
     }
 
-    private static List<Map<String, Object>> mapChatMessages(Context ctx) {
+    private static List<Map<String, Object>> mapChatMessages(Prompt ctx) {
         List<Map<String, Object>> out = new ArrayList<>();
         String sys = ctx.effectiveSystemPrompt();
         if (!sys.isEmpty()) {
@@ -300,7 +293,7 @@ final class OpenAiProtocols {
         return out;
     }
 
-    private static List<Map<String, Object>> mapResponsesInput(Context ctx) {
+    private static List<Map<String, Object>> mapResponsesInput(Prompt ctx) {
         List<Map<String, Object>> out = new ArrayList<>();
         // Place system instructions as leading developer message for prefix KV-Cache hits (GPT-6.2+ standard).
         String sys = ctx.effectiveSystemPrompt();

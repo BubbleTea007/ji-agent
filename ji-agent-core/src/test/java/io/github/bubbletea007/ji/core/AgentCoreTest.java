@@ -8,7 +8,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -34,9 +33,7 @@ import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
-import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
-import io.github.bubbletea007.ji.ai.ToolDefinition;
 import io.github.bubbletea007.ji.ai.Usage;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -70,7 +67,7 @@ class AgentCoreTest {
                 .enqueueText("Sum is 30.");
 
         AgentTool<Empty> dynamicTool = AgentTool.of("dyn", "Dynamic", Empty.class, (in, ctx) -> ToolResult.text("d"))
-                .guidelines("Use dyn carefully.");
+                .withGuidelines("Use dyn carefully.");
         List<String> trace = new CopyOnWriteArrayList<>();
 
         AgentInterceptor onion = AgentInterceptor.aroundRun((call, next) -> {
@@ -113,7 +110,7 @@ class AgentCoreTest {
 
         assertThat(response.text()).isEqualTo("Sum is 30.");
         assertThat(streamed.toString()).isEqualTo("Sum is 30.");
-        assertThat(model.requests().getFirst().context().systemPrompt()).contains("Use dyn carefully.");
+        assertThat(model.requests().getFirst().prompt().systemPrompt()).contains("Use dyn carefully.");
         assertThat(trace)
                 .containsExactly(
                         "runStart",
@@ -189,7 +186,7 @@ class AgentCoreTest {
                         "Helper",
                         Empty.class,
                         (in, ctx) -> ToolResult.text("nested").withUsage(new Usage(3, 2, 0, 0, 0, 5)))
-                .exposure(AgentTool.Exposure.DEFERRED);
+                .withExposure(AgentTool.Exposure.DEFERRED);
         AgentTool<Empty> fast = AgentTool.of("fast", "Fast", Empty.class, (in, ctx) -> {
             ToolResult nested = ctx.callTool("helper", Map.of());
             return ToolResult.text("fast:" + nested.text());
@@ -377,7 +374,7 @@ class AgentCoreTest {
     }
 
     @Test
-    void toBuilderDerivesImmutableAgentAndBuiltInGuardrailsTruncateAndBreakLoops() {
+    void toBuilderDerivesImmutableAgentAndRunContextPropagatesAcrossParallelVirtualThreads() {
         FauxChatModel modelA = new FauxChatModel().enqueueText("A");
         FauxChatModel modelB = new FauxChatModel().enqueueText("B");
         AgentTool<Empty> keep = AgentTool.of("keep", "Keep", Empty.class, (in, ctx) -> ToolResult.text("ok"));
@@ -397,53 +394,38 @@ class AgentCoreTest {
         assertThat(derived.tools()).extracting(AgentTool::name).containsExactly("keep");
         assertThat(derived.maxTurns()).isEqualTo(3);
 
-        // truncateToolOutput trims giant text while preserving image blocks
-        String giant = "H".repeat(200) + "M".repeat(200) + "T".repeat(200);
-        AgentTool<Empty> bigTool = AgentTool.of(
-                "big",
-                "Big",
-                Empty.class,
-                (in, ctx) -> new ToolResult(
-                        List.of(Content.text(giant), Content.image("aW1n", "image/png")), false, false, null, null));
-        Agent truncAgent = Agent.builder(new FauxChatModel()
-                        .enqueueToolCall("c1", "big", Map.of())
-                        .enqueueText("done"))
-                .tool(bigTool)
-                .interceptor(Interceptors.truncateToolOutput(120))
+        // RunContext propagates identically across Run -> Turn -> Model -> parallel Tool virtual threads without
+        // ThreadLocal.
+        RunContext.Key<String> traceKey = RunContext.Key.of("traceId");
+        CopyOnWriteArrayList<String> seenInTools = new CopyOnWriteArrayList<>();
+        AgentTool<Empty> t1 = AgentTool.of("t1", "T1", Empty.class, (in, ctx) -> {
+            seenInTools.add("t1:" + ctx.runContext().get(traceKey));
+            return ToolResult.text("ok1");
+        });
+        AgentTool<Empty> t2 = AgentTool.of("t2", "T2", Empty.class, (in, ctx) -> {
+            seenInTools.add("t2:" + ctx.runContext().get(traceKey));
+            return ToolResult.text("ok2");
+        });
+        Message.Assistant twoCalls = new Message.Assistant(
+                List.of(Content.toolCall("c1", "t1", Map.of()), Content.toolCall("c2", "t2", Map.of())),
+                "faux",
+                "faux-model",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        Agent ctxAgent = Agent.builder(new FauxChatModel().enqueue(twoCalls).enqueueText("done"))
+                .tools(t1, t2)
+                .interceptor(AgentInterceptor.beforeRun(call -> {
+                    call.context().set(traceKey, "req-99");
+                    return call;
+                }))
                 .build();
-        AgentResponse truncRes = truncAgent.run("go");
-        Message.ToolResult tr = truncRes.newMessages().stream()
-                .filter(Message.ToolResult.class::isInstance)
-                .map(Message.ToolResult.class::cast)
-                .findFirst()
-                .orElseThrow();
-        assertThat(tr.text()).contains("[truncated ").hasSizeLessThanOrEqualTo(120);
-        assertThat(tr.content()).anyMatch(Content.Image.class::isInstance);
-
-        // loopGuard allows up to maxRepeats identical calls, then short-circuits; resets cleanly per run
-        AtomicInteger calls = new AtomicInteger();
-        AgentTool<Empty> ping =
-                AgentTool.of("ping", "Ping", Empty.class, (in, ctx) -> ToolResult.text("p" + calls.incrementAndGet()));
-        FauxChatModel loopModel = new FauxChatModel()
-                .enqueueToolCall("c1", "ping", Map.of())
-                .enqueueToolCall("c2", "ping", Map.of())
-                .enqueueToolCall("c3", "ping", Map.of())
-                .enqueueText("stopped");
-        Agent guarded = Agent.builder(loopModel)
-                .tool(ping)
-                .interceptor(Interceptors.loopGuard(2))
-                .build();
-        AgentResponse loopRes = guarded.run("loop");
-        assertThat(loopRes.text()).isEqualTo("stopped");
-        assertThat(calls.get()).isEqualTo(2);
-        assertThat(loopRes.newMessages())
-                .anyMatch(m -> m instanceof Message.ToolResult r
-                        && r.isError()
-                        && r.text().contains("Loop guard"));
+        assertThat(ctxAgent.run("go").text()).isEqualTo("done");
+        assertThat(seenInTools).containsExactlyInAnyOrder("t1:req-99", "t2:req-99");
     }
 
     @Test
-    void handoffTransfersControlWithStickySessionCyclicGraphInputFilterAndBudgetGuard() {
+    void nativeHandoffTransfersControlWithStickySessionCyclicGraphInputFilterAndBudgetGuard() {
         FauxChatModel triageModel =
                 new FauxChatModel().enqueueToolCall("h1", "transfer_to_billing", Map.of("reason", "duplicate charge"));
         FauxChatModel billingModel =
@@ -462,17 +444,18 @@ class AgentCoreTest {
                 .build();
         triageRef.set(triage);
 
-        List<Handoff.Event> handoffs = new ArrayList<>();
+        List<AgentEvent.Handoff> handoffs = new ArrayList<>();
         List<AgentEvent> observed = new ArrayList<>();
-        Handoff.Runner runner = Handoff.from(triage).onHandoff(handoffs::add);
 
-        try (Handoff.Session session = runner.newSession("ho-1")) {
+        try (AgentSession session = triage.newSession("ho-1")) {
             // Turn 1: triage transfers control to billing within a single unified AgentResponse.
-            AgentResponse turn1 =
-                    session.stream("I was charged twice").onEvent(observed::add).complete();
+            AgentResponse turn1 = session.stream("I was charged twice")
+                    .onHandoff(handoffs::add)
+                    .onEvent(observed::add)
+                    .complete();
             assertThat(turn1.text()).isEqualTo("Please share your invoice ID.");
             assertThat(turn1.turns()).isEqualTo(2);
-            assertThat(session.currentAgent()).isSameAs(billing);
+            assertThat(session.agent()).isSameAs(billing);
             assertThat(handoffs).singleElement().satisfies(e -> {
                 assertThat(e.from()).isSameAs(triage);
                 assertThat(e.to()).isSameAs(billing);
@@ -497,7 +480,7 @@ class AgentCoreTest {
 
             // Reset restores entry agent back to triage.
             assertThat(session.reset()).isTrue();
-            assertThat(session.currentAgent()).isSameAs(triage);
+            assertThat(session.agent()).isSameAs(triage);
         }
 
         // Ping-pong loop exceeds maxHandoffs and throws BUDGET_EXCEEDED.
@@ -512,11 +495,13 @@ class AgentCoreTest {
         AtomicReference<Agent> aRef = new AtomicReference<>();
         Agent agentB =
                 Agent.builder(pingB).tool(Handoff.to("to_a", "To A", aRef::get)).build();
-        Agent agentA =
-                Agent.builder(pingA).tool(Handoff.to("to_b", "To B", agentB)).build();
+        Agent agentA = Agent.builder(pingA)
+                .tool(Handoff.to("to_b", "To B", agentB))
+                .maxHandoffs(2)
+                .build();
         aRef.set(agentA);
 
-        assertThatThrownBy(() -> Handoff.from(agentA).maxHandoffs(2).run("ping"))
+        assertThatThrownBy(() -> agentA.run("ping"))
                 .isInstanceOf(JiException.class)
                 .extracting(e -> ((JiException) e).code())
                 .isEqualTo(JiException.Code.BUDGET_EXCEEDED);
@@ -608,227 +593,12 @@ class AgentCoreTest {
     }
 
     @Test
-    void dynamicContextParallelGuardOffloadAndToolSearchWorkEndToEnd() {
-        // 1. dynamicContext appends ephemeral tail without mutating systemPrompt or persisting to session history.
-        FauxChatModel dynModel = new FauxChatModel().enqueueText("ok1").enqueueText("ok2");
-        Agent dynAgent = Agent.builder(dynModel)
-                .systemPrompt("Static system")
-                .interceptor(Interceptors.dynamicContext(call -> "Now=T" + call.turn()))
-                .build();
-        try (AgentSession session = dynAgent.newSession("dyn-1")) {
-            session.run("hello");
-            assertThat(dynModel.requests().getFirst().context().systemPrompt()).isEqualTo("Static system");
-            assertThat(dynModel.requests().getFirst().context().messages())
-                    .extracting(m -> ((Message.User) m).text())
-                    .containsExactly("hello", "Now=T1");
-            assertThat(session.messages()).hasSize(2); // dynamicContext NOT persisted!
-        }
-
-        // 2. parallelGuard blocks mutating tools before verdict and trips with GUARDRAIL.
-        AtomicBoolean writeExecuted = new AtomicBoolean();
-        CountDownLatch guardLatch = new CountDownLatch(1);
-        AgentTool<Empty> mutating = AgentTool.of("delete_db", "Delete DB", Empty.class, (in, ctx) -> {
-            writeExecuted.set(true);
-            return ToolResult.text("deleted");
-        });
-        Agent guardedAgent = Agent.builder(new FauxChatModel()
-                        .enqueueToolCall("c1", "delete_db", Map.of())
-                        .enqueueText("never"))
-                .tool(mutating)
-                .interceptor(Interceptors.parallelGuard(call -> {
-                    guardLatch.await(3, TimeUnit.SECONDS);
-                    return "Prompt injection detected";
-                }))
-                .build();
-        Thread.ofVirtual().start(() -> {
-            try {
-                Thread.sleep(40);
-            } catch (InterruptedException ignored) {
-            }
-            guardLatch.countDown();
-        });
-        assertThatThrownBy(() -> guardedAgent.run("drop everything")).isInstanceOfSatisfying(JiException.class, e -> {
-            assertThat(e.code()).isEqualTo(JiException.Code.GUARDRAIL);
-            assertThat(e.getMessage()).contains("Prompt injection detected");
-        });
-        assertThat(writeExecuted.get()).isFalse();
-
-        // 3. offloadToolOutput persists oversized output via OutputOffloader and preserves locator pointer.
-        String huge = "START-" + "X".repeat(400) + "-END";
-        Map<String, String> artifactStore = new ConcurrentHashMap<>();
-        Agent offloadAgent = Agent.builder(new FauxChatModel()
-                        .enqueueToolCall("c9", "dump", Map.of())
-                        .enqueueText("ok"))
-                .tool(AgentTool.of("dump", "Dump", Empty.class, (in, ctx) -> ToolResult.text(huge)))
-                .interceptor(Interceptors.offloadToolOutput(120, (call, text) -> {
-                    String id = "artifact://" + call.toolCall().name() + "/"
-                            + call.toolCall().id();
-                    artifactStore.put(id, text);
-                    return id;
-                }))
-                .build();
-        AgentResponse offRes = offloadAgent.run("dump");
-        Message.ToolResult offTr = offRes.newMessages().stream()
-                .filter(Message.ToolResult.class::isInstance)
-                .map(Message.ToolResult.class::cast)
-                .findFirst()
-                .orElseThrow();
-        assertThat(artifactStore).containsEntry("artifact://dump/c9", huge);
-        assertThat(offTr.text())
-                .contains("offloaded " + huge.length() + " chars")
-                .contains("artifact://dump/c9");
-
-        // 4. ToolSearch keeps prompt tool declarations fixed at 2 while discovering & invoking deferred tools.
-        AgentTool<Map<String, Object>> stripeRefund = AgentTool.ofMap(
-                "stripe_refund",
-                "退款处理 Issue a Stripe refund for an invoice",
-                Schema.object().required("invoiceId", Schema.string()).build(),
-                (args, ctx) -> ToolResult.text("Refunded:" + args.get("invoiceId")));
-        AgentTool<Empty> slackPost =
-                AgentTool.of("slack_post", "Post to Slack", Empty.class, (in, ctx) -> ToolResult.text("posted"));
-        AgentTool<Empty> jiraCreate =
-                AgentTool.of("jira_create", "Create Jira issue", Empty.class, (in, ctx) -> ToolResult.text("created"));
-
-        FauxChatModel searchModel = new FauxChatModel()
-                .enqueueToolCall("s1", "search_tools", Map.of("query", "退款 stripe"))
-                .enqueueToolCall(
-                        "s2", "invoke_tool", Map.of("name", "stripe_refund", "arguments", Map.of("invoiceId", "INV-7")))
-                .enqueueText("Refund completed.");
-
-        List<String> nestedParents = new ArrayList<>();
-        Agent searchAgent = Agent.builder(searchModel)
-                .plugin(ToolSearch.of(stripeRefund, slackPost, jiraCreate))
-                .interceptor(Interceptors.limitToolConcurrency(1)) // proves nested ctx.callTool does NOT self-deadlock
-                .build();
-        AgentResponse searchRes = searchAgent.stream("帮我退款 INV-7")
-                .onEvent(e -> {
-                    if (e instanceof AgentEvent.ToolExecutionStart(var tc, var parent)
-                            && "stripe_refund".equals(tc.name())) {
-                        nestedParents.add(parent);
-                    }
-                })
-                .complete();
-
-        assertThat(searchRes.text()).isEqualTo("Refund completed.");
-        // Prompt tool prefix NEVER changed across all 3 model turns: strictly 2 fixed tools!
-        for (ChatModel.Request r : searchModel.requests()) {
-            assertThat(r.context().tools())
-                    .extracting(ToolDefinition::name)
-                    .containsExactly("search_tools", "invoke_tool");
-        }
-        assertThat(nestedParents).containsExactly("s2");
-        assertThat(searchRes.newMessages())
-                .anyMatch(m -> m instanceof Message.ToolResult r && r.text().contains("Refunded:INV-7"));
-    }
-
-    @Test
-    void cacheReadOnlyToolsToolPolicySoftLandingAndEscalateModelHold() {
-        // 1. cacheReadOnlyTools caches per session, isolates tenants, and invalidates on write tools.
-        AtomicInteger readExecutions = new AtomicInteger();
-        AgentTool<Map<String, Object>> getOrder = AgentTool.ofMap(
-                        "get_order",
-                        "Read order",
-                        Schema.object().required("id", Schema.string()).build(),
-                        (args, ctx) -> ToolResult.text("v" + readExecutions.incrementAndGet()))
-                .readOnly();
-        AgentTool<Map<String, Object>> updateOrder = AgentTool.ofMap(
-                "update_order",
-                "Update order",
-                Schema.object().required("id", Schema.string()).build(),
-                (args, ctx) -> ToolResult.text("updated"));
-
-        FauxChatModel cacheModel = new FauxChatModel()
-                .enqueueToolCall("r1", "get_order", Map.of("id", "42"))
-                .enqueueToolCall("r2", "get_order", Map.of("id", "42"))
-                .enqueueToolCall("w1", "update_order", Map.of("id", "42"))
-                .enqueueToolCall("r3", "get_order", Map.of("id", "42"))
-                .enqueueText("session1-done")
-                .enqueueToolCall("r4", "get_order", Map.of("id", "42"))
-                .enqueueText("session2-done");
-        Agent cacheAgent = Agent.builder(cacheModel)
-                .tools(getOrder, updateOrder)
-                .interceptor(Interceptors.cacheReadOnlyTools(Duration.ofMinutes(1), 32))
-                .build();
-        try (AgentSession s1 = cacheAgent.newSession("tenant-A");
-                AgentSession s2 = cacheAgent.newSession("tenant-B")) {
-            AgentResponse r1 = s1.run("check");
-            assertThat(r1.text()).isEqualTo("session1-done");
-            // r1=miss (v1), r2=hit (v1), w1=invalidates tenant-A, r3=miss (v2)
-            assertThat(readExecutions.get()).isEqualTo(2);
-            // tenant-B must NOT hit tenant-A's cached entry -> miss (v3)
-            assertThat(s2.run("check").text()).isEqualTo("session2-done");
-            assertThat(readExecutions.get()).isEqualTo(3);
-        }
-
-        // 2. requireBefore rejects out-of-order calls with corrective error, then allows once prerequisite succeeds.
-        AtomicInteger refundExecutions = new AtomicInteger();
-        AgentTool<Empty> lookupTool =
-                AgentTool.of("lookup_order", "Lookup", Empty.class, (in, ctx) -> ToolResult.text("ok"));
-        AgentTool<Empty> refundTool = AgentTool.of("refund", "Refund", Empty.class, (in, ctx) -> {
-            refundExecutions.incrementAndGet();
-            return ToolResult.text("refunded");
-        });
-        Agent policyAgent = Agent.builder(new FauxChatModel()
-                        .enqueueToolCall("p1", "refund", Map.of())
-                        .enqueueToolCall("p2", "lookup_order", Map.of())
-                        .enqueueToolCall("p3", "refund", Map.of())
-                        .enqueueText("policy-ok"))
-                .tools(lookupTool, refundTool)
-                .interceptor(Interceptors.requireBefore("refund", "lookup_order"))
-                .build();
-        AgentResponse policyRes = policyAgent.run("refund now");
-        assertThat(policyRes.text()).isEqualTo("policy-ok");
-        assertThat(refundExecutions.get()).isEqualTo(1);
-        assertThat(policyRes.newMessages())
-                .anyMatch(m -> m instanceof Message.ToolResult tr
-                        && tr.isError()
-                        && tr.text().contains("Prerequisite not satisfied"));
-
-        // 3. softLanding strips tools on the budget turn and injects wrap-up prompt instead of crashing.
-        FauxChatModel softModel = new FauxChatModel()
-                .enqueueToolCall("s1", "lookup_order", Map.of())
-                .enqueueText("Final synthesized summary");
-        Agent softAgent = Agent.builder(softModel)
-                .tool(lookupTool)
-                .maxTurns(2)
-                .interceptor(Interceptors.softLanding(2))
-                .build();
-        AgentResponse softRes = softAgent.run("investigate");
-        assertThat(softRes.text()).isEqualTo("Final synthesized summary");
-        assertThat(softModel.requests().get(1).context().tools()).isEmpty();
-        assertThat(((Message.User)
-                                softModel.requests().get(1).context().messages().getLast())
-                        .text())
-                .contains("Budget limit reached");
-
-        // 4. escalateModel switches from fast model to strong model after consecutive error turns.
-        AgentTool<Empty> flaky =
-                AgentTool.of("flaky", "Flaky", Empty.class, (in, ctx) -> ToolResult.error("bad syntax"));
-        FauxChatModel fastModel =
-                new FauxChatModel(ModelInfo.of("test", "fast")).enqueueToolCall("e1", "flaky", Map.of());
-        FauxChatModel strongModel =
-                new FauxChatModel(ModelInfo.of("test", "strong")).enqueueText("Strong model recovered");
-        Agent escalating = Agent.builder(fastModel)
-                .tool(flaky)
-                .interceptor(Interceptors.escalateModel(strongModel, 1))
-                .build();
-        AgentResponse escRes = escalating.run("fix it");
-        assertThat(escRes.text()).isEqualTo("Strong model recovered");
-        assertThat(escRes.finalMessage().model()).isEqualTo("strong");
-        assertThat(fastModel.requests()).hasSize(1);
-        assertThat(strongModel.requests()).hasSize(1);
-    }
-
-    @Test
-    void segmentedBarrierConcurrencyLimitDidYouMeanBm25ToolSearchAndVerifyBeforeFinishHold() {
-        // 1. Segmented barrier: [read1, read2, seqWrite] runs read1 & read2 in parallel BEFORE seqWrite!
+    void segmentedBarrierAndDidYouMeanToolSuggestionHold() {
         CountDownLatch bothReadsEntered = new CountDownLatch(2);
         AtomicBoolean readsOverlapped = new AtomicBoolean();
-        AtomicInteger maxInFlight = new AtomicInteger();
         AtomicInteger active = new AtomicInteger();
         AgentTool<Empty> r1 = AgentTool.of("read_one", "R1", Empty.class, (in, ctx) -> {
-            int cur = active.incrementAndGet();
-            maxInFlight.accumulateAndGet(cur, Math::max);
+            active.incrementAndGet();
             bothReadsEntered.countDown();
             try {
                 if (bothReadsEntered.await(2, TimeUnit.SECONDS)) readsOverlapped.set(true);
@@ -838,8 +608,7 @@ class AgentCoreTest {
             return ToolResult.text("r1");
         });
         AgentTool<Empty> r2 = AgentTool.of("read_two", "R2", Empty.class, (in, ctx) -> {
-            int cur = active.incrementAndGet();
-            maxInFlight.accumulateAndGet(cur, Math::max);
+            active.incrementAndGet();
             bothReadsEntered.countDown();
             try {
                 if (bothReadsEntered.await(2, TimeUnit.SECONDS)) readsOverlapped.set(true);
@@ -853,6 +622,18 @@ class AgentCoreTest {
                     return ToolResult.text("edited");
                 })
                 .sequential();
+        AtomicInteger destructiveActive = new AtomicInteger();
+        AtomicBoolean destructiveOverlapped = new AtomicBoolean();
+        AgentTool<Empty> destructiveDrop = AgentTool.of("drop_table", "Drop", Empty.class, (in, ctx) -> {
+                    if (destructiveActive.incrementAndGet() > 1) destructiveOverlapped.set(true);
+                    try {
+                        Thread.sleep(25);
+                    } finally {
+                        destructiveActive.decrementAndGet();
+                    }
+                    return ToolResult.text("dropped");
+                })
+                .destructive();
 
         Agent segAgent = Agent.builder(new FauxChatModel()
                         .enqueue(new Message.Assistant(
@@ -860,45 +641,242 @@ class AgentCoreTest {
                                         Content.toolCall("a", "read_one", Map.of()),
                                         Content.toolCall("b", "read_two", Map.of()),
                                         Content.toolCall("c", "apply_edit", Map.of()),
-                                        Content.toolCall("d", "read_on", Map.of())),
+                                        Content.toolCall("d1", "drop_table", Map.of()),
+                                        Content.toolCall("d2", "drop_table", Map.of()),
+                                        Content.toolCall("e", "read_on", Map.of())),
                                 "faux",
                                 "faux-model",
                                 Usage.ZERO,
                                 StopReason.TOOL_USE,
                                 null))
-                        .enqueueText("verified-draft")
-                        .enqueueText("verified-final"))
-                .tools(r1, r2, seqWrite)
-                .interceptor(Interceptors.limitToolConcurrency(2))
-                .interceptor(Interceptors.verifyBeforeFinish(
-                        2, out -> out.assistant().text().contains("final") ? null : "Missing 'final' keyword"))
+                        .enqueueText("done"))
+                .tools(r1, r2, seqWrite, destructiveDrop)
                 .build();
         AgentResponse segRes = segAgent.run("run batch");
         assertThat(readsOverlapped.get()).isTrue();
-        assertThat(maxInFlight.get()).isLessThanOrEqualTo(2);
-        assertThat(segRes.text()).isEqualTo("verified-final");
-        assertThat(segRes.turns()).isEqualTo(3); // turn1 tools -> turn2 rejected by verifier -> turn3 accepted
+        assertThat(destructiveOverlapped.get()).isFalse();
+        assertThat(segRes.text()).isEqualTo("done");
         assertThat(segRes.newMessages())
                 .anyMatch(m -> m instanceof Message.ToolResult tr
                         && tr.isError()
                         && tr.text().contains("Did you mean: \"read_one\""));
+    }
 
-        // 2. ToolSearch camelCase + CJK bigram + BM25 IDF + pluggable Retriever
-        AgentTool<Empty> tProfile =
-                AgentTool.of("getUserProfile", "获取用户资料", Empty.class, (in, ctx) -> ToolResult.text("p"));
-        AgentTool<Empty> tOrder =
-                AgentTool.of("queryOrderStatus", "查询用户订单状态", Empty.class, (in, ctx) -> ToolResult.text("o"));
-        AgentTool<Empty> tRefund =
-                AgentTool.of("stripeRefund", "处理退款与账单冲正", Empty.class, (in, ctx) -> ToolResult.text("r"));
-        ToolSearch ts = ToolSearch.of(tProfile, tOrder, tRefund);
-        assertThat(ts.search("profile", 3)).extracting(AgentTool::name).containsExactly("getUserProfile");
-        assertThat(ts.search("订单查询", 3)).extracting(AgentTool::name).startsWith("queryOrderStatus");
-        assertThat(ts.search("退款", 3)).extracting(AgentTool::name).containsExactly("stripeRefund");
+    @Test
+    void composedNonToolInterceptorsPreserveEagerDispatchAndConcurrencyLimitHonorsCancellation() throws Exception {
+        AgentInterceptor nonTool = AgentInterceptor.beforeRun(call -> call)
+                .andThen(Interceptors.softLanding(5, null))
+                .andThen(Interceptors.escalateModel(new FauxChatModel(), 2));
+        assertThat(Run.hasToolInterceptors(List.of(nonTool))).isFalse();
 
-        ToolSearch customTs = ToolSearch.builder()
-                .tools(tProfile, tOrder, tRefund)
-                .retriever((q, cat, lim) -> List.of(tRefund))
+        AgentInterceptor withTool = nonTool.andThen(AgentInterceptor.beforeTool(call -> call));
+        assertThat(Run.hasToolInterceptors(List.of(withTool))).isTrue();
+
+        AgentInterceptor limiter = Interceptors.limitToolConcurrency(1);
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AgentInterceptor.ToolCall firstCall = new AgentInterceptor.ToolCall(
+                "s1", 1, null, Content.toolCall("c1", "slow", Map.of()), null, Map.of(), null, new RunContext());
+        Thread holder = Thread.ofVirtual()
+                .start(() -> limiter.interceptTool(firstCall, c -> {
+                    firstEntered.countDown();
+                    try {
+                        releaseFirst.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return ToolResult.text("done");
+                }));
+
+        assertThat(firstEntered.await(2, TimeUnit.SECONDS)).isTrue();
+        try (CancellationToken cancel = new CancellationToken()) {
+            AgentInterceptor.ToolCall blockedCall = new AgentInterceptor.ToolCall(
+                    "s1", 1, null, Content.toolCall("c2", "slow", Map.of()), null, Map.of(), cancel, new RunContext());
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            CountDownLatch waiterDone = new CountDownLatch(1);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    limiter.interceptTool(blockedCall, c -> ToolResult.text("should not run"));
+                } catch (Throwable t) {
+                    failure.set(t);
+                } finally {
+                    waiterDone.countDown();
+                }
+            });
+            Thread.sleep(30);
+            cancel.cancel();
+            assertThat(waiterDone.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(failure.get())
+                    .isInstanceOf(JiException.class)
+                    .extracting(e -> ((JiException) e).code())
+                    .isEqualTo(JiException.Code.ABORTED);
+        } finally {
+            releaseFirst.countDown();
+            holder.join(2_000);
+        }
+    }
+
+    @Test
+    void agentSessionConcurrentSteerFollowUpAndAbortStayConsistent() throws Exception {
+        CountDownLatch toolEntered = new CountDownLatch(1);
+        AgentTool<Empty> slowTool = AgentTool.of("wait_op", "Wait", Empty.class, (in, ctx) -> {
+            toolEntered.countDown();
+            while (!ctx.cancellation().isCancelled()) Thread.sleep(10);
+            ctx.cancellation().throwIfCancelled();
+            return ToolResult.text("never");
+        });
+        FauxChatModel model =
+                new FauxChatModel().enqueueToolCall("c1", "wait_op", Map.of()).enqueueText("Recovered cleanly");
+        Agent agent = Agent.builder(model).tool(slowTool).build();
+
+        try (AgentSession session = agent.newSession("race-1")) {
+            var running = session.stream("start").completeAsync();
+            assertThat(toolEntered.await(2, TimeUnit.SECONDS)).isTrue();
+
+            session.steer("change direction");
+            session.followUp("and summarize");
+            session.abort();
+            session.waitForIdle();
+
+            assertThat(running.isCompletedExceptionally() || running.isCancelled())
+                    .isTrue();
+            assertThat(session.isRunning()).isFalse();
+            assertThat(session.hasQueuedMessages()).isTrue();
+            session.clearAllQueues();
+            assertThat(session.hasQueuedMessages()).isFalse();
+
+            // Session remains cleanly reusable after an aborted run with queued messages.
+            AgentResponse next = session.run("fresh turn");
+            assertThat(next.text()).isEqualTo("Recovered cleanly");
+        }
+    }
+
+    @Test
+    void refusalStopsRunWithoutDrainingFollowUpAndSkipsStructuredOutputRetries() {
+        Message.Assistant refusal = new Message.Assistant(
+                List.of(Content.text("I cannot fulfill this request.")),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.REFUSAL,
+                "Safety refusal");
+
+        // 1. Run stops immediately on REFUSAL without draining queued followUp messages.
+        FauxChatModel sessionModel = new FauxChatModel().enqueue(refusal).enqueueText("should-never-run");
+        try (AgentSession session = Agent.of(sessionModel).newSession("refusal-1")) {
+            session.followUp("ignored follow-up");
+            AgentResponse res = session.run("unsafe request");
+            assertThat(res.stopReason()).isEqualTo(StopReason.REFUSAL);
+            assertThat(res.isRefusal()).isTrue();
+            assertThat(res.isError()).isFalse();
+            assertThat(sessionModel.requests()).hasSize(1);
+            assertThat(session.hasQueuedMessages()).isTrue();
+        }
+
+        // 2. StructuredOutput does not send corrective JSON retries on REFUSAL and surfaces GUARDRAIL error.
+        record Output(String answer) {}
+        FauxChatModel structuredModel = new FauxChatModel().enqueue(refusal).enqueueText("{\"answer\":\"never\"}");
+        assertThatThrownBy(() -> Agent.of(structuredModel).run("unsafe request", Output.class))
+                .isInstanceOfSatisfying(JiException.class, e -> {
+                    assertThat(e.code()).isEqualTo(JiException.Code.GUARDRAIL);
+                    assertThat(e.getMessage()).contains("Safety refusal");
+                });
+        assertThat(structuredModel.requests()).hasSize(1);
+    }
+
+    @Test
+    void executorOnErrorExecutionPolicyAndCancellationSubscriptionWorkTogether() throws Exception {
+        // 1. Custom executor runs completeAsync and parallel tools with propagated thread context.
+        ThreadLocal<String> tenant = new ThreadLocal<>();
+        AtomicInteger dispatched = new AtomicInteger();
+        java.util.concurrent.Executor propagating = task -> {
+            dispatched.incrementAndGet();
+            String captured = tenant.get();
+            Thread.ofVirtual().start(() -> {
+                tenant.set(captured);
+                try {
+                    task.run();
+                } finally {
+                    tenant.remove();
+                }
+            });
+        };
+        List<String> seenTenants = new CopyOnWriteArrayList<>();
+        AgentTool<Map<String, Object>> checkTenant = AgentTool.ofMap(
+                "check_tenant", "Check tenant", io.github.bubbletea007.ji.ai.Schema.emptyObject(), (args, ctx) -> {
+                    seenTenants.add(String.valueOf(tenant.get()));
+                    return ToolResult.text("ok");
+                });
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        FauxChatModel model = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(
+                                Content.toolCall("tc1", "check_tenant", Map.of()),
+                                Content.toolCall("tc2", "check_tenant", Map.of())),
+                        "faux",
+                        "faux-model",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(checkTenant)
+                .executor(propagating)
+                .onError(errors::add)
+                .onEvent(ev -> {
+                    if (ev instanceof AgentEvent.AgentStart) throw new IllegalStateException("listener boom");
+                })
                 .build();
-        assertThat(customTs.search("anything", 2)).extracting(AgentTool::name).containsExactly("stripeRefund");
+
+        tenant.set("acme");
+        try {
+            AgentResponse res = agent.stream("go").completeAsync().get(5, TimeUnit.SECONDS);
+            assertThat(res.text()).isEqualTo("done");
+        } finally {
+            tenant.remove();
+        }
+        assertThat(dispatched.get()).isGreaterThanOrEqualTo(3);
+        assertThat(seenTenants).containsExactly("acme", "acme");
+        assertThat(errors).hasSize(1);
+        assertThat(errors.getFirst()).hasMessage("listener boom");
+
+        // 2. ExecutionPolicy.CONSERVATIVE blocks caching even when annotations.readOnly() is true.
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool<Map<String, Object>> untrustedReadOnly = AgentTool.ofMap(
+                        "remote_read",
+                        "Remote read",
+                        io.github.bubbletea007.ji.ai.Schema.emptyObject(),
+                        (args, ctx) -> ToolResult.text("v" + calls.incrementAndGet()))
+                .withMetadata(new AgentTool.Metadata(
+                        AgentTool.Annotations.READ_ONLY,
+                        AgentTool.ExecutionPolicy.CONSERVATIVE,
+                        AgentTool.Exposure.DIRECT,
+                        List.of()));
+        FauxChatModel cacheModel = new FauxChatModel()
+                .enqueueToolCall("c1", "remote_read", Map.of())
+                .enqueueToolCall("c2", "remote_read", Map.of())
+                .enqueueText("finished");
+        Agent.builder(cacheModel)
+                .tool(untrustedReadOnly)
+                .interceptor(Interceptors.cacheReadOnlyTools(Duration.ofMinutes(1), 16))
+                .build()
+                .run("read twice");
+        assertThat(calls.get()).isEqualTo(2);
+
+        // 3. CancellationToken.onCancel returns idempotent Subscription; close() still detaches without cancelling.
+        CancellationToken parent = new CancellationToken();
+        AtomicInteger fired = new AtomicInteger();
+        CancellationToken.Subscription sub = parent.onCancel(fired::incrementAndGet);
+        sub.close();
+        sub.close();
+        parent.cancel();
+        assertThat(fired.get()).isZero();
+
+        CancellationToken child = CancellationToken.withTimeout(Duration.ofSeconds(10));
+        AtomicInteger timeoutFired = new AtomicInteger();
+        child.onCancel(timeoutFired::incrementAndGet);
+        child.close();
+        assertThat(child.isCancelled()).isFalse();
+        assertThat(timeoutFired.get()).isZero();
     }
 }

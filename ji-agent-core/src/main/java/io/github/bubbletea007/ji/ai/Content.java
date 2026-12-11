@@ -3,17 +3,7 @@ package io.github.bubbletea007.ji.ai;
 import java.util.Map;
 import java.util.Objects;
 
-import com.fasterxml.jackson.annotation.JsonSubTypes;
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
-
-/** Typed content blocks carried inside {@link Message}s. */
-@JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
-@JsonSubTypes({
-    @JsonSubTypes.Type(value = Content.Text.class, name = "text"),
-    @JsonSubTypes.Type(value = Content.Thinking.class, name = "thinking"),
-    @JsonSubTypes.Type(value = Content.Image.class, name = "image"),
-    @JsonSubTypes.Type(value = Content.ToolCall.class, name = "toolCall")
-})
+/** Typed content blocks carried inside {@link Message}s (100% serialization-annotation free). */
 public sealed interface Content permits Content.Text, Content.Thinking, Content.Image, Content.ToolCall {
 
     record Text(String text) implements Content {

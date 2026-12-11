@@ -91,8 +91,7 @@ class ProvidersTest {
                     }
                 });
 
-        ChatModel model = Models.compatible(wireMock.baseUrl() + "/v1", "deepseek-v4-pro")
-                .provider("deepseek")
+        ChatModel model = Models.compatible("deepseek", wireMock.baseUrl() + "/v1", "deepseek-v4-pro")
                 .reasoning(true)
                 .extraBody("thinking", Map.of("type", "enabled"))
                 .interceptor(interceptor)
@@ -116,7 +115,7 @@ class ProvidersTest {
                         null),
                 Message.toolResult("c0", "read", List.of(Content.image("YWJj", "image/png")), false));
         Message.Assistant result = model.chat(
-                Context.of("Be helpful", msgs, List.of(weather)),
+                Prompt.of("Be helpful", msgs, List.of(weather)),
                 ChatOptions.builder()
                         .maxTokens(512)
                         .thinkingLevel(ThinkingLevel.HIGH)
@@ -186,11 +185,12 @@ class ProvidersTest {
         ChatModel model = Models.openai("gpt-6.2-sol")
                 .baseUrl(wireMock.baseUrl() + "/v1")
                 .apiKey("test-key")
+                .headers(Map.of("x-tenant", "acme"))
                 .apiMode(Models.ApiMode.RESPONSES)
                 .build();
 
         Message.Assistant reply = model.complete(
-                Context.of("sys", List.of(Message.user("ping"))),
+                Prompt.of("sys", List.of(Message.user("ping"))),
                 ChatOptions.builder().thinkingLevel(ThinkingLevel.MEDIUM).build());
         assertThat(reply.stopReason()).isEqualTo(StopReason.TOOL_USE);
         assertThat(reply.toolCalls()).singleElement().satisfies(tc -> {
@@ -198,8 +198,53 @@ class ProvidersTest {
             assertThat(tc.arguments()).containsEntry("host", "a");
         });
         wireMock.verify(postRequestedFor(urlEqualTo("/v1/responses"))
+                .withHeader("x-tenant", equalTo("acme"))
                 .withRequestBody(containing("\"role\":\"developer\""))
                 .withRequestBody(containing("\"effort\":\"medium\"")));
+
+        // Verify Responses API response.failed classifies retryable vs non-retryable errors accurately
+        wireMock.stubFor(
+                post(urlEqualTo("/v1/responses"))
+                        .willReturn(
+                                aResponse()
+                                        .withStatus(200)
+                                        .withHeader("Content-Type", "text/event-stream")
+                                        .withBody(
+                                                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad schema\"}}}\n\n")));
+        assertThatThrownBy(() -> model.complete(Prompt.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
+            assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
+            assertThat(e.retryable()).isFalse();
+            assertThat(e.getMessage()).contains("bad schema");
+        });
+
+        wireMock.stubFor(
+                post(urlEqualTo("/v1/responses"))
+                        .willReturn(
+                                aResponse()
+                                        .withStatus(200)
+                                        .withHeader("Content-Type", "text/event-stream")
+                                        .withBody(
+                                                "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\n")));
+        assertThatThrownBy(() -> model.complete(Prompt.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
+            assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
+            assertThat(e.retryable()).isTrue();
+            assertThat(e.getMessage()).contains("slow down");
+        });
+
+        // Also support official flat OpenAI Responses SSE error payloads
+        wireMock.stubFor(
+                post(urlEqualTo("/v1/responses"))
+                        .willReturn(
+                                aResponse()
+                                        .withStatus(200)
+                                        .withHeader("Content-Type", "text/event-stream")
+                                        .withBody(
+                                                "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"flat slow down\"}\n\n")));
+        assertThatThrownBy(() -> model.complete(Prompt.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
+            assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
+            assertThat(e.retryable()).isTrue();
+            assertThat(e.getMessage()).contains("flat slow down");
+        });
     }
 
     @Test
@@ -248,7 +293,7 @@ class ProvidersTest {
                 .build();
 
         Message.Assistant reply = model.complete(
-                Context.of("sys", List.of(Message.user("judge"))),
+                Prompt.of("sys", List.of(Message.user("judge"))),
                 ChatOptions.builder()
                         .thinkingLevel(ThinkingLevel.OFF)
                         .temperature(0.2)
@@ -280,7 +325,7 @@ class ProvidersTest {
         Map<String, Object> antBody = new AnthropicProtocol(claudeInfo)
                 .buildBody(new ChatModel.Request(
                         claudeInfo,
-                        Context.of("sys", multiTurn, List.of(ping)),
+                        Prompt.of("sys", multiTurn, List.of(ping)),
                         ChatOptions.builder()
                                 .thinkingLevel(ThinkingLevel.HIGH)
                                 .responseFormat(TypeToken.of(Summary.class).jsonSchema())
@@ -312,7 +357,7 @@ class ProvidersTest {
                 .build();
         assertThat(customAnt
                         .chat(
-                                Context.of("hi"),
+                                Prompt.of("hi"),
                                 ChatOptions.builder()
                                         .extraBody("service_tier", "priority")
                                         .build(),
@@ -329,7 +374,7 @@ class ProvidersTest {
                                         .withHeader("Content-Type", "text/event-stream")
                                         .withBody(
                                                 "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Transient API error\"}}\n\n")));
-        assertThatThrownBy(() -> model.complete(Context.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
+        assertThatThrownBy(() -> model.complete(Prompt.of("hi"))).isInstanceOfSatisfying(JiException.class, e -> {
             assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
             assertThat(e.retryable()).isTrue();
             assertThat(e.getMessage()).contains("Transient API error");
@@ -368,7 +413,7 @@ class ProvidersTest {
 
         FauxChatModel fenced =
                 new FauxChatModel().enqueueText("```json\n{\"title\":\"Outage\",\"priority\":\"HIGH\"}\n```");
-        assertThat(fenced.complete(Context.of("hi"), Ticket.class))
+        assertThat(fenced.complete(Prompt.of("hi"), Ticket.class))
                 .isEqualTo(new Ticket("Outage", Priority.HIGH, Optional.empty()));
 
         // Stream-safe retry & fallback: retry before delta, never retry/fallback after delta emitted
@@ -390,10 +435,50 @@ class ProvidersTest {
         FauxChatModel backup = new FauxChatModel().enqueueText("unused");
         assertThatThrownBy(() -> midFail.withRetry(3)
                         .withFallback(backup)
-                        .chat(Context.of("hi"), ChatOptions.defaults(), e -> {}))
+                        .chat(Prompt.of("hi"), ChatOptions.defaults(), e -> {}))
                 .isInstanceOf(JiException.class);
         assertThat(midStreamAttempts.get()).isEqualTo(1);
         assertThat(backup.requests()).isEmpty();
+
+        // StopReason wire format consistency ("tool_use")
+        assertThat(StopReason.TOOL_USE.json()).isEqualTo("tool_use");
+        assertThat(StopReason.from("tool_use")).isEqualTo(StopReason.TOOL_USE);
+        assertThat(StopReason.from("TOOL_USE")).isEqualTo(StopReason.TOOL_USE);
+
+        // Models.compatible requires explicit non-blank provider; ModelRegistry fails fast on duplicate keys
+        assertThatThrownBy(() -> Models.compatible(" ", "https://example.com/v1", "m"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Models.compatible("p", " ", "m")).isInstanceOf(IllegalArgumentException.class);
+        ChatModel dupA = new FauxChatModel(ModelInfo.of("vendor", "shared-id"));
+        ChatModel dupB = new FauxChatModel(ModelInfo.of("vendor", "shared-id"));
+        assertThatThrownBy(() -> ModelRegistry.of(dupA, dupB))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+        ModelRegistry reg = ModelRegistry.of(dupA).replace(dupB);
+        assertThat(reg.find("vendor", "shared-id")).containsSame(dupB);
+
+        // Schema.strictCompatible rejects unsupported Draft 2020-12 keywords
+        assertThat(Schema.fromMap(Map.of(
+                                "type",
+                                "object",
+                                "properties",
+                                Map.of("x", Map.of("type", "string", "minLength", 3)),
+                                "required",
+                                List.of("x"),
+                                "additionalProperties",
+                                false))
+                        .strictCompatible())
+                .isFalse();
+        assertThat(Schema.fromMap(Map.of("oneOf", List.of(Map.of("type", "string"))))
+                        .strictCompatible())
+                .isFalse();
+
+        // ChatOptions.extraBody is deeply immutable
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("type", "enabled");
+        ChatOptions opts = ChatOptions.builder().extraBody("thinking", nested).build();
+        nested.put("type", "mutated");
+        assertThat(((Map<?, ?>) opts.extraBody().get("thinking")).get("type")).isEqualTo("enabled");
 
         // CancellationToken.none() is shared sentinel; cancel fires listener at most once
         assertThat(CancellationToken.none()).isSameAs(CancellationToken.none());
@@ -443,7 +528,7 @@ class ProvidersTest {
                 "Lookup city",
                 Schema.object().required("city", Schema.string("City")).build());
         Message.Assistant turn1 = model.chat(
-                Context.of("You are concise", List.of(Message.user("Check HZ")), List.of(lookup)),
+                Prompt.of("You are concise", List.of(Message.user("Check HZ")), List.of(lookup)),
                 ChatOptions.builder()
                         .thinkingLevel(ThinkingLevel.HIGH)
                         .maxTokens(256)
@@ -471,7 +556,7 @@ class ProvidersTest {
                         List.of(Content.text("Sunny 25C"), Content.image("aW1n", "image/png")),
                         false));
         Summary parsed = model.complete(
-                Context.of("You are concise", turn2Msgs, List.of(lookup)),
+                Prompt.of("You are concise", turn2Msgs, List.of(lookup)),
                 ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build(),
                 Summary.class);
         assertThat(parsed).isEqualTo(new Summary("HZ", 99));
@@ -505,8 +590,211 @@ class ProvidersTest {
                 .baseUrl(wireMock.baseUrl() + "/v1beta")
                 .apiKey("k")
                 .build();
-        assertThatThrownBy(() -> g25.complete(Context.of("hi")))
+        assertThatThrownBy(() -> g25.complete(Prompt.of("hi")))
                 .isInstanceOf(JiException.class)
                 .satisfies(e -> assertThat(((JiException) e).retryable()).isTrue());
+    }
+
+    @Test
+    void sseIdleReadTimeoutAbortsStalledStreamWithRetryableTimeout() throws Exception {
+        var stallServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        stallServer.createContext("/v1/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var out = exchange.getResponseBody()) {
+                out.write("data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(5_000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (java.io.IOException ignored) {
+                // Expected when client idle watchdog closes the stalled stream
+            }
+        });
+        stallServer.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        stallServer.start();
+        try {
+            ChatModel stalledModel = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl("http://127.0.0.1:" + stallServer.getAddress().getPort() + "/v1")
+                    .apiKey("test-key")
+                    .timeouts(Timeouts.defaults().withIdle(java.time.Duration.ofMillis(200)))
+                    .build();
+
+            long start = System.nanoTime();
+            assertThatThrownBy(() -> stalledModel.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(JiException.class, e -> {
+                        assertThat(e.code()).isEqualTo(JiException.Code.TIMEOUT);
+                        assertThat(e.retryable()).isTrue();
+                        assertThat(e.getMessage()).contains("idle timed out");
+                    });
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+            assertThat(elapsedMs).isLessThan(3_000L);
+        } finally {
+            stallServer.stop(0);
+        }
+    }
+
+    @Test
+    void sseRetriesBeforeFirstDeltaAndHandlesBomCommentsAndSplitUtf8Chunks() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            if (attempts.incrementAndGet() == 1) {
+                byte[] err = "{\"error\":{\"message\":\"temporarily unavailable\"}}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(503, err.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(err);
+                }
+                return;
+            }
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var out = exchange.getResponseBody()) {
+                // UTF-8 BOM + SSE comment keep-alive + CRLF + multi-byte UTF-8 split mid-codepoint across flushes.
+                String payload = "\uFEFF: keep-alive\r\n"
+                        + "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n"
+                        + ": ping\n"
+                        + "data: {\"choices\":[{\"delta\":{\"content\":\"世界\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        + "data: [DONE]\n\n";
+                byte[] raw = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                int split = raw.length / 2;
+                out.write(raw, 0, split);
+                out.flush();
+                out.write(raw, split, raw.length - split);
+                out.flush();
+            }
+        });
+        server.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        try {
+            ChatModel model = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1")
+                    .apiKey("test-key")
+                    .build()
+                    .withRetry(2);
+
+            Message.Assistant reply = model.complete(Prompt.of("hi"));
+            assertThat(attempts.get()).isEqualTo(2);
+            assertThat(reply.text()).isEqualTo("你好世界");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void transportEnforcesTtfbNoRedirectsSseFrameCapRetryPolicyMultiFallbackAndBoundedRegex() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/slow-headers/chat/completions", exchange -> {
+            try {
+                Thread.sleep(2_000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.createContext("/redirect/chat/completions", exchange -> {
+            exchange.getResponseHeaders()
+                    .add("Location", "http://127.0.0.1:" + server.getAddress().getPort() + "/ok");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/huge-frame/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var out = exchange.getResponseBody()) {
+                out.write(("data: " + "x".repeat(4096) + "\n\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+            } catch (java.io.IOException ignored) {
+            }
+        });
+        server.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        String host = "http://127.0.0.1:" + server.getAddress().getPort();
+        try {
+            ChatModel slowTtfb = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl(host + "/slow-headers")
+                    .apiKey("test-key")
+                    .timeouts(Timeouts.of(java.time.Duration.ofMillis(150), java.time.Duration.ofSeconds(5), null))
+                    .build();
+            assertThatThrownBy(() -> slowTtfb.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(JiException.class, e -> {
+                        assertThat(e.code()).isEqualTo(JiException.Code.TIMEOUT);
+                        assertThat(e.retryable()).isTrue();
+                        assertThat(e.getMessage()).contains("TTFB");
+                    });
+
+            ChatModel noRedirect = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl(host + "/redirect")
+                    .apiKey("test-key")
+                    .build();
+            assertThatThrownBy(() -> noRedirect.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.getMessage()).contains("HTTP 302"));
+
+            ChatModel capped = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl(host + "/huge-frame")
+                    .apiKey("test-key")
+                    .maxSseFrameBytes(1024)
+                    .build();
+            assertThatThrownBy(() -> capped.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.getMessage()).contains("maximum size"));
+        } finally {
+            server.stop(0);
+        }
+
+        RetryPolicy policy = RetryPolicy.of(2)
+                .withInitialDelay(java.time.Duration.ofMillis(10))
+                .withMaxDelay(java.time.Duration.ofMillis(50))
+                .withJitter(0.0)
+                .withMaxRetryAfter(java.time.Duration.ofSeconds(5));
+        assertThat(policy.computeDelay(1, java.time.Duration.ofSeconds(60))).isEqualTo(java.time.Duration.ofSeconds(5));
+        assertThat(policy.computeDelay(1, null)).isEqualTo(java.time.Duration.ofMillis(10));
+
+        ChatModel fail1 = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("p1", "m1");
+            }
+
+            @Override
+            public Message.Assistant chat(
+                    Request r, CancellationToken c, java.util.function.Consumer<AssistantEvent> e) {
+                throw new JiException(JiException.Code.PROVIDER, "fail1");
+            }
+        };
+        ChatModel fail2 = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("p2", "m2");
+            }
+
+            @Override
+            public Message.Assistant chat(
+                    Request r, CancellationToken c, java.util.function.Consumer<AssistantEvent> e) {
+                throw new JiException(JiException.Code.PROVIDER, "fail2");
+            }
+        };
+        FauxChatModel ok3 = new FauxChatModel(ModelInfo.of("p3", "m3")).enqueueText("recovered-3");
+        assertThat(fail1.withFallback(List.of(fail2, ok3))
+                        .complete(Prompt.of("hi"))
+                        .text())
+                .isEqualTo("recovered-3");
+
+        assertThatThrownBy(() -> BoundedRegex.compile("a".repeat(3_000))).isInstanceOf(IllegalArgumentException.class);
+        String backrefEvil = "^(a|aa)+\\1$";
+        String adversarial = "a".repeat(40) + "!";
+        assertThatThrownBy(() -> BoundedRegex.find(
+                        BoundedRegex.compile(backrefEvil), adversarial, java.time.Duration.ofMillis(10), null))
+                .isInstanceOf(BoundedRegex.RegexTimeoutException.class);
     }
 }

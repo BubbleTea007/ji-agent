@@ -5,16 +5,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** Immutable per-request generation options modeled as a compact Java 21 {@code record}. */
-public record ChatOptions(
-        Integer maxTokens,
-        Double temperature,
-        Double topP,
-        List<String> stopSequences,
-        ThinkingLevel thinkingLevel,
-        ToolChoice toolChoice,
-        ResponseFormat responseFormat,
-        Map<String, Object> extraBody) {
+/** Immutable per-request generation options built via {@link #builder()} or {@link #defaults()}. */
+public final class ChatOptions {
 
     public sealed interface ToolChoice
             permits ToolChoice.Auto, ToolChoice.None, ToolChoice.Required, ToolChoice.Specific {
@@ -69,9 +61,32 @@ public record ChatOptions(
     private static final ChatOptions DEFAULTS =
             new ChatOptions(null, null, null, List.of(), null, null, null, Map.of());
 
-    public ChatOptions {
-        stopSequences = stopSequences == null ? List.of() : List.copyOf(stopSequences);
-        extraBody = JsonCodec.immutableMap(extraBody);
+    private final Integer maxTokens;
+    private final Double temperature;
+    private final Double topP;
+    private final List<String> stopSequences;
+    private final ThinkingLevel thinkingLevel;
+    private final ToolChoice toolChoice;
+    private final ResponseFormat responseFormat;
+    private final Map<String, Object> extraBody;
+
+    ChatOptions(
+            Integer maxTokens,
+            Double temperature,
+            Double topP,
+            List<String> stopSequences,
+            ThinkingLevel thinkingLevel,
+            ToolChoice toolChoice,
+            ResponseFormat responseFormat,
+            Map<String, Object> extraBody) {
+        this.maxTokens = maxTokens;
+        this.temperature = temperature;
+        this.topP = topP;
+        this.stopSequences = stopSequences == null ? List.of() : List.copyOf(stopSequences);
+        this.thinkingLevel = thinkingLevel;
+        this.toolChoice = toolChoice;
+        this.responseFormat = responseFormat;
+        this.extraBody = JsonCodec.deepCopyMap(extraBody);
     }
 
     public static ChatOptions defaults() {
@@ -84,6 +99,38 @@ public record ChatOptions(
 
     public Builder toBuilder() {
         return new Builder(this);
+    }
+
+    public Integer maxTokens() {
+        return maxTokens;
+    }
+
+    public Double temperature() {
+        return temperature;
+    }
+
+    public Double topP() {
+        return topP;
+    }
+
+    public List<String> stopSequences() {
+        return stopSequences;
+    }
+
+    public ThinkingLevel thinkingLevel() {
+        return thinkingLevel;
+    }
+
+    public ToolChoice toolChoice() {
+        return toolChoice;
+    }
+
+    public ResponseFormat responseFormat() {
+        return responseFormat;
+    }
+
+    public Map<String, Object> extraBody() {
+        return extraBody;
     }
 
     public ChatOptions merge(ChatOptions override) {
@@ -99,9 +146,37 @@ public record ChatOptions(
                 mergeMap(extraBody, override.extraBody));
     }
 
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof ChatOptions other)) return false;
+        return Objects.equals(maxTokens, other.maxTokens)
+                && Objects.equals(temperature, other.temperature)
+                && Objects.equals(topP, other.topP)
+                && Objects.equals(stopSequences, other.stopSequences)
+                && thinkingLevel == other.thinkingLevel
+                && Objects.equals(toolChoice, other.toolChoice)
+                && Objects.equals(responseFormat, other.responseFormat)
+                && Objects.equals(extraBody, other.extraBody);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(
+                maxTokens, temperature, topP, stopSequences, thinkingLevel, toolChoice, responseFormat, extraBody);
+    }
+
+    @Override
+    public String toString() {
+        return "ChatOptions[maxTokens=" + maxTokens + ", temperature=" + temperature + ", topP=" + topP
+                + ", stopSequences=" + stopSequences + ", thinkingLevel=" + thinkingLevel + ", toolChoice="
+                + toolChoice + ", responseFormat=" + responseFormat + ", extraBody=" + extraBody + "]";
+    }
+
     public static final class Builder {
         private Integer maxTokens;
-        private Double temperature, topP;
+        private Double temperature;
+        private Double topP;
         private List<String> stopSequences;
         private ThinkingLevel thinkingLevel;
         private ToolChoice toolChoice;

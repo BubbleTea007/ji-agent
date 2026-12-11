@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -14,7 +15,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Message;
@@ -28,23 +31,40 @@ import io.github.bubbletea007.ji.core.Compaction;
 import io.github.bubbletea007.ji.core.SessionState;
 
 /**
- * Manages append-only {@link SessionEntry} trees backed by a {@link SessionStore} with a single
- * source of truth ({@link SessionLog}), atomic {@link SessionState} persistence via
- * {@link AgentSession.History#persistState}, {@link SessionHeader} metadata, around-interceptable
- * {@link SessionInterceptor} policies, and a read-only {@link SessionEvent} stream.
+ * Manages append-only {@link SessionEntry} trees backed by a {@link SessionStore} under a single
+ * per-session {@link ReentrantLock} shared with {@link SessionLog}, supporting branching,
+ * non-destructive compaction, {@link SessionInterceptor} policies, and {@link SessionEvent}s.
  */
 public final class SessionManager implements AutoCloseable {
     private static final int LOCK_STRIPES = 64;
 
     public record TreeNode(SessionEntry entry, List<TreeNode> children, String label) {}
 
-    private record ActiveSession(AgentSession session, SessionLog log) {}
+    private record ActiveSession(
+            AgentSession session,
+            SessionLog log,
+            Set<Consumer<AgentEvent>> openListeners,
+            List<AgentSession.Subscription> subscriptions) {
+        void addOpenListener(Consumer<AgentEvent> listener) {
+            if (listener != null && openListeners.add(listener)) {
+                subscriptions.add(session.subscribe(listener));
+            }
+        }
+
+        void closeAll() {
+            for (AgentSession.Subscription sub : subscriptions) sub.close();
+            subscriptions.clear();
+            openListeners.clear();
+            session.close();
+        }
+    }
 
     private final Agent agent;
     private final SessionStore store;
     private final List<SessionInterceptor> interceptors;
     private final SessionEvent.Listener eventListener;
     private final ModelRegistry modelRegistry;
+    private final Map<String, Agent> handoffAgents;
     private final String cwd;
     private final ConcurrentHashMap<String, ActiveSession> active = new ConcurrentHashMap<>();
     private final ReentrantLock[] lockStripes = createStripes();
@@ -62,6 +82,7 @@ public final class SessionManager implements AutoCloseable {
             List<SessionInterceptor> interceptors,
             List<SessionEvent.Listener> eventListeners,
             ModelRegistry modelRegistry,
+            Map<String, Agent> handoffAgents,
             String cwd) {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.store = Objects.requireNonNull(store, "store");
@@ -72,11 +93,12 @@ public final class SessionManager implements AutoCloseable {
         }
         this.eventListener = combined;
         this.modelRegistry = modelRegistry;
+        this.handoffAgents = handoffAgents == null || handoffAgents.isEmpty() ? Map.of() : Map.copyOf(handoffAgents);
         this.cwd = (cwd == null || cwd.isBlank()) ? System.getProperty("user.dir") : cwd;
     }
 
     public static SessionManager of(Agent agent, SessionStore store) {
-        return new SessionManager(agent, store, List.of(), List.of(), null, null);
+        return new SessionManager(agent, store, List.of(), List.of(), null, Map.of(), null);
     }
 
     public static Builder builder(Agent agent, SessionStore store) {
@@ -108,96 +130,99 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public AgentSession open(String sessionId, Consumer<AgentEvent> onAgentEvent) {
+        return open(sessionId, null, onAgentEvent);
+    }
+
+    public AgentSession open(String sessionId, String cwd, Consumer<AgentEvent> onAgentEvent) {
         ensureOpen();
         String id =
                 (sessionId == null || sessionId.isBlank()) ? UUID.randomUUID().toString() : sessionId;
+        String effectiveCwd = (cwd == null || cwd.isBlank()) ? this.cwd : cwd;
         ReentrantLock lock = lockFor(id);
+        Activated activated;
         lock.lock();
         try {
             ensureOpen();
             ActiveSession existing = active.get(id);
             if (existing != null) {
-                if (onAgentEvent != null) existing.session().subscribe(onAgentEvent);
+                existing.addOpenListener(onAgentEvent);
                 return existing.session();
             }
             List<SessionEntry> loaded = store.load(id);
             boolean hasHeader = store.loadHeader(id).isPresent();
-            SessionHeader pendingHeader = (loaded.isEmpty() && !hasHeader) ? SessionHeader.create(id, cwd, null) : null;
+            SessionHeader pendingHeader =
+                    (loaded.isEmpty() && !hasHeader) ? SessionHeader.create(id, effectiveCwd, null) : null;
             SessionEvent.StartReason reason =
                     (!loaded.isEmpty() || hasHeader) ? SessionEvent.StartReason.RESUME : SessionEvent.StartReason.NEW;
-            Activated activated = activate(id, pendingHeader, loaded, reason, onAgentEvent);
-            lock.unlock();
-            try {
-                emitActivated(activated);
-                return activated.session();
-            } finally {
-                // lock already released
-            }
+            activated = activate(id, pendingHeader, loaded, reason, onAgentEvent);
         } finally {
-            if (lock.isHeldByCurrentThread()) lock.unlock();
+            lock.unlock();
         }
+        emitActivated(activated);
+        return activated.session();
     }
 
-    /** Creates a new persisted session containing the root-to-{@code fromEntryId} branch of {@code source}. */
     public AgentSession fork(AgentSession source, String fromEntryId, String newSessionId) {
         ensureOpen();
         Objects.requireNonNull(source, "source");
-        if (source.isRunning()) {
-            throw new IllegalStateException("Cannot fork while source session is running");
-        }
+        if (source.isRunning()) throw new IllegalStateException("Cannot fork while source session is running");
         String targetId = (newSessionId == null || newSessionId.isBlank())
                 ? UUID.randomUUID().toString()
                 : newSessionId;
         var initial = new SessionInterceptor.ForkCall(source, fromEntryId, targetId);
-        AgentSession forked = SessionLog.chain(interceptors, SessionInterceptor::interceptFork, call -> {
-                    String tid = Objects.requireNonNull(call.targetSessionId(), "targetSessionId");
-                    ReentrantLock lock = lockFor(tid);
-                    lock.lock();
-                    try {
-                        ensureOpen();
-                        if (active.containsKey(tid)
-                                || !store.load(tid).isEmpty()
-                                || store.loadHeader(tid).isPresent()) {
-                            throw new IllegalArgumentException("Target session already exists: " + tid);
-                        }
-                        SessionLog srcLog = resolveLog(call.source().id());
-                        List<SessionEntry> path = srcLog.branch(call.fromEntryId());
-                        if (path.isEmpty()) {
-                            throw new IllegalArgumentException("Entry not found: " + call.fromEntryId());
-                        }
-                        List<SessionEntry> toWrite = new ArrayList<>(path);
-                        Set<String> pathIds = new HashSet<>();
-                        Set<String> alreadyLabeled = new HashSet<>();
-                        for (SessionEntry e : path) {
-                            pathIds.add(e.id());
-                            if (e instanceof SessionEntry.Label l) alreadyLabeled.add(l.targetId());
-                        }
-                        Map<String, String> resolvedLabels = srcLog.labelsFor(pathIds);
-                        String tailId = path.getLast().id();
-                        for (var entry : resolvedLabels.entrySet()) {
-                            if (!alreadyLabeled.contains(entry.getKey())) {
-                                String labelId = srcLog.newEntryId();
-                                toWrite.add(new SessionEntry.Label(
-                                        labelId, tailId, Instant.now(), entry.getKey(), entry.getValue()));
-                                tailId = labelId;
-                            }
-                        }
-                        store.writeHeader(
-                                tid,
-                                SessionHeader.create(tid, cwd, call.source().id()));
-                        store.appendAll(tid, toWrite);
-
-                        Activated activated = activate(tid, null, toWrite, SessionEvent.StartReason.FORK, null);
-                        lock.unlock();
-                        emitActivated(activated);
-                        eventListener.accept(
-                                new SessionEvent.Forked(call.source(), activated.session(), call.fromEntryId()));
-                        return activated.session();
-                    } finally {
-                        if (lock.isHeldByCurrentThread()) lock.unlock();
+        AgentSession forked = Chain.execute(interceptors, SessionInterceptor::interceptFork, initial, call -> {
+            String tid = Objects.requireNonNull(call.targetSessionId(), "targetSessionId");
+            String srcId = call.source().id();
+            int firstIdx = Math.min(stripeIndex(tid), stripeIndex(srcId));
+            int secondIdx = Math.max(stripeIndex(tid), stripeIndex(srcId));
+            ReentrantLock firstLock = lockStripes[firstIdx];
+            ReentrantLock secondLock = firstIdx == secondIdx ? null : lockStripes[secondIdx];
+            Activated activated;
+            firstLock.lock();
+            if (secondLock != null) secondLock.lock();
+            try {
+                ensureOpen();
+                if (active.containsKey(tid)
+                        || !store.load(tid).isEmpty()
+                        || store.loadHeader(tid).isPresent()) {
+                    throw new IllegalArgumentException("Target session already exists: " + tid);
+                }
+                SessionLog srcLog = resolveLog(srcId);
+                List<SessionEntry> path = srcLog.branch(call.fromEntryId());
+                if (path.isEmpty()) {
+                    throw new IllegalArgumentException("Entry not found: " + call.fromEntryId());
+                }
+                List<SessionEntry> toWrite = new ArrayList<>(path);
+                Set<String> pathIds = new HashSet<>();
+                Set<String> alreadyLabeled = new HashSet<>();
+                for (SessionEntry e : path) {
+                    pathIds.add(e.id());
+                    if (e instanceof SessionEntry.Label l) alreadyLabeled.add(l.targetId());
+                }
+                String tailId = path.getLast().id();
+                for (var entry : srcLog.labelsFor(pathIds).entrySet()) {
+                    if (!alreadyLabeled.contains(entry.getKey())) {
+                        String labelId = srcLog.newEntryId();
+                        toWrite.add(new SessionEntry.Label(
+                                labelId, tailId, Instant.now(), entry.getKey(), entry.getValue()));
+                        tailId = labelId;
                     }
-                })
-                .proceed(initial);
+                }
+                String sourceCwd = store.loadHeader(srcId)
+                        .map(SessionHeader::cwd)
+                        .filter(c -> c != null && !c.isBlank())
+                        .orElse(cwd);
+                store.writeHeader(tid, SessionHeader.create(tid, sourceCwd, srcId));
+                store.appendAll(tid, toWrite);
+                activated = activate(tid, null, toWrite, SessionEvent.StartReason.FORK, null);
+            } finally {
+                if (secondLock != null) secondLock.unlock();
+                firstLock.unlock();
+            }
+            emitActivated(activated);
+            eventListener.accept(new SessionEvent.Forked(call.source(), activated.session(), call.fromEntryId()));
+            return activated.session();
+        });
         if (forked == null) throw new IllegalStateException("Session fork cancelled");
         return forked;
     }
@@ -209,43 +234,43 @@ public final class SessionManager implements AutoCloseable {
     public boolean navigateWithSummary(AgentSession session, String targetEntryId, String summary, Usage usage) {
         ensureOpen();
         Objects.requireNonNull(session, "session");
-        if (session.isRunning()) {
-            throw new IllegalStateException("Cannot navigate while session is running");
-        }
+        if (session.isRunning()) throw new IllegalStateException("Cannot navigate while session is running");
         SessionLog log = resolveLog(session.id());
         var initial =
                 new SessionInterceptor.NavigateCall(session, log.leafId(), targetEntryId, summary, usage, null, null);
-        return SessionLog.chain(interceptors, SessionInterceptor::interceptNavigate, call -> {
-                    boolean fromInterceptor = !Objects.equals(call.summary(), summary)
-                            || !Objects.equals(call.usage(), usage)
-                            || !call.details().isEmpty();
-                    ReentrantLock lock = lockFor(session.id());
-                    lock.lock();
-                    String[] leaves;
-                    SessionState previousState;
-                    SessionState branchState;
-                    try {
-                        leaves = log.navigate(
-                                call.targetEntryId(), call.summary(), call.usage(), call.details(), fromInterceptor);
-                        if (call.label() != null) {
-                            log.appendEntry((id, parent, ts) ->
-                                    new SessionEntry.Label(id, parent, ts, leaves[1], call.label()));
-                        }
-                        previousState = session.state();
-                        branchState = resolveState(log, SessionState.fromAgent(agent));
-                        if (!branchState.equals(previousState)) session.restoreState(branchState);
-                    } finally {
-                        lock.unlock();
-                    }
-                    if (!branchState.equals(previousState)) {
-                        eventListener.accept(new SessionEvent.StateChanged(
-                                session.id(), previousState, branchState, SessionEvent.StateSource.RESTORE));
-                    }
-                    eventListener.accept(new SessionEvent.TreeNavigated(
-                            session, leaves[0], leaves[1], call.summary(), fromInterceptor));
-                    return true;
-                })
-                .proceed(initial);
+        return Chain.execute(interceptors, SessionInterceptor::interceptNavigate, initial, call -> {
+            boolean fromInterceptor = !Objects.equals(call.summary(), summary)
+                    || !Objects.equals(call.usage(), usage)
+                    || !call.details().isEmpty();
+            ReentrantLock lock = lockFor(session.id());
+            String[] leaves;
+            SessionState previousState;
+            SessionState branchState;
+            lock.lock();
+            try {
+                leaves = log.navigate(
+                        call.targetEntryId(), call.summary(), call.usage(), call.details(), fromInterceptor);
+                if (call.label() != null) {
+                    log.appendEntry(
+                            (id, parent, ts) -> new SessionEntry.Label(id, parent, ts, leaves[1], call.label()));
+                }
+                previousState = session.state();
+                branchState = resolveState(log, SessionState.fromAgent(agent));
+                Agent targetAgent = resolveAgent(branchState.activeAgent());
+                if (!branchState.equals(previousState) || targetAgent != session.agent()) {
+                    session.restoreState(branchState, targetAgent);
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (!branchState.equals(previousState)) {
+                eventListener.accept(new SessionEvent.StateChanged(
+                        session.id(), previousState, branchState, SessionEvent.StateSource.RESTORE));
+            }
+            eventListener.accept(
+                    new SessionEvent.TreeNavigated(session, leaves[0], leaves[1], call.summary(), fromInterceptor));
+            return true;
+        });
     }
 
     public Optional<List<Message>> compact(AgentSession session, Compaction compaction) {
@@ -260,8 +285,7 @@ public final class SessionManager implements AutoCloseable {
 
     public String appendContextEdit(String sessionId, String targetId, List<Content> replacement) {
         Objects.requireNonNull(targetId, "targetId");
-        return withLock(sessionId, () -> {
-            SessionLog log = resolveLog(sessionId);
+        return withLog(sessionId, log -> {
             if (!log.contains(targetId)) throw new IllegalArgumentException("Entry not found: " + targetId);
             return log.appendEntry(
                     (id, parent, ts) -> new SessionEntry.ContextEdit(id, parent, ts, targetId, replacement));
@@ -269,44 +293,35 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public String appendCustom(String sessionId, String customType, Map<String, Object> data) {
-        return withLock(
+        return withLog(
                 sessionId,
-                () -> resolveLog(sessionId)
-                        .appendEntry((id, parent, ts) -> new SessionEntry.Custom(id, parent, ts, customType, data)));
+                log -> log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(id, parent, ts, customType, data)));
     }
 
     public String appendCustomMessage(
             String sessionId, String customType, List<Content> content, Map<String, Object> details) {
-        return withLock(
+        return withLog(
                 sessionId,
-                () -> resolveLog(sessionId)
-                        .appendEntry((id, parent, ts) ->
-                                new SessionEntry.CustomMessage(id, parent, ts, customType, content, details)));
+                log -> log.appendEntry((id, parent, ts) ->
+                        new SessionEntry.CustomMessage(id, parent, ts, customType, content, details)));
     }
 
     public String appendLabel(String sessionId, String targetId, String label) {
         Objects.requireNonNull(targetId, "targetId");
-        return withLock(sessionId, () -> {
-            SessionLog log = resolveLog(sessionId);
+        return withLog(sessionId, log -> {
             if (!log.contains(targetId)) throw new IllegalArgumentException("Entry not found: " + targetId);
             return log.appendEntry((id, parent, ts) -> new SessionEntry.Label(id, parent, ts, targetId, label));
         });
     }
 
-    /**
-     * Records auxiliary model usage (e.g. from subagents, classifiers, or custom extensions) into
-     * the session log so {@link #totalUsage(String)} accounts for it across reloads.
-     */
     public String appendUsage(String sessionId, String source, String provider, String modelId, Usage usage) {
         Objects.requireNonNull(usage, "usage");
-        return withLock(
+        return withLog(
                 sessionId,
-                () -> resolveLog(sessionId)
-                        .appendEntry((id, parent, ts) ->
-                                new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage)));
+                log -> log.appendEntry((id, parent, ts) ->
+                        new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage)));
     }
 
-    /** Returns the cumulative token usage across all messages, compactions, branch summaries, and usage entries. */
     public Usage totalUsage(String sessionId) {
         return resolveLog(sessionId).totalUsage();
     }
@@ -315,12 +330,10 @@ public final class SessionManager implements AutoCloseable {
         ensureOpen();
         Objects.requireNonNull(session, "session");
         String cleaned = name == null ? null : name.replaceAll("[\\r\\n]+", " ").trim();
-        if (cleaned != null && cleaned.isEmpty()) cleaned = null;
-        String finalName = cleaned;
-        String entryId = withLock(
+        String finalName = (cleaned != null && cleaned.isEmpty()) ? null : cleaned;
+        String entryId = withLog(
                 session.id(),
-                () -> resolveLog(session.id())
-                        .appendEntry((id, parent, ts) -> new SessionEntry.Info(id, parent, ts, finalName)));
+                log -> log.appendEntry((id, parent, ts) -> new SessionEntry.Info(id, parent, ts, finalName)));
         eventListener.accept(new SessionEvent.Renamed(session, finalName));
         return entryId;
     }
@@ -353,6 +366,20 @@ public final class SessionManager implements AutoCloseable {
         return store.listIds();
     }
 
+    /**
+     * Returns the last-updated timestamp for {@code sessionId} without forcing a full entry scan
+     * when the backing {@link SessionStore} supports O(1) metadata lookups.
+     */
+    public Optional<Instant> lastUpdatedAt(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        ActiveSession hit = active.get(sessionId);
+        if (hit != null) {
+            List<SessionEntry> list = hit.log().entries();
+            if (!list.isEmpty()) return Optional.ofNullable(list.getLast().timestamp());
+        }
+        return store.lastUpdatedAt(sessionId);
+    }
+
     public void delete(String sessionId) {
         Objects.requireNonNull(sessionId, "sessionId");
         ReentrantLock lock = lockFor(sessionId);
@@ -363,7 +390,7 @@ public final class SessionManager implements AutoCloseable {
         } finally {
             lock.unlock();
         }
-        if (existing != null) existing.session().close();
+        if (existing != null) existing.closeAll();
         lock.lock();
         try {
             if (!active.containsKey(sessionId)) store.delete(sessionId);
@@ -375,7 +402,7 @@ public final class SessionManager implements AutoCloseable {
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        for (ActiveSession entry : List.copyOf(active.values())) entry.session().close();
+        for (ActiveSession entry : List.copyOf(active.values())) entry.closeAll();
         active.clear();
     }
 
@@ -395,11 +422,15 @@ public final class SessionManager implements AutoCloseable {
         SessionState defaultState = SessionState.fromAgent(agent);
         SessionLog log = newLog(id, pendingHeader, entries);
         SessionState restored = resolveState(log, defaultState);
+        Agent restoredAgent = resolveAgent(restored.activeAgent());
         AgentSession session = agent.newSession(id, log, restored);
-        session.onStateChange((prev, next) ->
-                eventListener.accept(new SessionEvent.StateChanged(id, prev, next, SessionEvent.StateSource.SET)));
-        if (onAgentEvent != null) session.subscribe(onAgentEvent);
-        active.put(id, new ActiveSession(session, log));
+        if (restoredAgent != agent) session.restoreState(restored, restoredAgent);
+        List<AgentSession.Subscription> subs = new ArrayList<>(2);
+        subs.add(session.onStateChange((prev, next) ->
+                eventListener.accept(new SessionEvent.StateChanged(id, prev, next, SessionEvent.StateSource.SET))));
+        ActiveSession entry = new ActiveSession(session, log, new HashSet<>(), subs);
+        entry.addOpenListener(onAgentEvent);
+        active.put(id, entry);
         return new Activated(session, defaultState, restored, reason);
     }
 
@@ -414,39 +445,50 @@ public final class SessionManager implements AutoCloseable {
         }
     }
 
-    private ReentrantLock lockFor(String sessionId) {
-        return lockStripes[
-                (Objects.requireNonNull(sessionId, "sessionId").hashCode() & Integer.MAX_VALUE) % LOCK_STRIPES];
+    private int stripeIndex(String sessionId) {
+        return (Objects.requireNonNull(sessionId, "sessionId").hashCode() & Integer.MAX_VALUE) % LOCK_STRIPES;
     }
 
-    private <T> T withLock(String sessionId, java.util.function.Supplier<T> action) {
+    private ReentrantLock lockFor(String sessionId) {
+        return lockStripes[stripeIndex(sessionId)];
+    }
+
+    private <T> T withLog(String sessionId, Function<SessionLog, T> action) {
         ensureOpen();
         ReentrantLock lock = lockFor(sessionId);
         lock.lock();
         try {
-            return action.get();
+            return action.apply(resolveLog(sessionId));
         } finally {
             lock.unlock();
         }
+    }
+
+    private Agent resolveAgent(String activeAgentKey) {
+        if (activeAgentKey == null || activeAgentKey.isBlank()) return agent;
+        return handoffAgents.getOrDefault(activeAgentKey, agent);
     }
 
     private SessionState resolveState(SessionLog log, SessionState fallback) {
         Optional<SessionState.Snapshot> snapOpt = log.restoredStateSnapshot();
         if (snapOpt.isEmpty()) return fallback;
         SessionState.Snapshot snap = snapOpt.get();
-        ChatModel model = fallback.model();
+        Agent resolvedAgent = resolveAgent(snap.activeAgent());
+        SessionState agentDefaults = resolvedAgent != agent ? SessionState.fromAgent(resolvedAgent) : fallback;
+        ChatModel model = agentDefaults.model();
         if (modelRegistry != null && snap.provider() != null && snap.modelId() != null) {
             model = modelRegistry.find(snap.provider(), snap.modelId()).orElse(model);
         }
-        ThinkingLevel level = snap.thinkingLevel() != null ? snap.thinkingLevel() : fallback.thinkingLevel();
-        String prompt = snap.systemPrompt() != null ? snap.systemPrompt() : fallback.systemPrompt();
-        return new SessionState(model, level, prompt, snap.activeTools());
+        ThinkingLevel level = snap.thinkingLevel() != null ? snap.thinkingLevel() : agentDefaults.thinkingLevel();
+        String prompt = snap.systemPrompt() != null ? snap.systemPrompt() : agentDefaults.systemPrompt();
+        return new SessionState(model, level, prompt, snap.activeTools(), snap.activeAgent());
     }
 
     private SessionLog newLog(String sessionId, SessionHeader pendingHeader, List<SessionEntry> initial) {
         return new SessionLog(
                 sessionId,
                 store,
+                lockFor(sessionId),
                 pendingHeader,
                 initial,
                 interceptors,
@@ -477,6 +519,7 @@ public final class SessionManager implements AutoCloseable {
         private final SessionStore store;
         private final List<SessionInterceptor> interceptors = new ArrayList<>();
         private final List<SessionEvent.Listener> eventListeners = new ArrayList<>();
+        private final Map<String, Agent> handoffAgents = new LinkedHashMap<>();
         private ModelRegistry modelRegistry;
         private String cwd;
 
@@ -510,13 +553,27 @@ public final class SessionManager implements AutoCloseable {
             return this;
         }
 
+        /** Registers a specialist {@link Agent} by its handoff key for sticky restoration across reopen/navigate. */
+        public Builder handoffAgent(String key, Agent specialist) {
+            Objects.requireNonNull(key, "key");
+            Objects.requireNonNull(specialist, "specialist");
+            if (key.isBlank()) throw new IllegalArgumentException("Handoff agent key must not be blank");
+            this.handoffAgents.put(key, specialist);
+            return this;
+        }
+
+        public Builder handoffAgents(Map<String, Agent> specialists) {
+            if (specialists != null) specialists.forEach(this::handoffAgent);
+            return this;
+        }
+
         public Builder cwd(String cwd) {
             this.cwd = cwd;
             return this;
         }
 
         public SessionManager build() {
-            return new SessionManager(agent, store, interceptors, eventListeners, modelRegistry, cwd);
+            return new SessionManager(agent, store, interceptors, eventListeners, modelRegistry, handoffAgents, cwd);
         }
     }
 }

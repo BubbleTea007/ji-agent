@@ -1,7 +1,6 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.net.URI;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -11,8 +10,8 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
- * Unified factory for pure JDK 21 HTTP/2 SSE {@link ChatModel}s (OpenAI, OpenAI-compatible
- * Chat Completions, Anthropic, and Google Gemini).
+ * Unified factory for pure JDK 21 HTTP/2 SSE {@link ChatModel}s (OpenAI, OpenAI-compatible Chat
+ * Completions, Anthropic, and Google Gemini).
  */
 public final class Models {
     public static final String OPENAI_BASE_URL = "https://api.openai.com/v1";
@@ -28,265 +27,260 @@ public final class Models {
         RESPONSES
     }
 
+    private enum Wire {
+        OPENAI("openai", OPENAI_BASE_URL, "api.openai.com", ModelInfo.DEFAULT_CONTEXT_WINDOW, false, null),
+        ANTHROPIC("anthropic", ANTHROPIC_BASE_URL, "api.anthropic.com", 200_000, true, ANTHROPIC_DEFAULT_MAX_TOKENS),
+        GEMINI("gemini", GEMINI_BASE_URL, "generativelanguage.googleapis.com", 1_048_576, true, null);
+
+        final String defaultProvider;
+        final String defaultBaseUrl;
+        final String officialHost;
+        final int defaultContextWindow;
+        final boolean defaultReasoning;
+        final Integer defaultMaxTokens;
+
+        Wire(
+                String defaultProvider,
+                String defaultBaseUrl,
+                String officialHost,
+                int defaultContextWindow,
+                boolean defaultReasoning,
+                Integer defaultMaxTokens) {
+            this.defaultProvider = defaultProvider;
+            this.defaultBaseUrl = defaultBaseUrl;
+            this.officialHost = officialHost;
+            this.defaultContextWindow = defaultContextWindow;
+            this.defaultReasoning = defaultReasoning;
+            this.defaultMaxTokens = defaultMaxTokens;
+        }
+    }
+
     /** Creates an OpenAI model builder (defaults to Responses API on the official host). */
-    public static OpenAiBuilder openai(String model) {
-        return new OpenAiBuilder().model(model);
+    public static Builder openai(String model) {
+        return new Builder(Wire.OPENAI).model(model);
     }
 
     /**
-     * Creates an OpenAI-compatible Chat Completions model builder pre-configured with
-     * {@code baseUrl} and provider {@code "openai-compatible"}. Never falls back to
+     * Creates an OpenAI-compatible Chat Completions model builder with an explicit logical
+     * {@code provider} identifier (used as the {@link ModelRegistry} and session persistence
+     * namespace), custom {@code baseUrl}, and {@code model}. Never falls back to
      * {@code OPENAI_API_KEY} for non-OpenAI hosts.
      */
-    public static OpenAiBuilder compatible(String baseUrl, String model) {
-        return new OpenAiBuilder()
-                .provider("openai-compatible")
-                .baseUrl(Objects.requireNonNull(baseUrl, "baseUrl"))
+    public static Builder compatible(String provider, String baseUrl, String model) {
+        if (provider == null || provider.isBlank()) {
+            throw new IllegalArgumentException(
+                    "provider must be non-blank for OpenAI-compatible models (e.g. \"deepseek\", \"ollama\")");
+        }
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new IllegalArgumentException("baseUrl must be non-blank for OpenAI-compatible models");
+        }
+        return new Builder(Wire.OPENAI)
+                .provider(provider.trim())
+                .baseUrl(baseUrl)
                 .model(model)
                 .apiMode(ApiMode.CHAT_COMPLETIONS);
     }
 
     /** Creates an Anthropic Messages API model builder. */
-    public static AnthropicBuilder anthropic(String model) {
-        return new AnthropicBuilder().model(model);
+    public static Builder anthropic(String model) {
+        return new Builder(Wire.ANTHROPIC).model(model);
     }
 
     /** Creates a native Google Gemini REST streaming model builder. */
-    public static GeminiBuilder gemini(String model) {
-        return new GeminiBuilder().model(model);
+    public static Builder gemini(String model) {
+        return new Builder(Wire.GEMINI).model(model);
     }
 
-    /** Shared sealed builder for HTTP-backed {@link ChatModel}s. */
-    public abstract static sealed class Builder<B extends Builder<B>>
-            permits OpenAiBuilder, AnthropicBuilder, GeminiBuilder {
-        String provider;
-        protected String model;
-        protected String baseUrl;
-        protected String apiKey;
-        protected Supplier<String> apiKeySupplier;
-        protected final Map<String, String> headers = new LinkedHashMap<>();
-        protected final Map<String, Object> extraBody = new LinkedHashMap<>();
-        protected Duration timeout;
-        protected String httpProxy;
-        protected Integer defaultMaxTokens;
-        protected int contextWindow = ModelInfo.DEFAULT_CONTEXT_WINDOW;
-        protected boolean reasoning;
-        protected final List<HttpInterceptor> interceptors = new ArrayList<>();
-        protected ModelInfo modelInfo;
+    /** Single unified fluent builder for all HTTP-backed {@link ChatModel}s. */
+    public static final class Builder {
+        private final Wire wire;
+        private String provider;
+        private String model;
+        private String baseUrl;
+        private String apiKey;
+        private Supplier<String> apiKeySupplier;
+        private final Map<String, String> headers = new LinkedHashMap<>();
+        private final Map<String, Object> extraBody = new LinkedHashMap<>();
+        private Timeouts timeouts = Timeouts.defaults();
+        private int maxSseFrameBytes = HttpChatModel.DEFAULT_MAX_SSE_FRAME_BYTES;
+        private String httpProxy;
+        private Integer defaultMaxTokens;
+        private int contextWindow;
+        private boolean reasoning;
+        private ApiMode apiMode;
+        private final List<HttpInterceptor> interceptors = new ArrayList<>();
+        private ModelInfo modelInfo;
 
-        protected Builder(String provider, String baseUrl) {
-            this.provider = provider;
-            this.baseUrl = baseUrl;
+        private Builder(Wire wire) {
+            this.wire = wire;
+            this.provider = wire.defaultProvider;
+            this.baseUrl = wire.defaultBaseUrl;
+            this.contextWindow = wire.defaultContextWindow;
+            this.reasoning = wire.defaultReasoning;
+            this.defaultMaxTokens = wire.defaultMaxTokens;
         }
 
-        protected abstract B self();
-
-        public B provider(String value) {
+        public Builder provider(String value) {
             provider = value;
-            return self();
+            return this;
         }
 
-        public B model(String value) {
+        public Builder model(String value) {
             model = Objects.requireNonNull(value, "model");
-            return self();
+            return this;
         }
 
-        public B baseUrl(String value) {
+        public Builder baseUrl(String value) {
             baseUrl = value;
-            return self();
+            return this;
         }
 
-        public B apiKey(String value) {
+        public Builder apiKey(String value) {
             apiKey = value;
-            return self();
+            return this;
         }
 
-        public B apiKeySupplier(Supplier<String> value) {
+        public Builder apiKeySupplier(Supplier<String> value) {
             apiKeySupplier = value;
-            return self();
+            return this;
         }
 
-        public B header(String key, String value) {
+        public Builder header(String key, String value) {
             if (key != null && value != null) headers.put(key, value);
-            return self();
+            return this;
         }
 
-        /** Adds a model-level top-level JSON request field (overridable per request via {@link ChatOptions}). */
-        public B extraBody(String key, Object value) {
+        public Builder headers(Map<String, String> values) {
+            if (values != null) values.forEach(this::header);
+            return this;
+        }
+
+        public Builder extraBody(String key, Object value) {
             if (key != null) {
                 if (value == null) extraBody.remove(key);
                 else extraBody.put(key, value);
             }
-            return self();
-        }
-
-        /** Merges model-level top-level JSON request fields (overridable per request via {@link ChatOptions}). */
-        public B extraBody(Map<String, Object> values) {
-            if (values != null) values.forEach(this::extraBody);
-            return self();
-        }
-
-        public B timeout(Duration value) {
-            timeout = value;
-            return self();
-        }
-
-        public B httpProxy(String value) {
-            httpProxy = value;
-            return self();
-        }
-
-        public B defaultMaxTokens(int value) {
-            defaultMaxTokens = value > 0 ? value : null;
-            return self();
-        }
-
-        public B interceptor(HttpInterceptor interceptor) {
-            interceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
-            return self();
-        }
-
-        public B interceptors(Collection<? extends HttpInterceptor> values) {
-            if (values != null) values.forEach(this::interceptor);
-            return self();
-        }
-
-        public B modelInfo(ModelInfo value) {
-            modelInfo = value;
-            return self();
-        }
-
-        public B contextWindow(int value) {
-            contextWindow = value;
-            return self();
-        }
-
-        public B reasoning(boolean value) {
-            reasoning = value;
-            return self();
-        }
-
-        public abstract ChatModel build();
-
-        HttpChatModel.Config buildConfig(String defaultProvider, String defaultBaseUrl) {
-            if (modelInfo == null && (model == null || model.isBlank())) {
-                throw new IllegalArgumentException(defaultProvider + " model id is required");
-            }
-            String p = (provider == null || provider.isBlank()) ? defaultProvider : provider;
-            ModelInfo info = modelInfo != null ? modelInfo : new ModelInfo(p, model, contextWindow, reasoning);
-            String url = (baseUrl == null || baseUrl.isBlank()) ? defaultBaseUrl : baseUrl;
-            final String fixedKey = apiKey;
-            Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> fixedKey;
-            return new HttpChatModel.Config(
-                    info, url, headers, timeout, httpProxy, defaultMaxTokens, keySup, interceptors, extraBody);
-        }
-    }
-
-    public static final class OpenAiBuilder extends Builder<OpenAiBuilder> {
-        private ApiMode apiMode;
-
-        private OpenAiBuilder() {
-            super("openai", OPENAI_BASE_URL);
-        }
-
-        @Override
-        protected OpenAiBuilder self() {
             return this;
         }
 
-        public OpenAiBuilder apiMode(ApiMode value) {
+        public Builder extraBody(Map<String, Object> values) {
+            if (values != null) values.forEach(this::extraBody);
+            return this;
+        }
+
+        /**
+         * Sets the three-stage HTTP/SSE timeout configuration ({@code ttfb}, {@code idle}, and
+         * optional {@code total}). Defaults to {@link Timeouts#defaults()}.
+         */
+        public Builder timeouts(Timeouts value) {
+            timeouts = value == null ? Timeouts.defaults() : value;
+            return this;
+        }
+
+        /** Sets the maximum buffered SSE frame/line size in bytes (defaults to 4 MiB). */
+        public Builder maxSseFrameBytes(int value) {
+            if (value < 1024) throw new IllegalArgumentException("maxSseFrameBytes must be >= 1024");
+            maxSseFrameBytes = value;
+            return this;
+        }
+
+        public Builder httpProxy(String value) {
+            httpProxy = value;
+            return this;
+        }
+
+        public Builder defaultMaxTokens(int value) {
+            defaultMaxTokens = value > 0 ? value : null;
+            return this;
+        }
+
+        public Builder apiMode(ApiMode value) {
             apiMode = Objects.requireNonNull(value, "apiMode");
             return this;
         }
 
-        @Override
-        public ChatModel build() {
-            HttpChatModel.Config cfg = buildConfig("openai", OPENAI_BASE_URL);
-            boolean official = isOfficialOpenAiHost(cfg.baseUrl());
-            ApiMode resolvedMode =
-                    apiMode != null ? apiMode : (official ? ApiMode.RESPONSES : ApiMode.CHAT_COMPLETIONS);
-            HttpChatModel.Protocol protocol = resolvedMode == ApiMode.RESPONSES
-                    ? OpenAiProtocols.responses(cfg.info())
-                    : OpenAiProtocols.chatCompletions(cfg.info());
-            return new HttpChatModel(
-                    cfg,
-                    new HttpChatModel.Auth(
-                            official ? "OPENAI_API_KEY" : "", "Authorization", "Bearer ", Map.of(), official),
-                    protocol);
-        }
-
-        private static boolean isOfficialOpenAiHost(String u) {
-            try {
-                return "api.openai.com".equalsIgnoreCase(URI.create(u).getHost());
-            } catch (Exception e) {
-                return false;
-            }
-        }
-    }
-
-    public static final class AnthropicBuilder extends Builder<AnthropicBuilder> {
-        private AnthropicBuilder() {
-            super("anthropic", ANTHROPIC_BASE_URL);
-            contextWindow = 200_000;
-            defaultMaxTokens = ANTHROPIC_DEFAULT_MAX_TOKENS;
-            reasoning = true;
-        }
-
-        @Override
-        protected AnthropicBuilder self() {
+        public Builder interceptor(HttpInterceptor interceptor) {
+            interceptors.add(Objects.requireNonNull(interceptor, "interceptor"));
             return this;
         }
 
-        @Override
-        public ChatModel build() {
-            HttpChatModel.Config cfg = buildConfig("anthropic", ANTHROPIC_BASE_URL);
-            boolean official = isOfficialAnthropicHost(cfg.baseUrl());
-            return new HttpChatModel(
-                    cfg,
-                    new HttpChatModel.Auth(
-                            official ? "ANTHROPIC_API_KEY" : "",
-                            "x-api-key",
-                            "",
-                            Map.of("anthropic-version", ANTHROPIC_VERSION),
-                            official),
-                    new AnthropicProtocol(cfg.info()));
-        }
-
-        private static boolean isOfficialAnthropicHost(String u) {
-            try {
-                return "api.anthropic.com".equalsIgnoreCase(URI.create(u).getHost());
-            } catch (Exception e) {
-                return false;
-            }
-        }
-    }
-
-    public static final class GeminiBuilder extends Builder<GeminiBuilder> {
-        private GeminiBuilder() {
-            super("gemini", GEMINI_BASE_URL);
-            contextWindow = 1_048_576;
-            reasoning = true;
-        }
-
-        @Override
-        protected GeminiBuilder self() {
+        public Builder interceptors(Collection<? extends HttpInterceptor> values) {
+            if (values != null) values.forEach(this::interceptor);
             return this;
         }
 
-        @Override
-        public ChatModel build() {
-            HttpChatModel.Config cfg = buildConfig("gemini", GEMINI_BASE_URL);
-            boolean official = isOfficialGeminiHost(cfg.baseUrl());
-            return new HttpChatModel(
-                    cfg,
-                    new HttpChatModel.Auth(official ? "GEMINI_API_KEY" : "", "x-goog-api-key", "", Map.of(), official),
-                    new GeminiProtocol(cfg.info()));
+        public Builder modelInfo(ModelInfo value) {
+            modelInfo = value;
+            return this;
         }
 
-        private static boolean isOfficialGeminiHost(String u) {
+        public Builder contextWindow(int value) {
+            contextWindow = value;
+            return this;
+        }
+
+        public Builder reasoning(boolean value) {
+            reasoning = value;
+            return this;
+        }
+
+        public ChatModel build() {
+            if (modelInfo == null && (model == null || model.isBlank())) {
+                throw new IllegalArgumentException(wire.defaultProvider + " model id is required");
+            }
+            String p = (provider == null || provider.isBlank()) ? wire.defaultProvider : provider;
+            ModelInfo info = modelInfo != null ? modelInfo : new ModelInfo(p, model, contextWindow, reasoning);
+            String url = (baseUrl == null || baseUrl.isBlank()) ? wire.defaultBaseUrl : baseUrl;
+            final String fixedKey = apiKey;
+            Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> fixedKey;
+            HttpChatModel.Config cfg = new HttpChatModel.Config(
+                    info,
+                    url,
+                    headers,
+                    timeouts,
+                    maxSseFrameBytes,
+                    httpProxy,
+                    defaultMaxTokens,
+                    keySup,
+                    interceptors,
+                    extraBody);
+            boolean official = isHost(cfg.baseUrl(), wire.officialHost);
+
+            return switch (wire) {
+                case OPENAI -> {
+                    ApiMode mode =
+                            apiMode != null ? apiMode : (official ? ApiMode.RESPONSES : ApiMode.CHAT_COMPLETIONS);
+                    HttpChatModel.Protocol protocol = mode == ApiMode.RESPONSES
+                            ? OpenAiProtocols.responses(info)
+                            : OpenAiProtocols.chatCompletions(info);
+                    yield new HttpChatModel(
+                            cfg,
+                            new HttpChatModel.Auth(
+                                    official ? "OPENAI_API_KEY" : "", "Authorization", "Bearer ", Map.of(), official),
+                            protocol);
+                }
+                case ANTHROPIC ->
+                    new HttpChatModel(
+                            cfg,
+                            new HttpChatModel.Auth(
+                                    official ? "ANTHROPIC_API_KEY" : "",
+                                    "x-api-key",
+                                    "",
+                                    Map.of("anthropic-version", ANTHROPIC_VERSION),
+                                    official),
+                            new AnthropicProtocol(info));
+                case GEMINI ->
+                    new HttpChatModel(
+                            cfg,
+                            new HttpChatModel.Auth(
+                                    official ? "GEMINI_API_KEY" : "", "x-goog-api-key", "", Map.of(), official),
+                            new GeminiProtocol(info));
+            };
+        }
+
+        private static boolean isHost(String url, String expectedHost) {
             try {
-                return "generativelanguage.googleapis.com"
-                        .equalsIgnoreCase(URI.create(u).getHost());
+                return expectedHost.equalsIgnoreCase(URI.create(url).getHost());
             } catch (Exception e) {
                 return false;
             }

@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiFunction;
 
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
@@ -14,19 +15,9 @@ import io.github.bubbletea007.ji.core.Compaction;
 
 /**
  * Stack-scoped around-interceptor for {@link SessionManager} operations (compact, tree navigate,
- * fork, reset), symmetric with {@link io.github.bubbletea007.ji.ai.HttpInterceptor} and
- * {@link io.github.bubbletea007.ji.core.AgentInterceptor}.
- *
- * <p>For automatic compaction, {@link #interceptCompact} runs <em>before</em> the default LLM
- * summarizer ({@link CompactCall#compaction()} is {@code null} unless supplied manually or by an
- * upstream interceptor), so vetoing or overriding avoids unnecessary summarizer calls.
+ * fork, reset), backed by the shared {@link Chain} primitive.
  */
 public interface SessionInterceptor {
-
-    @FunctionalInterface
-    interface Chain<C, R> {
-        R proceed(C call);
-    }
 
     record CompactCall(
             String sessionId, Compaction.Request request, Compaction compaction, List<SessionEntry> branchEntries) {
@@ -69,28 +60,23 @@ public interface SessionInterceptor {
 
     record ResetCall(String sessionId) {}
 
-    /** Return {@link Optional#empty()} without calling {@code next} to veto compaction. */
     default Optional<List<Message>> interceptCompact(
             CompactCall call, Chain<CompactCall, Optional<List<Message>>> next) {
         return next.proceed(call);
     }
 
-    /** Return {@code false} without calling {@code next} to veto navigation. */
     default boolean interceptNavigate(NavigateCall call, Chain<NavigateCall, Boolean> next) {
         return next.proceed(call);
     }
 
-    /** Return {@code null} or throw without calling {@code next} to veto fork. */
     default AgentSession interceptFork(ForkCall call, Chain<ForkCall, AgentSession> next) {
         return next.proceed(call);
     }
 
-    /** Return {@code false} without calling {@code next} to veto reset. */
     default boolean interceptReset(ResetCall call, Chain<ResetCall, Boolean> next) {
         return next.proceed(call);
     }
 
-    /** Composes {@code this} (outer) around {@code after} (inner) across all four stages. */
     default SessionInterceptor andThen(SessionInterceptor after) {
         Objects.requireNonNull(after, "after");
         SessionInterceptor outer = this;

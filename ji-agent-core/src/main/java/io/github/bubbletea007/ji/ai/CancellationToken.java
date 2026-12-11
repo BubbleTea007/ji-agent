@@ -5,11 +5,36 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Thread-safe cooperative cancellation token with parent-child linking, detach, and abortable sleep. */
+/** Thread-safe cooperative cancellation token with parent-child linking, timeout, detach, and abortable sleep. */
 public final class CancellationToken implements AutoCloseable {
     private static final CancellationToken NONE = new CancellationToken(false);
+
+    /** Idempotent handle for detaching a cancellation listener via try-with-resources. */
+    @FunctionalInterface
+    public interface Subscription extends AutoCloseable {
+        Subscription EMPTY = () -> {};
+
+        @Override
+        void close();
+    }
+
+    private static final class Timer {
+        static final ScheduledThreadPoolExecutor EXECUTOR = create();
+
+        private static ScheduledThreadPoolExecutor create() {
+            ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "ji-timer");
+                t.setDaemon(true);
+                return t;
+            });
+            exec.setRemoveOnCancelPolicy(true);
+            return exec;
+        }
+    }
 
     private final boolean cancellable;
     private final Object lock = new Object();
@@ -35,23 +60,51 @@ public final class CancellationToken implements AutoCloseable {
         if (parents != null) {
             for (CancellationToken p : parents) {
                 if (p == null || !p.cancellable) continue;
-                Runnable forward = child::cancel;
-                p.onCancel(forward);
+                Subscription sub = p.onCancel(child::cancel);
                 if (child.isCancelled()) {
-                    p.removeListener(forward);
+                    sub.close();
                     break;
                 }
                 synchronized (child.lock) {
                     if (child.cancelled) {
-                        p.removeListener(forward);
+                        sub.close();
                         break;
                     }
                     if (child.detachActions == null) child.detachActions = new ArrayList<>(2);
-                    child.detachActions.add(() -> p.removeListener(forward));
+                    child.detachActions.add(sub::close);
                 }
             }
         }
         return child;
+    }
+
+    /**
+     * Returns a child token linked to {@code parents} that automatically cancels after
+     * {@code timeout} (if positive). Closing or detaching the token cancels the pending timer.
+     */
+    private static final long MAX_NANOS_SECONDS = Long.MAX_VALUE / 1_000_000_000L;
+
+    public static CancellationToken withTimeout(Duration timeout, CancellationToken... parents) {
+        CancellationToken child = linked(parents);
+        if (timeout == null || timeout.isZero() || timeout.isNegative() || child.isCancelled()) {
+            return child;
+        }
+        ScheduledFuture<?> future = timeout.getSeconds() >= MAX_NANOS_SECONDS
+                ? schedule(child::cancel, timeout.getSeconds(), TimeUnit.SECONDS)
+                : schedule(child::cancel, timeout.toNanos(), TimeUnit.NANOSECONDS);
+        synchronized (child.lock) {
+            if (child.cancelled) {
+                future.cancel(false);
+            } else {
+                if (child.detachActions == null) child.detachActions = new ArrayList<>(2);
+                child.detachActions.add(() -> future.cancel(false));
+            }
+        }
+        return child;
+    }
+
+    static ScheduledFuture<?> schedule(Runnable task, long delay, TimeUnit unit) {
+        return Timer.EXECUTOR.schedule(task, delay, unit);
     }
 
     public boolean isCancelled() {
@@ -74,7 +127,7 @@ public final class CancellationToken implements AutoCloseable {
         runAllSafe(toDetach);
     }
 
-    /** Detaches this token from any parent tokens to prevent listener leaks on long-lived parents. */
+    /** Detaches this token from any parent tokens and cancels any pending timeout timer. */
     public void detach() {
         if (!cancellable) return;
         List<Runnable> toDetach;
@@ -90,9 +143,13 @@ public final class CancellationToken implements AutoCloseable {
         detach();
     }
 
-    public void onCancel(Runnable listener) {
+    /**
+     * Registers {@code listener} to run once upon cancellation (or immediately if already cancelled)
+     * and returns an idempotent {@link Subscription} that unregisters it when closed.
+     */
+    public Subscription onCancel(Runnable listener) {
         Objects.requireNonNull(listener, "listener");
-        if (!cancellable) return;
+        if (!cancellable) return Subscription.EMPTY;
         boolean runNow;
         synchronized (lock) {
             runNow = cancelled;
@@ -101,10 +158,14 @@ public final class CancellationToken implements AutoCloseable {
                 listeners.add(listener);
             }
         }
-        if (runNow) runSafe(listener);
+        if (runNow) {
+            runSafe(listener);
+            return Subscription.EMPTY;
+        }
+        return () -> removeListener(listener);
     }
 
-    public void removeListener(Runnable listener) {
+    private void removeListener(Runnable listener) {
         if (!cancellable || listener == null) return;
         synchronized (lock) {
             if (listeners != null) listeners.remove(listener);
@@ -123,17 +184,13 @@ public final class CancellationToken implements AutoCloseable {
             return;
         }
         CountDownLatch gate = new CountDownLatch(1);
-        Runnable onCancel = gate::countDown;
-        onCancel(onCancel);
-        try {
+        try (Subscription ignored = onCancel(gate::countDown)) {
             if (gate.await(ms, TimeUnit.MILLISECONDS)) {
                 throw new JiException(JiException.Code.ABORTED, "Operation aborted");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new JiException(JiException.Code.ABORTED, "Operation interrupted", e);
-        } finally {
-            removeListener(onCancel);
         }
     }
 

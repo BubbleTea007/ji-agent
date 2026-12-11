@@ -9,13 +9,11 @@ import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Message;
 
 /**
- * Pure agent-loop lifecycle events emitted across an execution (aligned with Pi's {@code pi-agent-core}).
+ * Pure agent-loop lifecycle events emitted across an execution.
  *
- * <p>Execution contract: each agent loop emits one {@link AgentStart} and one terminal
- * {@link AgentEnd} or {@link AgentFailed}. Each started turn emits one {@link TurnStart} and one
- * matching {@link TurnEnd} (even on error or abort; failures prior to {@link TurnStart} do not emit
- * a dangling {@link TurnEnd}). Session-level lifecycle events belong exclusively to
- * {@code SessionEvent}.
+ * <p>Each run emits one {@link AgentStart} and one terminal {@link AgentEnd} or
+ * {@link AgentFailed}. Each started turn emits one {@link TurnStart} and one matching
+ * {@link TurnEnd}. Peer-to-peer transfers emit {@link Handoff}.
  */
 public sealed interface AgentEvent
         permits AgentEvent.AgentStart,
@@ -26,6 +24,7 @@ public sealed interface AgentEvent
                 AgentEvent.ToolExecutionStart,
                 AgentEvent.ToolExecutionProgress,
                 AgentEvent.ToolExecutionEnd,
+                AgentEvent.Handoff,
                 AgentEvent.TurnEnd,
                 AgentEvent.AgentEnd,
                 AgentEvent.AgentFailed {
@@ -51,14 +50,24 @@ public sealed interface AgentEvent
         }
 
         static Listener safe(Consumer<? super AgentEvent> listener) {
+            return safe(listener, null);
+        }
+
+        static Listener safe(Consumer<? super AgentEvent> listener, Consumer<Throwable> onError) {
             if (listener == null || listener == NONE) return NONE;
-            if (listener instanceof SafeListener safe) return safe;
+            if (listener instanceof SafeListener safe && onError == null) return safe;
             return (SafeListener) event -> {
                 if (event == null) return;
                 try {
                     listener.accept(event);
-                } catch (RuntimeException ignored) {
-                    // Observers must never alter run outcomes.
+                } catch (RuntimeException err) {
+                    if (onError != null) {
+                        try {
+                            onError.accept(err);
+                        } catch (RuntimeException ignored) {
+                            // Observers and diagnostic handlers must never alter run outcomes.
+                        }
+                    }
                 }
             };
         }
@@ -68,14 +77,12 @@ public sealed interface AgentEvent
 
     record TurnStart(int turn) implements AgentEvent {}
 
-    /** Emitted when a message begins streaming (assistant) or is about to be committed (user/toolResult). */
     record MessageStart(Message message) implements AgentEvent {
         public MessageStart {
             Objects.requireNonNull(message, "message");
         }
     }
 
-    /** Emitted during assistant streaming with an immutable point-in-time {@link #partial()} snapshot and {@link #delta()}. */
     record MessageUpdate(Message.Assistant partial, AssistantEvent delta) implements AgentEvent {
         public MessageUpdate {
             Objects.requireNonNull(partial, "partial");
@@ -109,6 +116,16 @@ public sealed interface AgentEvent
         }
     }
 
+    /** Emitted when a handoff tool transfers session control from {@code from} to {@code to}. */
+    record Handoff(Agent from, Agent to, String toolName, String reason, int handoffCount) implements AgentEvent {
+        public Handoff {
+            Objects.requireNonNull(from, "from");
+            Objects.requireNonNull(to, "to");
+            Objects.requireNonNull(toolName, "toolName");
+            reason = reason == null ? "" : reason;
+        }
+    }
+
     record TurnEnd(int turn, Message.Assistant assistant, List<Message.ToolResult> toolResults) implements AgentEvent {
         public TurnEnd {
             toolResults = toolResults == null ? List.of() : List.copyOf(toolResults);
@@ -117,7 +134,6 @@ public sealed interface AgentEvent
 
     record AgentEnd(AgentResponse response) implements AgentEvent {}
 
-    /** Terminal event for an agent loop that throws. Never emitted together with {@link AgentEnd}. */
     record AgentFailed(Throwable error) implements AgentEvent {
         public AgentFailed {
             Objects.requireNonNull(error, "error");
