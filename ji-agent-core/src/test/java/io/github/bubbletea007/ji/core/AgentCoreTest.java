@@ -2,9 +2,12 @@ package io.github.bubbletea007.ji.core;
 
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -36,7 +39,9 @@ import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.ai.TypeToken;
 import io.github.bubbletea007.ji.ai.Usage;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +57,19 @@ class AgentCoreTest {
     interface MathApi {
         @Tool("Add two integers")
         int add(@Description("a") int a, @Description("b") int b, AgentTool.Context ctx);
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface Nullable {}
+
+    static final class OptionalAndConcurrencyTools {
+        @Tool(value = "Search items", destructive = true, concurrency = AgentTool.ToolConcurrency.PARALLEL)
+        public String search(
+                @Description("Filter") @Nullable String filter,
+                @Description("Tags") Optional<List<String>> tags,
+                @Description("Aliases") List<Optional<String>> aliases) {
+            return (filter == null ? "-" : filter) + ":" + tags.orElse(List.of()) + ":" + aliases;
+        }
     }
 
     // Package-private implementation verifies non-public @Tool interface binding
@@ -288,32 +306,42 @@ class AgentCoreTest {
     }
 
     @Test
-    void untrustedAnnotationsCannotBypassApprovalForReadOnlyTools() {
-        AtomicInteger approvals = new AtomicInteger();
+    void untrustedAnnotationsCannotBypassApprovalForReadOnlyOrDestructivePolicies() {
+        AtomicInteger skipReadOnlyApprovals = new AtomicInteger();
+        AtomicInteger destructiveApprovals = new AtomicInteger();
         AgentTool<Empty> remoteRead = AgentTool.of(
                         "remote_read", "Remote read", Empty.class, (in, ctx) -> ToolResult.text("ok"))
                 .withMetadata(
                         new AgentTool.Metadata(AgentTool.Annotations.UNTRUSTED, AgentTool.Exposure.DIRECT, List.of()));
-        Approval approval = Approval.builder((request, cancellation) -> {
-                    approvals.incrementAndGet();
+        Approval skipReadOnly = Approval.builder((request, cancellation) -> {
+                    skipReadOnlyApprovals.incrementAndGet();
                     return Approval.Decision.approved();
                 })
                 .skipReadOnly()
+                .build();
+        Approval forDestructive = Approval.builder((request, cancellation) -> {
+                    destructiveApprovals.incrementAndGet();
+                    return Approval.Decision.approved();
+                })
+                .forDestructive()
                 .build();
         Agent agent = Agent.builder(new FauxChatModel()
                         .enqueueToolCall("c1", "remote_read", Map.of())
                         .enqueueText("done"))
                 .tool(remoteRead)
-                .interceptor(approval)
+                .interceptor(skipReadOnly)
+                .interceptor(forDestructive)
                 .build();
 
         assertThat(agent.run("go").text()).isEqualTo("done");
-        assertThat(approvals).hasValue(1);
+        assertThat(skipReadOnlyApprovals).hasValue(1);
+        assertThat(destructiveApprovals).hasValue(1);
     }
 
     @Test
     void messageUpdateCarriesOnlyDeltaAndStreamingSnapshotRemainsAvailable() {
         List<AgentEvent.MessageUpdate> updates = new CopyOnWriteArrayList<>();
+        List<String> streamingSnapshots = new CopyOnWriteArrayList<>();
         ChatModel model = new ChatModel() {
             @Override
             public ModelInfo info() {
@@ -331,41 +359,139 @@ class AgentCoreTest {
         };
         Agent agent = Agent.builder(model).build();
         try (AgentSession session = agent.newSession("delta-1")) {
-            assertThat(session.run("go").text()).isEqualTo("hello");
+            AgentResponse response = session.stream("go")
+                    .onEvent(e -> {
+                        if (e instanceof AgentEvent.MessageUpdate update) {
+                            updates.add(update);
+                            Message.Assistant snap = session.runtimeState().streamingMessage();
+                            if (snap != null) streamingSnapshots.add(snap.text());
+                        }
+                    })
+                    .complete();
+            assertThat(response.text()).isEqualTo("hello");
+            assertThat(session.runtimeState().streamingMessage()).isNull();
         }
-        // The helper stream is available on AgentStream; the event itself only carries deltas.
-        agent.stream("go")
-                .onEvent(e -> {
-                    if (e instanceof AgentEvent.MessageUpdate update) updates.add(update);
-                })
-                .complete();
-        assertThat(updates).isNotEmpty();
+        assertThat(updates).hasSize(2);
         assertThat(updates).allSatisfy(update -> assertThat(update.delta()).isNotNull());
+        assertThat(streamingSnapshots).containsExactly("he", "hello");
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void schemaPropertySupportsOptionalAndNullableParameters() {
-        var schema = io.github.bubbletea007.ji.ai.Schema.object()
+        var schema = Schema.object()
                 .property("note", Optional.class, "Optional note", true)
-                .property(
-                        "tags",
-                        new io.github.bubbletea007.ji.ai.TypeToken<Optional<List<String>>>() {}.type(),
-                        "Optional list",
-                        true)
+                .property("tags", new TypeToken<Optional<List<String>>>() {}.type(), "Optional list", false)
                 .build();
-        @SuppressWarnings("unchecked")
         Map<String, Object> properties = (Map<String, Object>) schema.toMap().get("properties");
         assertThat(properties).containsKeys("note", "tags");
         assertThat((List<String>) schema.toMap().get("required")).contains("note", "tags");
+        Map<String, Object> tagsSchema = (Map<String, Object>) properties.get("tags");
+        List<Map<String, Object>> anyOf = (List<Map<String, Object>>) tagsSchema.get("anyOf");
+        assertThat(anyOf).hasSize(2);
+        assertThat(anyOf.getFirst()).containsEntry("type", "array");
+        assertThat((Map<String, Object>) anyOf.getFirst().get("items")).containsEntry("type", "string");
+        assertThat(anyOf.getLast()).containsEntry("type", "null");
+
+        // Verify @Tool discovery preserves @Nullable, Optional<List<T>>, and ToolConcurrency.
+        List<AgentTool<?>> discovered = AgentTools.discover(new OptionalAndConcurrencyTools());
+        assertThat(discovered).hasSize(1);
+        AgentTool<?> search = discovered.getFirst();
+        assertThat(search.concurrency()).isEqualTo(AgentTool.ToolConcurrency.PARALLEL);
+        assertThat(search.metadata().annotations().destructive()).isTrue();
+        Map<String, Object> discoveredProps =
+                (Map<String, Object>) search.parameters().toMap().get("properties");
+        assertThat((Map<String, Object>) discoveredProps.get("filter")).containsKey("anyOf");
+        assertThat((Map<String, Object>) discoveredProps.get("tags")).containsKey("anyOf");
+        Map<String, Object> aliasesSchema = (Map<String, Object>) discoveredProps.get("aliases");
+        assertThat(aliasesSchema).containsEntry("type", "array");
+        List<Map<String, Object>> aliasItemVariants =
+                (List<Map<String, Object>>) ((Map<String, Object>) aliasesSchema.get("items")).get("anyOf");
+        assertThat(aliasItemVariants).containsExactly(Map.of("type", "string"), Map.of("type", "null"));
+
+        Agent agent = Agent.builder(new FauxChatModel()
+                        .enqueueToolCall(
+                                "c1", "search", Map.of("tags", List.of("a", "b"), "aliases", Arrays.asList("x", null)))
+                        .enqueueText("done"))
+                .tools(discovered)
+                .build();
+        AgentResponse res = agent.run("go");
+        assertThat(res.newMessages())
+                .anyMatch(m -> m instanceof Message.ToolResult tr
+                        && tr.text().equals("-:[a, b]:[Optional[x], Optional.empty]"));
     }
 
     @Test
     void toolConcurrencyExplicitParallelOverridesDestructiveAutoSequential() {
-        AgentTool<Empty> tool = AgentTool.of("drop", "Drop", Empty.class, (in, ctx) -> ToolResult.text("ok"))
+        // 1. Destructive tools with explicit ToolConcurrency.PARALLEL run concurrently in ToolBatch.
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        AgentTool<Empty> parallelDropA = AgentTool.of("drop_a", "Drop A", Empty.class, (in, ctx) -> {
+                    bothEntered.countDown();
+                    try {
+                        assertThat(bothEntered.await(3, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    return ToolResult.text("ok-a");
+                })
                 .destructive()
                 .withConcurrency(AgentTool.ToolConcurrency.PARALLEL);
-        assertThat(tool.concurrency()).isEqualTo(AgentTool.ToolConcurrency.PARALLEL);
-        assertThat(tool.metadata().annotations().destructive()).isTrue();
+        AgentTool<Empty> parallelDropB = AgentTool.of("drop_b", "Drop B", Empty.class, (in, ctx) -> {
+                    bothEntered.countDown();
+                    try {
+                        assertThat(bothEntered.await(3, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    return ToolResult.text("ok-b");
+                })
+                .destructive()
+                .withConcurrency(AgentTool.ToolConcurrency.PARALLEL);
+
+        Message.Assistant parallelCalls = new Message.Assistant(
+                List.of(Content.toolCall("p1", "drop_a", Map.of()), Content.toolCall("p2", "drop_b", Map.of())),
+                "faux",
+                "faux-model",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        Agent parallelAgent = Agent.builder(
+                        new FauxChatModel().enqueue(parallelCalls).enqueueText("done"))
+                .tools(parallelDropA, parallelDropB)
+                .build();
+        assertThat(parallelAgent.run("go").text()).isEqualTo("done");
+
+        // 2. Destructive tools with default ToolConcurrency.AUTO serialize in ToolBatch.
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        AgentTool<Empty> autoDrop = AgentTool.of("auto_drop", "Auto drop", Empty.class, (in, ctx) -> {
+                    int now = active.incrementAndGet();
+                    maxActive.accumulateAndGet(now, Math::max);
+                    try {
+                        Thread.sleep(30);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        active.decrementAndGet();
+                    }
+                    return ToolResult.text("ok");
+                })
+                .destructive();
+        assertThat(autoDrop.concurrency()).isEqualTo(AgentTool.ToolConcurrency.AUTO);
+        Message.Assistant autoCalls = new Message.Assistant(
+                List.of(Content.toolCall("s1", "auto_drop", Map.of()), Content.toolCall("s2", "auto_drop", Map.of())),
+                "faux",
+                "faux-model",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        Agent autoAgent = Agent.builder(new FauxChatModel().enqueue(autoCalls).enqueueText("done"))
+                .tool(autoDrop)
+                .build();
+        assertThat(autoAgent.run("go").text()).isEqualTo("done");
+        assertThat(maxActive).hasValue(1);
     }
 
     @Test

@@ -165,8 +165,7 @@ public interface McpConnection extends AutoCloseable {
 
     record ToolDef(String name, String description, Schema inputSchema, AgentTool.Annotations annotations) {
         /** Official MCP specification default annotations when omitted by a server. */
-        public static final AgentTool.Annotations DEFAULT_ANNOTATIONS =
-                new AgentTool.Annotations(false, true, false, true);
+        public static final AgentTool.Annotations DEFAULT_ANNOTATIONS = AgentTool.Annotations.UNTRUSTED;
 
         public ToolDef {
             Objects.requireNonNull(name, "name");

@@ -12,12 +12,15 @@ import org.junit.jupiter.api.io.TempDir;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
+import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Handoff;
@@ -269,5 +272,51 @@ class JiEvalTest {
                 .anyMatch(m -> m instanceof Message.ToolResult tr && tr.text().equals("Order#99:PAID"));
         assertThat(externalApiCalls.get()).isEqualTo(1); // External API was NEVER called again!
         assertThat(localHelperCalls.get()).isEqualTo(2); // Excluded local helper still ran live!
+    }
+
+    @Test
+    void vcrFacadeRecordsAndReplaysModelsAndTools(@TempDir Path tempDir) {
+        Path modelCassette = tempDir.resolve("facade-model.jsonl");
+        Path toolCassette = tempDir.resolve("facade-tools.jsonl");
+        AtomicInteger modelCalls = new AtomicInteger();
+        AtomicInteger toolCalls = new AtomicInteger();
+
+        AgentTool<Map<String, Object>> lookup = AgentTool.ofMap(
+                "lookup",
+                "Lookup",
+                Schema.object().required("key", Schema.string()).build(),
+                (args, ctx) -> {
+                    toolCalls.incrementAndGet();
+                    return ToolResult.text("val:" + args.get("key"));
+                });
+        MockChatModel live = MockChatModel.create().onRequest((ctx, opts) -> {
+            modelCalls.incrementAndGet();
+            boolean hasToolResult = ctx.messages().stream().anyMatch(Message.ToolResult.class::isInstance);
+            return hasToolResult
+                    ? Message.assistant("final-ok")
+                    : new Message.Assistant(
+                            List.of(Content.toolCall("c1", "lookup", Map.of("key", "k1"))),
+                            "mock",
+                            "mock-1",
+                            Usage.ZERO,
+                            StopReason.TOOL_USE,
+                            null);
+        });
+
+        Agent recorder = Agent.builder(Vcr.model(live, modelCassette))
+                .tool(lookup)
+                .interceptor(Vcr.tools(toolCassette))
+                .build();
+        assertThat(recorder.run("fetch").text()).isEqualTo("final-ok");
+        assertThat(modelCalls).hasValue(2);
+        assertThat(toolCalls).hasValue(1);
+
+        Agent replayer = Agent.builder(Vcr.model(null, modelCassette, Vcr.Mode.REPLAY))
+                .tool(lookup)
+                .interceptor(Vcr.tools(toolCassette, Vcr.Mode.REPLAY))
+                .build();
+        assertThat(replayer.run("fetch").text()).isEqualTo("final-ok");
+        assertThat(modelCalls).hasValue(2);
+        assertThat(toolCalls).hasValue(1);
     }
 }

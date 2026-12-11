@@ -25,6 +25,7 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.Approval;
 import io.github.bubbletea007.ji.core.ToolResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -265,6 +266,8 @@ class JiMcpTest {
         assertThat(nullAnn.annotations()).isEqualTo(McpConnection.ToolDef.DEFAULT_ANNOTATIONS);
 
         // Remote MCP tools default to UNTRUSTED annotations even when claiming readOnly=true
+        AtomicInteger activeCalls = new AtomicInteger();
+        AtomicInteger maxConcurrent = new AtomicInteger();
         McpConnection fakeConn = new McpConnection() {
             @Override
             public String serverName() {
@@ -278,17 +281,73 @@ class JiMcpTest {
 
             @Override
             public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken cancel) {
+                int now = activeCalls.incrementAndGet();
+                maxConcurrent.accumulateAndGet(now, Math::max);
+                try {
+                    Thread.sleep(25);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    activeCalls.decrementAndGet();
+                }
                 return new CallResult(List.of(Content.text("ok")), null, false);
             }
 
             @Override
             public void close() {}
         };
-        AgentTool<?> conservative =
-                McpPlugin.of(false, fakeConn).discoverTools().getFirst();
+        McpPlugin untrustedPlugin = McpPlugin.of(false, fakeConn);
+        AgentTool<?> conservative = untrustedPlugin.discoverTools().getFirst();
         assertThat(conservative.metadata().annotations()).isEqualTo(AgentTool.Annotations.UNTRUSTED);
         assertThat(conservative.metadata().annotations().readOnly()).isFalse();
         assertThat(conservative.metadata().annotations().destructive()).isTrue();
+
+        // Untrusted MCP tool claiming readOnly=true still triggers both skipReadOnly & forDestructive approvals and
+        // serializes under PARALLEL mode.
+        AtomicInteger skipReadOnlyHits = new AtomicInteger();
+        AtomicInteger destructiveHits = new AtomicInteger();
+        Queue<Message.Assistant> replies = new ArrayDeque<>(List.of(
+                new Message.Assistant(
+                        List.of(
+                                Content.toolCall("m1", "get_data", Map.of()),
+                                Content.toolCall("m2", "get_data", Map.of())),
+                        "stub",
+                        "stub-1",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null),
+                new Message.Assistant(
+                        List.of(Content.text("done")), "stub", "stub-1", Usage.ZERO, StopReason.STOP, null)));
+        ChatModel stubModel = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("stub", "stub-1");
+            }
+
+            @Override
+            public Message.Assistant chat(Request req, CancellationToken cancel, Consumer<AssistantEvent> ev) {
+                return replies.remove();
+            }
+        };
+        Agent untrustedAgent = Agent.builder(stubModel)
+                .plugin(untrustedPlugin)
+                .interceptor(Approval.builder((req, c) -> {
+                            skipReadOnlyHits.incrementAndGet();
+                            return Approval.Decision.approved();
+                        })
+                        .skipReadOnly()
+                        .build())
+                .interceptor(Approval.builder((req, c) -> {
+                            destructiveHits.incrementAndGet();
+                            return Approval.Decision.approved();
+                        })
+                        .forDestructive()
+                        .build())
+                .build();
+        assertThat(untrustedAgent.run("read twice").text()).isEqualTo("done");
+        assertThat(skipReadOnlyHits).hasValue(2);
+        assertThat(destructiveHits).hasValue(2);
+        assertThat(maxConcurrent).hasValue(1);
 
         AgentTool<?> trusted = McpPlugin.of(false, fakeConn)
                 .withTrustAnnotations(true)

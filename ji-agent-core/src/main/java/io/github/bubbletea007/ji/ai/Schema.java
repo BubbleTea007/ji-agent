@@ -182,12 +182,6 @@ public final class Schema {
         return type == null ? EMPTY : derive(type, desc, new HashSet<>());
     }
 
-    /** Adds a reflected record component or method parameter onto {@code builder}. */
-    static void addProperty(
-            ObjectBuilder builder, String name, Class<?> rawType, Type genericType, AnnotatedElement element) {
-        addProperty(builder, name, rawType, genericType, element, new HashSet<>());
-    }
-
     private static void addProperty(
             ObjectBuilder builder,
             String name,
@@ -202,7 +196,13 @@ public final class Schema {
         else builder.required(name, propSchema);
     }
 
-    static Type unwrapOptional(Type t) {
+    private static boolean isOptionalType(Type t) {
+        return Optional.class.equals(t)
+                || (t instanceof ParameterizedType pt && Optional.class.equals(pt.getRawType()));
+    }
+
+    private static Type unwrapOptional(Type t) {
+        if (Optional.class.equals(t)) return Object.class;
         return (t instanceof ParameterizedType pt
                         && Optional.class.equals(pt.getRawType())
                         && pt.getActualTypeArguments().length == 1)
@@ -233,9 +233,10 @@ public final class Schema {
         }
 
         public ObjectBuilder property(String name, Type genericType, String description, boolean nullable) {
-            Schema schema = derive(
-                    unwrapOptional(Objects.requireNonNull(genericType, "genericType")), description, new HashSet<>());
-            return nullable ? optional(name, schema) : required(name, schema);
+            Type target = Objects.requireNonNull(genericType, "genericType");
+            boolean isNullable = nullable || isOptionalType(target);
+            Schema schema = derive(unwrapOptional(target), description, new HashSet<>());
+            return isNullable ? optional(name, schema) : required(name, schema);
         }
 
         public ObjectBuilder required(String name, Schema schema) {
@@ -550,6 +551,10 @@ public final class Schema {
         if (type instanceof WildcardType wt && wt.getUpperBounds().length > 0) {
             return derive(wt.getUpperBounds()[0], desc, visiting);
         }
+        if (isOptionalType(type)) {
+            return new Schema(
+                    nullableMap(derive(unwrapOptional(type), desc, visiting).toMap()));
+        }
         if (type instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> raw) {
             Type[] args = pt.getActualTypeArguments();
             if (Collection.class.isAssignableFrom(raw)) {
@@ -563,7 +568,6 @@ public final class Schema {
                             derive(args[1], null, visiting).toMap());
                 return b.build();
             }
-            if (Optional.class.equals(raw) && args.length == 1) return derive(args[0], desc, visiting);
             return deriveClass(raw, desc, visiting);
         }
         return type instanceof Class<?> c ? deriveClass(c, desc, visiting) : EMPTY;
@@ -585,7 +589,7 @@ public final class Schema {
                             .map(e -> ((Enum<?>) e).name())
                             .toList());
         }
-        if (c.isArray()) return array(desc, deriveClass(c.getComponentType(), null, visiting));
+        if (c.isArray()) return array(desc, derive(c.getComponentType(), null, visiting));
         if (Collection.class.isAssignableFrom(c)) return array(desc, null);
         if (c.isRecord()) return recordSchema(c, desc, visiting);
         return object().description(desc).additionalProperties(null).build();

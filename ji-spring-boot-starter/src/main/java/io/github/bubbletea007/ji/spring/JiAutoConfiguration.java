@@ -35,7 +35,6 @@ import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
-import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
@@ -66,117 +65,107 @@ import io.github.bubbletea007.ji.session.SessionStore;
  */
 @AutoConfiguration(after = TaskExecutionAutoConfiguration.class)
 @EnableConfigurationProperties(JiProperties.class)
-@Import(JiAutoConfiguration.CoreConfiguration.class)
 public class JiAutoConfiguration {
 
     private static final String DISCOVERED_TOOLS_PREFIX = "ji.discoveredTools#";
 
     record DiscoveredTools(List<AgentTool<?>> tools) {}
 
-    @Configuration(proxyBeanMethods = false)
-    @Import({MissingMcpDependencyConfiguration.class, MissingWorkspaceDependencyConfiguration.class})
-    static class CoreConfiguration {
+    @Bean
+    @ConditionalOnProperty(prefix = "ji.agent", name = "scan-tool-beans", havingValue = "true", matchIfMissing = true)
+    static BeanDefinitionRegistryPostProcessor jiAnnotatedToolRegistrar() {
+        return new AnnotatedToolRegistrar();
+    }
 
-        @Bean
-        @ConditionalOnProperty(
-                prefix = "ji.agent",
-                name = "scan-tool-beans",
-                havingValue = "true",
-                matchIfMissing = true)
-        static BeanDefinitionRegistryPostProcessor jiAnnotatedToolRegistrar() {
-            return new AnnotatedToolRegistrar();
+    @Bean
+    @ConditionalOnBean(ChatModel.class)
+    @ConditionalOnProperty(prefix = "ji.session.compaction", name = "enabled", havingValue = "true")
+    @ConditionalOnMissingBean
+    Compactor jiCompactor(
+            JiProperties properties, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> models) {
+        JiProperties.CompactionProps cfg = properties.session().compaction();
+        String targetModel = (cfg.model() != null && !cfg.model().isBlank())
+                ? cfg.model()
+                : properties.agent().model();
+        ChatModel summarizer = resolvePrimaryModel(targetModel, primaryModel, models);
+        Compactor compactor = Compactor.of(summarizer, cfg.reserveTokens(), cfg.keepRecentTokens());
+        return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
+    }
+
+    @Bean
+    @ConditionalOnBean(ChatModel.class)
+    @ConditionalOnMissingBean
+    Agent jiAgent(
+            JiProperties properties,
+            ObjectProvider<ChatModel> primaryModel,
+            Map<String, ChatModel> models,
+            ObjectProvider<AgentTool<?>> tools,
+            ObjectProvider<DiscoveredTools> discoveredTools,
+            ObjectProvider<AgentInterceptor> interceptors,
+            ObjectProvider<AgentPlugin> plugins,
+            ObjectProvider<AgentEvent.Listener> eventListeners,
+            ObjectProvider<AgentBuilderCustomizer> customizers,
+            @Qualifier(TaskExecutionAutoConfiguration.APPLICATION_TASK_EXECUTOR_BEAN_NAME)
+                    ObjectProvider<Executor> applicationTaskExecutor,
+            ObjectProvider<Executor> allExecutors,
+            ListableBeanFactory beanFactory,
+            Environment environment) {
+        JiProperties.AgentProps cfg = properties.agent();
+        ChatModel model = resolvePrimaryModel(cfg.model(), primaryModel, models);
+        ChatOptions.Builder options = ChatOptions.builder();
+        if (cfg.thinkingLevel() != null) options.thinkingLevel(cfg.thinkingLevel());
+        if (cfg.maxTokens() != null) options.maxTokens(cfg.maxTokens());
+        if (cfg.temperature() != null) options.temperature(cfg.temperature());
+
+        Agent.Builder builder = Agent.builder(model)
+                .systemPrompt(cfg.systemPrompt())
+                .options(options.build())
+                .toolExecutionMode(cfg.toolExecutionMode())
+                .maxTurns(cfg.maxTurns())
+                .maxHandoffs(cfg.maxHandoffs())
+                .runTimeout(cfg.runTimeout())
+                .maxTotalTokens(cfg.maxTotalTokens())
+                .tools(tools.orderedStream().toList())
+                .interceptors(interceptors.orderedStream().toList())
+                .plugins(plugins.orderedStream().toList());
+        Executor executor =
+                resolveExecutor(cfg.executorMode(), applicationTaskExecutor, allExecutors, beanFactory, environment);
+        if (executor != null) builder.executor(executor);
+        eventListeners.orderedStream().forEach(builder::onEvent);
+        if (cfg.scanToolBeans()) {
+            discoveredTools.orderedStream().forEach(d -> builder.tools(d.tools()));
         }
+        customizers.orderedStream().forEach(c -> c.customize(builder));
+        return builder.build();
+    }
 
-        @Bean
-        @ConditionalOnBean(ChatModel.class)
-        @ConditionalOnProperty(prefix = "ji.session.compaction", name = "enabled", havingValue = "true")
-        @ConditionalOnMissingBean
-        Compactor jiCompactor(
-                JiProperties properties, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> models) {
-            JiProperties.CompactionProps cfg = properties.session().compaction();
-            String targetModel = (cfg.model() != null && !cfg.model().isBlank())
-                    ? cfg.model()
-                    : properties.agent().model();
-            ChatModel summarizer = resolvePrimaryModel(targetModel, primaryModel, models);
-            Compactor compactor = Compactor.of(summarizer, cfg.reserveTokens(), cfg.keepRecentTokens());
-            return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
-        }
+    @Bean
+    @ConditionalOnMissingBean
+    ModelRegistry jiModelRegistry(ObjectProvider<ChatModel> models) {
+        return ModelRegistry.of(models.orderedStream().toList());
+    }
 
-        @Bean
-        @ConditionalOnBean(ChatModel.class)
-        @ConditionalOnMissingBean
-        Agent jiAgent(
-                JiProperties properties,
-                ObjectProvider<ChatModel> primaryModel,
-                Map<String, ChatModel> models,
-                ObjectProvider<AgentTool<?>> tools,
-                ObjectProvider<DiscoveredTools> discoveredTools,
-                ObjectProvider<AgentInterceptor> interceptors,
-                ObjectProvider<AgentPlugin> plugins,
-                ObjectProvider<AgentEvent.Listener> eventListeners,
-                ObjectProvider<AgentBuilderCustomizer> customizers,
-                @Qualifier(TaskExecutionAutoConfiguration.APPLICATION_TASK_EXECUTOR_BEAN_NAME)
-                        ObjectProvider<Executor> applicationTaskExecutor,
-                ObjectProvider<Executor> allExecutors,
-                ListableBeanFactory beanFactory,
-                Environment environment) {
-            JiProperties.AgentProps cfg = properties.agent();
-            ChatModel model = resolvePrimaryModel(cfg.model(), primaryModel, models);
-            ChatOptions.Builder options = ChatOptions.builder();
-            if (cfg.thinkingLevel() != null) options.thinkingLevel(cfg.thinkingLevel());
-            if (cfg.maxTokens() != null) options.maxTokens(cfg.maxTokens());
-            if (cfg.temperature() != null) options.temperature(cfg.temperature());
-
-            Agent.Builder builder = Agent.builder(model)
-                    .systemPrompt(cfg.systemPrompt())
-                    .options(options.build())
-                    .toolExecutionMode(cfg.toolExecutionMode())
-                    .maxTurns(cfg.maxTurns())
-                    .maxHandoffs(cfg.maxHandoffs())
-                    .runTimeout(cfg.runTimeout())
-                    .maxTotalTokens(cfg.maxTotalTokens())
-                    .tools(tools.orderedStream().toList())
-                    .interceptors(interceptors.orderedStream().toList())
-                    .plugins(plugins.orderedStream().toList());
-            Executor executor = resolveExecutor(
-                    cfg.executorMode(), applicationTaskExecutor, allExecutors, beanFactory, environment);
-            if (executor != null) builder.executor(executor);
-            eventListeners.orderedStream().forEach(builder::onEvent);
-            if (cfg.scanToolBeans()) {
-                discoveredTools.orderedStream().forEach(d -> builder.tools(d.tools()));
-            }
-            customizers.orderedStream().forEach(c -> c.customize(builder));
-            return builder.build();
-        }
-
-        @Bean
-        @ConditionalOnMissingBean
-        ModelRegistry jiModelRegistry(ObjectProvider<ChatModel> models) {
-            return ModelRegistry.of(models.orderedStream().toList());
-        }
-
-        @Bean(destroyMethod = "close")
-        @ConditionalOnSingleCandidate(Agent.class)
-        @ConditionalOnBean(SessionStore.class)
-        @ConditionalOnMissingBean
-        SessionManager jiSessionManager(
-                Agent agent,
-                SessionStore store,
-                ModelRegistry modelRegistry,
-                JiProperties properties,
-                ObjectProvider<SessionInterceptor> interceptors,
-                ObjectProvider<SessionEvent.Listener> listeners,
-                ObjectProvider<SessionManagerBuilderCustomizer> customizers) {
-            SessionManager.Builder builder = SessionManager.builder(agent, store)
-                    .modelRegistry(modelRegistry)
-                    .interceptors(interceptors.orderedStream().toList())
-                    .listeners(listeners.orderedStream().toList());
-            String cwd = properties.session().cwd();
-            if (cwd == null || cwd.isBlank()) cwd = properties.workspace().path();
-            if (cwd != null && !cwd.isBlank()) builder.cwd(cwd);
-            customizers.orderedStream().forEach(c -> c.customize(builder));
-            return builder.build();
-        }
+    @Bean(destroyMethod = "close")
+    @ConditionalOnSingleCandidate(Agent.class)
+    @ConditionalOnBean(SessionStore.class)
+    @ConditionalOnMissingBean
+    SessionManager jiSessionManager(
+            Agent agent,
+            SessionStore store,
+            ModelRegistry modelRegistry,
+            JiProperties properties,
+            ObjectProvider<SessionInterceptor> interceptors,
+            ObjectProvider<SessionEvent.Listener> listeners,
+            ObjectProvider<SessionManagerBuilderCustomizer> customizers) {
+        SessionManager.Builder builder = SessionManager.builder(agent, store)
+                .modelRegistry(modelRegistry)
+                .interceptors(interceptors.orderedStream().toList())
+                .listeners(listeners.orderedStream().toList());
+        String cwd = properties.session().cwd();
+        if (cwd == null || cwd.isBlank()) cwd = properties.workspace().path();
+        if (cwd != null && !cwd.isBlank()) builder.cwd(cwd);
+        customizers.orderedStream().forEach(c -> c.customize(builder));
+        return builder.build();
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -187,7 +176,7 @@ public class JiAutoConfiguration {
         @Conditional(AnyMissingMcpDependency.class)
         static class FailFast {
             FailFast() {
-                throw new JiConfigurationException(
+                throw JiConfigurationException.missingDependency(
                         "ji.mcp.servers.*",
                         "both io.modelcontextprotocol.sdk:mcp and io.github.bubbletea007:ji-agent",
                         "Add the optional MCP client SDK and ji-agent to the classpath.");
@@ -222,7 +211,7 @@ public class JiAutoConfiguration {
             if (sessionDir) {
                 hint += " If you use a custom SessionStore, remove ji.session.dir instead.";
             }
-            throw new JiConfigurationException(
+            throw JiConfigurationException.missingDependency(
                     feature.toString(), "the optional ji-agent module (io.github.bubbletea007:ji-agent)", hint);
         }
     }
@@ -308,8 +297,8 @@ public class JiAutoConfiguration {
     static ChatModel resolvePrimaryModel(
             String configured, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> candidates) {
         if (candidates == null || candidates.isEmpty()) {
-            throw new IllegalStateException(
-                    "No ChatModel beans found. Configure ji.models.<name>.* or declare a ChatModel @Bean.");
+            throw new JiConfigurationException(
+                    "No ChatModel beans found.", "Configure ji.models.<name>.* or declare a ChatModel @Bean.");
         }
         if (configured != null && !configured.isBlank()) {
             String key = configured.trim();
@@ -318,14 +307,17 @@ public class JiAutoConfiguration {
                 if (ModelRegistry.canonicalKey(m.info().provider(), m.info().id())
                         .equals(key)) return m;
             }
-            throw new IllegalStateException(
-                    "Configured ji.agent.model '" + key + "' not found; available: " + describeModels(candidates));
+            throw new JiConfigurationException(
+                    "Configured ji.agent.model '" + key + "' was not found (available: " + describeModels(candidates)
+                            + ").",
+                    "Set ji.agent.model to one of the available bean names or canonical provider/modelId keys.");
         }
         if (candidates.size() == 1) return candidates.values().iterator().next();
         ChatModel primary = primaryModel.getIfUnique();
         if (primary != null) return primary;
-        throw new IllegalStateException("Multiple ChatModel beans found (" + describeModels(candidates)
-                + "). Set ji.agent.model=<beanName|provider/modelId> or mark one model primary.");
+        throw new JiConfigurationException(
+                "Multiple ChatModel beans found (" + describeModels(candidates) + ") and none is primary.",
+                "Set ji.agent.model=<beanName|provider/modelId> or mark one model primary.");
     }
 
     private static String describeModels(Map<String, ChatModel> candidates) {
@@ -362,9 +354,9 @@ public class JiAutoConfiguration {
         String detail = candidates.length == 0
                 ? "no Executor bean was found"
                 : "multiple Executor beans exist and none is @Primary: " + String.join(", ", candidates);
-        throw new IllegalStateException("ji.agent.executor-mode=SPRING requires an unambiguous Executor bean ("
-                + detail
-                + "). Define a bean named 'applicationTaskExecutor', mark one Executor @Primary, or set the "
-                + "executor via AgentBuilderCustomizer.");
+        throw new JiConfigurationException(
+                "ji.agent.executor-mode=SPRING requires an unambiguous Executor bean (" + detail + ").",
+                "Define a bean named 'applicationTaskExecutor', mark one Executor @Primary, or set the executor via"
+                        + " AgentBuilderCustomizer.");
     }
 }

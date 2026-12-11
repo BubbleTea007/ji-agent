@@ -38,12 +38,14 @@ public class JiModelsAutoConfiguration {
                     .orElse(Map.of());
             configured.forEach((name, props) -> {
                 if (props == null || props.model() == null || props.model().isBlank()) {
-                    throw new IllegalStateException(
-                            "Configured ji.models." + name + ".model is required and must not be blank");
+                    throw new JiConfigurationException(
+                            "Configured ji.models." + name + ".model is required and must not be blank.",
+                            "Set ji.models." + name + ".model to a valid provider model identifier.");
                 }
                 if (registry.containsBean(name)) {
-                    throw new IllegalStateException(
-                            "Configured ji.models." + name + " conflicts with existing Spring bean '" + name + "'");
+                    throw new JiConfigurationException(
+                            "Configured ji.models." + name + " conflicts with existing Spring bean '" + name + "'.",
+                            "Rename the ji.models.<name> entry or the conflicting Spring bean.");
                 }
                 registry.registerBean(name, ChatModel.class, spec -> {
                     if (props.primary()) spec.primary();
@@ -54,19 +56,15 @@ public class JiModelsAutoConfiguration {
         }
     }
 
-    /** Static factory method referenced by {@link ModelsRegistrar} bean definitions. */
-    public static ChatModel createModel(
+    private static ChatModel createModel(
             JiProperties properties, String modelName, ObjectProvider<HttpInterceptor> interceptors) {
         JiProperties.ModelProps props = properties.models().get(modelName);
         if (props == null) {
-            throw new IllegalStateException("Configured model properties not found for ji.models." + modelName);
+            throw new JiConfigurationException(
+                    "Configured model properties not found for ji.models." + modelName + ".",
+                    "Ensure ji.models." + modelName + " remains bound in the Spring Environment.");
         }
         return createModel(props, modelName, interceptors);
-    }
-
-    /** Builds a {@link ChatModel} directly from {@link JiProperties.ModelProps}. */
-    public static ChatModel createModel(JiProperties.ModelProps props, ObjectProvider<HttpInterceptor> interceptors) {
-        return createModel(props, null, interceptors);
     }
 
     private static ChatModel createModel(

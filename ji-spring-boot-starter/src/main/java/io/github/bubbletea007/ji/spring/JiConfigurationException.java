@@ -2,30 +2,31 @@ package io.github.bubbletea007.ji.spring;
 
 import java.util.Objects;
 
-/** Actionable configuration failure surfaced through a Spring Boot {@code FailureAnalyzer}. */
+/** Actionable configuration failure surfaced through {@link JiFailureAnalyzer}. */
 public final class JiConfigurationException extends RuntimeException {
 
-    private final String feature;
-    private final String artifact;
-    private final String hint;
+    private final String description;
+    private final String action;
 
-    public JiConfigurationException(String feature, String artifact, String hint) {
-        super("Configured " + Objects.requireNonNull(feature, "feature") + " requires "
-                + Objects.requireNonNull(artifact, "artifact") + ". " + Objects.requireNonNull(hint, "hint"));
-        this.feature = feature;
-        this.artifact = artifact;
-        this.hint = hint;
+    public JiConfigurationException(String description, String action) {
+        super(Objects.requireNonNull(description, "description") + " " + Objects.requireNonNull(action, "action"));
+        this.description = description;
+        this.action = action;
     }
 
-    public String feature() {
-        return feature;
+    public static JiConfigurationException missingDependency(String feature, String artifact, String hint) {
+        String desc = "Configured " + Objects.requireNonNull(feature, "feature") + " requires "
+                + Objects.requireNonNull(artifact, "artifact") + ".";
+        String act = Objects.requireNonNull(hint, "hint")
+                + " Add the dependency, remove the property, or provide the corresponding custom bean.";
+        return new JiConfigurationException(desc, act);
     }
 
-    public String artifact() {
-        return artifact;
+    public String description() {
+        return description;
     }
 
-    public String hint() {
-        return hint;
+    public String action() {
+        return action;
     }
 }

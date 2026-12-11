@@ -14,14 +14,23 @@ class JiFailureAnalyzerTest {
 
     @Test
     void rendersActionableFailureAnalysis() {
-        JiConfigurationException cause = new JiConfigurationException(
+        JiConfigurationException missingDep = JiConfigurationException.missingDependency(
                 "ji.workspace.path", "io.github.bubbletea007:ji-agent", "Add ji-agent to the classpath.");
-        FailureAnalysis analysis =
-                new JiFailureAnalyzer().analyze(new BeanCreationException("missing dependency", cause));
-        assertThat(analysis).isNotNull();
-        assertThat(analysis.getDescription()).contains("ji.workspace.path", "ji-agent");
-        assertThat(analysis.getAction()).contains("Add ji-agent to the classpath.");
-        assertThat(analysis.getCause()).isSameAs(cause);
+        FailureAnalysis depAnalysis =
+                new JiFailureAnalyzer().analyze(new BeanCreationException("missing dependency", missingDep));
+        assertThat(depAnalysis).isNotNull();
+        assertThat(depAnalysis.getDescription()).contains("ji.workspace.path", "ji-agent");
+        assertThat(depAnalysis.getAction()).contains("Add ji-agent to the classpath.");
+        assertThat(depAnalysis.getCause()).isSameAs(missingDep);
+
+        JiConfigurationException configError = new JiConfigurationException(
+                "Multiple ChatModel beans found.", "Set ji.agent.model or mark one model primary.");
+        FailureAnalysis configAnalysis =
+                new JiFailureAnalyzer().analyze(new BeanCreationException("invalid config", configError));
+        assertThat(configAnalysis).isNotNull();
+        assertThat(configAnalysis.getDescription()).isEqualTo("Multiple ChatModel beans found.");
+        assertThat(configAnalysis.getAction()).isEqualTo("Set ji.agent.model or mark one model primary.");
+        assertThat(configAnalysis.getCause()).isSameAs(configError);
     }
 
     @Test

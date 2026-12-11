@@ -81,7 +81,7 @@ class JiAutoConfigurationTest {
     }
 
     @Test
-    void configuresMultipleNamedModelsViaAotFactoryMethodAndFailsFastOnAmbiguity() {
+    void configuresMultipleNamedModelsViaBeanRegistrarAndFailsFastOnAmbiguity() {
         HttpInterceptor interceptor = HttpInterceptor.beforeRequest(call -> call.withBody("x", 1));
         runner.withPropertyValues(
                         "ji.models.deepseek.provider=deepseek",
@@ -171,6 +171,7 @@ class JiAutoConfigurationTest {
                         "ji.models.b.model=claude-sonnet-4-6")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.agent.model");
                 });
 
@@ -272,12 +273,14 @@ class JiAutoConfigurationTest {
                 .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=all")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
                 });
 
         // Blank ji.models.<name>.model fails fast at startup with clear diagnostic
         runner.withPropertyValues("ji.models.broken.api-key=secret").run(ctx -> {
             assertThat(ctx).hasFailed();
+            assertThat(ctx.getStartupFailure()).isInstanceOf(JiConfigurationException.class);
             assertThat(ctx.getStartupFailure()).hasMessageContaining("ji.models.broken.model");
         });
 
@@ -431,6 +434,7 @@ class JiAutoConfigurationTest {
                 .withPropertyValues("ji.agent.executor-mode=spring")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure())
                             .hasStackTraceContaining("firstExecutor")
                             .hasStackTraceContaining("secondExecutor");
@@ -441,6 +445,28 @@ class JiAutoConfigurationTest {
                 .withBean(AgentBuilderCustomizer.class, () -> builder -> builder.executor(customExecutor))
                 .withPropertyValues("ji.agent.executor-mode=spring")
                 .run(ctx -> assertThat(ctx.getBean(Agent.class).executor()).isSameAs(customExecutor));
+    }
+
+    @Test
+    void autoConfigurationOrderingHoldsEvenWhenRegisteredInReverseOrder(@TempDir Path workspace) {
+        ApplicationContextRunner reversed = new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        JiAutoConfiguration.class,
+                        JiMcpAutoConfiguration.class,
+                        JiWorkspaceAutoConfiguration.class,
+                        JiModelsAutoConfiguration.class));
+        reversed.withPropertyValues(
+                        "ji.models.fast.model=gpt-5-mini",
+                        "ji.models.fast.api-key=test-key",
+                        "ji.workspace.path=" + workspace)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).hasSingleBean(ChatModel.class);
+                    assertThat(ctx).hasSingleBean(Workspace.class);
+                    assertThat(ctx).hasSingleBean(SessionStore.class);
+                    assertThat(ctx).hasSingleBean(Agent.class);
+                    assertThat(ctx).hasSingleBean(SessionManager.class);
+                });
     }
 
     private static ChatModel stubModel(Message.Assistant... replies) {
