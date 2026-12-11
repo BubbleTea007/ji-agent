@@ -8,7 +8,7 @@
 
 # ji-agent
 
-**极致精简、面向生产环境的 Java 21 AI Agent SDK**
+**轻量依赖、模块化的 Java 21 AI Agent SDK**
 
 [![CI](https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.bubbletea007/ji-agent-core)](https://central.sonatype.com/artifact/io.github.bubbletea007/ji-agent-core)
@@ -30,8 +30,8 @@
   * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、OpenAI Responses 前置 `developer` 缓存与 Anthropic 顶层自动缓存、`PARALLEL` 模式下 `.readOnly()` 幂等工具流式块闭合自动提前派发（含写后读 RAW 屏障），以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`eagerToolHits`、`cacheHitRate()`）。
   * **统一 `Agent`、`AgentSession` 与 `Handoff`**：不可变线程安全的 `Agent` 蓝图，有状态 `AgentSession` 支持运行中 `steer()` 转向与 `followUp()` 追问队列、取消信号、轮次/超时/Token 预算护栏、`agent.asTool(...)` 子代理、对等 `Handoff` 交接，以及面向海量工具的零缓存击穿 `ToolSearch` 渐进式工具发现。
   * **四阶段栈式 `AgentInterceptor` 与 `Interceptors`**：对称的 `Run → Turn → Model → Tool` 环绕拦截链，配套零依赖内置运行时中间件（`Interceptors.dynamicContext`、`parallelGuard`、`offloadToolOutput`、`truncateToolOutput`、`cacheReadOnlyTools`、`loopGuard`、`toolPolicy` / `requireBefore`、`softLanding`、`verifyBeforeFinish`、`limitToolConcurrency`、`escalateModel`）、人机协同审批（`Approval` + `SignalBus`）与惰性压缩。
-  * **追加式树形会话（`SessionManager`）**：崩溃自愈 JSONL 持久化，支持 `navigateWithSummary` 分支跳转、`fork` 分叉、`ContextEdit` 上下文编辑、`label` 标签、`rename` 重命名、支持中文/CJK 精准估算与错误现场保留的无损 `Compactor` 以及 `SessionInterceptor`。
-* **ArchUnit 强约束架构纯洁度**：3 个扁平无环核心包（`ji.ai`、`ji.core`、`ji.session`），零 `internal` 包，公共 API（含递归泛型签名）零 Jackson / MCP 类型泄漏。
+  * **追加式树形会话（`SessionManager`）**：支持尾行截断自愈的 JSONL 持久化，支持 `navigateWithSummary` 分支跳转、`fork` 分叉、`ContextEdit` 上下文编辑、`label` 标签、`rename` 重命名、支持中文/CJK 精准估算与错误现场保留的无损 `Compactor` 以及 `SessionInterceptor`。
+* **ArchUnit 强约束架构纯洁度与内核零反射**：3 个扁平无环核心包（`ji.ai`、`ji.core`、`ji.session`），零 `internal` 包，公共 API（含递归泛型签名）零 Jackson / MCP 类型泄漏，且内核运行时与内置工具 0 反射（反射严格收口至用户可选的绑定适配器 `Schema`、`TypeToken`、`JsonCodec` 与 `AgentTools`）。
 
 ---
 
@@ -40,11 +40,11 @@
 | 模块 | Maven 坐标 | 职责说明 |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | 独立无父依赖的物料清单，统一对齐所有 `ji-*` 模块版本 |
-| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O）：原生 OpenAI（Responses/Chat）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、规范化键序与自动 KV-Cache、只读工具流式提前派发、`Models`、`HttpInterceptor`、`ModelRegistry`、`Agent`、`AgentSession`、`Handoff`、`ToolSearch`、`@Tool`、结构化输出、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`、`SessionManager`、`SessionInterceptor`、`Compactor` |
-| **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（`StandardTools` 沙箱化文件/命令工具、`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
+| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O、公共类型零 Jackson 注解）：原生 OpenAI（Responses/Chat）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、统一 `Chain`、`Models`、`HttpInterceptor`、`ModelRegistry`、`Agent`、内置原生粘性 `Handoff` 的 `AgentSession`、`RunContext`、`@Tool`、`ToolSearch`、结构化输出、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`、`SessionManager`、`SessionInterceptor`、`Compactor` |
+| **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（默认 `READ_ONLY` 的路径受限文件工具 `read`/`write`/`edit`/`ls`/`find`/`grep`，以及需显式开启且非 OS 沙箱的 `bash`；`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore` 以及可选 MCP 客户端桥接（`McpPlugin`） |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
-| **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Workspace`、`SessionManager`、`Compactor`、声明式 `McpPlugin`（`ji.mcp.servers.*`）、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
+| **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Workspace`、`SessionManager`、`Compactor`、声明式 `McpPlugin`（`ji.mcp.servers.*`）、`AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`、事件监听器及代理安全的 `@Tool` Bean 自动扫描 |
 
 ---
 
@@ -135,8 +135,7 @@ AgentResponse response = agent.stream("杭州今天天气怎么样？")
 ### 3. 接入 OpenAI 兼容厂商（DeepSeek / OpenRouter）、重试与降级
 
 ```java
-ChatModel resilient = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
-        .provider("deepseek")
+ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
         .extraBody("thinking", Map.of("type", "enabled"))

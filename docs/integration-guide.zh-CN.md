@@ -15,9 +15,10 @@
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
 7. [多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话树形存储与无损压缩-agentsession--jisession)
-8. [Workspace 沙箱工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)](#8-workspace-沙箱工具mcpacp-与评估套件-ji-agentji-acpji-eval)
+8. [Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)](#8-workspace-工作区工具mcpacp-与评估套件-ji-agentji-acpji-eval)
 9. [Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)](#9-spring-boot-4-自动装配接入-ji-spring-boot-starter)
 10. [错误码体系 (`JiException`) 与架构边界](#10-错误码体系-jiexception-与架构边界)
+11. [生产可观测性与多租户安全实践](#11-生产可观测性与多租户安全实践)
 
 ---
 
@@ -28,21 +29,21 @@
 
 | 接入场景 | 需要引入的模块 |
 |---|---|
-| 纯内存 / 服务端无文件 I/O Agent | `ji-agent-core` |
-| 需要本地工作区工具（`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`）、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
+| 纯内存 / 服务端无文件 I/O Agent（内置 `Interceptors` 与 `ToolSearch`） | `ji-agent-core` |
+| 路径受限工作区文件工具（`read`/`write`/`edit`/`ls`/`find`/`grep`）及显式开启的非 OS 沙箱 `bash`、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
 | 需要连接 MCP Server | `ji-agent` + `io.modelcontextprotocol.sdk:mcp`（`ji-agent` 中声明为 `<optional>true</optional>`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
 | Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |
-| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（可选再引入 `ji-agent` 启用 `Workspace`、`JsonlSessionStore` 与声明式 `McpPlugin`） |
+| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（直接依赖 `ji-agent`，默认 `ji.workspace.tools=NONE` 不暴露任何文件/shell 工具；仅声明式 `McpPlugin` 需另行显式引入 `io.modelcontextprotocol.sdk:mcp`） |
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
-* `ji.ai`：无状态模型客户端、协议实现、Schema、流式事件、取消令牌与异常。
-* `ji.core`：不可变 `Agent`、`AgentSession`、`Handoff`、`ToolSearch`、`AgentTool`、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`。
+* `ji.ai`：无状态模型客户端、协议实现、`Chain`、Schema、流式事件、取消令牌与异常。
+* `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 的 `AgentSession`、`RunContext`、`AgentTool`、`ToolSearch`、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`。
 * `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionInterceptor`、`Compactor`。
 * `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
-* `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
-* `ji.spring`：Spring Boot 4 自动配置与 `@ConfigurationProperties`。
+* `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
+* `ji.spring`：Spring Boot 4 自动配置、`AgentBuilderCustomizer`、`SessionManagerBuilderCustomizer` 与 `@ConfigurationProperties`。
 
 ---
 
@@ -130,12 +131,11 @@ ChatModel gemini = Models.gemini("gemini-4-neon").build();
 
 // 5) OpenAI 兼容厂商（默认 Chat Completions；若服务端回传 reasoning_content 自动原样回放；
 //    厂商扩展参数统一走 extraBody，按请求动态映射走 HttpInterceptor）
-ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
-        .provider("deepseek")
+ChatModel deepseek = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
         .extraBody("thinking", Map.of("type", "enabled"))
-        .timeout(Duration.ofSeconds(60))
+        .timeouts(Timeouts.defaults().withTtfb(Duration.ofSeconds(30)).withIdle(Duration.ofSeconds(60)))
         .build();
 ```
 
@@ -146,7 +146,7 @@ ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-
 `HttpInterceptor` 环绕整个 HTTP + SSE 请求生命周期，认证头校验在拦截器链执行之后触发，因此可在拦截器中动态注入自定义认证头或修改请求体：
 
 ```java
-ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model")
+ChatModel model = Models.compatible("corp-gateway", "https://gateway.example.com/v1", "my-model")
         .interceptor(HttpInterceptor.beforeRequest(call -> call
                 .withHeader("Authorization", "Bearer " + fetchDynamicToken())
                 .withBody("trace_id", call.request().sessionId())
@@ -160,14 +160,14 @@ ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model"
 `ChatModel` 提供流安全组合方法（仅在尚未向调用方发射任何 `AssistantEvent` 增量前重试或降级，避免中途重复输出）：
 
 ```java
-// 最多尝试 3 次（首次 + 最多 2 次重试），遵循服务端 Retry-After 头（支持秒数与 HTTP-date）
+// 最多重试 2 次（指数退避并封顶尊重服务端 Retry-After 头），并支持多模型有序降级链
 ChatModel resilient = primary
-        .withRetry(3)
-        .withFallback(backup);
+        .withRetry(RetryPolicy.of(2))
+        .withFallback(backupA, backupB);
 
 // 按请求动态路由到不同物理模型
-ChatModel router = ChatModel.routed(primary.info(), req ->
-        req.context().messages().size() > 10 ? strongModel : fastModel);
+ChatModel router = ChatModel.dynamic(primary.info(), req ->
+        req.prompt().messages().size() > 10 ? strongModel : fastModel);
 
 // 按 provider/modelId 注册并查找模型（用于 SessionManager 恢复会话模型状态）
 ModelRegistry registry = ModelRegistry.of(primary, backup, fastModel);
@@ -226,6 +226,7 @@ AgentTool<CalcInput> addTool = AgentTool.of(
 ```
 
 * **行为标注（`AgentTool.Annotations`）**：`.readOnly()`、`.destructive()`、`.withMetadata(...)`，配合 `Approval` 策略使用。
+* **执行策略（`AgentTool.ExecutionPolicy`）**：本地信任策略（`eagerEligible`、`cacheable`、`parallelGuardExempt`），与不可信的 `Annotations` 提示刻意解耦。本地工具默认由注解推导（因此 `.readOnly()` 同时启用提前派发与缓存），也可通过 `.withExecutionPolicy(...)` 显式覆盖；远程 MCP 工具默认从 `ExecutionPolicy.CONSERVATIVE` 起步（见 §8.2）。
 * **可见性（`AgentTool.Exposure`）**：
   * `DIRECT`（默认）：对模型声明且允许工具内部通过 `ctx.callTool(name, args)` 嵌套调用。
   * `MODEL_ONLY`：仅对模型声明，禁止嵌套调用。
@@ -254,11 +255,12 @@ Agent billing = Agent.builder(strongModel).systemPrompt("你是账单专家。")
 Agent triage = Agent.builder(fastModel)
         .systemPrompt("将账单相关问题转交给账单专家。")
         .tool(Handoff.to("transfer_to_billing", "转接账单专家", billing))
+        .maxHandoffs(5)
         .build();
 
-try (Handoff.Session session = Handoff.from(triage).maxHandoffs(5).newSession()) {
+try (AgentSession session = triage.newSession()) {
     session.run("订单 #42 被重复扣款了"); // triage 交接给 billing -> billing 回复
-    // 此时 session.currentAgent() 为 billing，后续轮次直接路由给 billing
+    // 此时 session.agent() 为 billing，后续轮次直接路由给 billing
     session.run("这是我的付款凭证。");
 }
 ```
@@ -304,21 +306,23 @@ AgentResponse response = agent.stream("分析当前架构")
         .onThinking(chunk -> System.out.print("[thinking] " + chunk))
         .onToolCall(tc -> System.out.println("\n[call] " + tc.name()))
         .onToolResult((tc, result) -> System.out.println("[done] " + tc.name() + " err=" + result.isError()))
-        .withCancellation(cancel)
-        .withOptions(ChatOptions.builder().temperature(0.2).build())
-        .withTools(extraOneShotTool)
-        .withInterceptor(extraOneShotInterceptor)
+        .cancellation(cancel)
+        .options(ChatOptions.builder().temperature(0.2).build())
+        .tools(extraOneShotTool)
+        .interceptor(extraOneShotInterceptor)
         .complete();
 
 // 异步执行（基于虚拟线程，cancel(true) 会联动取消底层 CancellationToken）
 CompletableFuture<AgentResponse> future = agent.stream("后台任务").completeAsync();
 ```
 
+> **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行/提前派发的工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
+
 ### 5.2 运行护栏、流式提前派发、`ToolSearch` 与内核指标
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 默认值；.readOnly() 幂等工具在流式块闭合时自动提前派发
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // 默认值；本地受信且 ExecutionPolicy.eagerEligible 的 .readOnly() 幂等工具在流式块闭合时自动提前派发
         .plugin(ToolSearch.of(manyMcpTools))                 // 将海量工具标为 DEFERRED，仅暴露固定 search_tools/invoke_tool（保 KV-Cache）
         .maxTurns(20)                                        // 0 表示不限制
         .runTimeout(Duration.ofSeconds(60))                  // 单次运行总超时
@@ -339,9 +343,10 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 > **内核级性能与准确率保障**：
 > * `JsonCodec` 默认强制按字典序规范化序列化所有 Map 键，彻底避免三家协议、`loopGuard` 与 VCR 指纹的隐式缓存击穿；OpenAI Responses 将系统提示词前置为 `developer` 消息吃满前缀缓存；`AnthropicProtocol` 默认启用顶层自动 `cache_control`（可通过 `extraBody` 覆盖为 `ttl: "1h"` 等任意扩展参数）。
-> * `ToolExecutionMode.PARALLEL` 下，标记 `.readOnly()`（`readOnly = true, idempotent = true`）的工具会在全部 4 种流式协议（OpenAI Chat Completions / Responses / Anthropic / Gemini）的 `ToolCallEnd` 闭合瞬间提前在虚拟线程起跑并施加写后读（RAW）屏障；包含 `.sequential()` 工具的混合批次采用分段屏障调度，不再整批退化为串行。
+> * `ToolExecutionMode.PARALLEL` 下，本地注册且执行策略允许提前派发（`ExecutionPolicy.eagerEligible` 为真，本地 `.readOnly()` + `idempotent = true` 默认推导为真；远程 MCP 工具默认除外，除非按 §8.2 显式 opt-in 信任）的工具，会在全部 4 种流式协议（OpenAI Chat Completions / Responses / Anthropic / Gemini）的 `ToolCallEnd` 闭合瞬间经配置的执行器（默认虚拟线程）提前起跑并施加写后读（RAW）屏障；包含 `.sequential()` 工具的混合批次采用分段屏障调度，不再整批退化为串行。
 > * `ToolSearch` 内置零依赖驼峰/蛇形分词 + CJK 二元 Bigram 与 BM25 IDF 打分，并支持通过 `ToolSearch.Builder.retriever(...)` 插拔自定义检索器。
 > * `Schema.validateToolArguments` 校验前自动执行无损标量强转（`"42"` → `42L`、`"3.5"` → `3.5`、`"true"` → `true`），未知工具调用按编辑距离自动提示最接近工具名（`Did you mean: "..."?`）。
+> * `grep` 与 `Schema` 的 pattern 校验统一经 `BoundedRegex` 执行：pattern 长度上限 2,048 字符、逐行 250ms deadline，灾难性回溯会快速失败（工具错误/校验超时）而非钉住线程；任何来自不可信输入的正则都应做同样处理。
 > * 默认 `thinkingLevel` 为 `null`（遵循模型自身默认行为）；显式调用 `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` 才会覆盖下发。
 
 ---
@@ -350,7 +355,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 ### 6.1 四阶段栈式拦截器（`AgentInterceptor` 与 `Interceptors`）
 
-执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，`AgentInterceptor` 保持纯粹的四阶段 SPI 与函数式适配器，所有开箱即用的生产运行时中间件统一收口在 `Interceptors` 中：
+执行流按 `interceptRun → interceptTurn → interceptModel → interceptTool` 严格栈式嵌套，`AgentInterceptor` 保持纯粹的四阶段 SPI 与函数式适配器，所有开箱即用的生产运行时中间件统一收口在 `Interceptors` 中。每个拦截器通过 `stages()` 声明参与的阶段（默认保守声明全四阶段）；`aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` 工厂则只声明各自对应的单一阶段。自定义拦截器只有显式覆写 `stages()` 且不包含 `TOOL` 阶段时，流式提前派发（eager）才保持启用。
 
 ```java
 // 1) 动静上下文物理隔离：仅在当次模型调用尾部挂载易变状态，不改 systemPrompt（保 KV-Cache）且不写入历史
@@ -386,7 +391,7 @@ Agent agent = Agent.builder(fastModel)
 
 ### 6.2 人机协同审批（`Approval` + `SignalBus`）
 
-`Approval` 本身就是一个 `AgentInterceptor`，既可全局注册到 `Agent.Builder`，也可通过 `.withInterceptor(approval)` 挂载到单次请求：
+`Approval` 本身就是一个 `AgentInterceptor`，既可全局注册到 `Agent.Builder`，也可通过 `.interceptor(approval)` 挂载到单次请求：
 
 ```java
 SignalBus bus = new SignalBus();
@@ -503,18 +508,17 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 
 ---
 
-## 8. Workspace 沙箱工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)
+## 8. Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)
 
 ### 8.1 `Workspace` 插件
 
-`Workspace` 实现了 `AgentPlugin`，一次性将沙箱工具集、资源发现与会话存储组合到 `Agent`：
+`Workspace` 实现了 `AgentPlugin`，一次性将路径受限工作区文件工具（默认 `READ_ONLY`）、资源发现与会话存储组合到 `Agent`：
 
 ```java
-Workspace ws = Workspace.of(Path.of("./repo"))
-        .readOnly()                       // ALL / READ_ONLY / NONE
-        .confine(true)                    // 默认 true：禁止路径穿越与链式/悬空符号链接越狱
-        .loadResources(true)              // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .pi/skills、.agents/skills 下的 SKILL.md
-        .sessionsDirectory(Path.of("./sessions"));
+Workspace ws = Workspace.of(Path.of("./repo")) // 默认 READ_ONLY；如需 write/edit/bash 请显式调用 .allTools()
+        .withConfine(true)                     // 默认 true：仅对文件工具生效，禁止路径穿越与链式/悬空符号链接越狱
+        .withLoadResources(true)               // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .ji/skills、.agents/skills 下的 SKILL.md
+        .withSessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)
         .plugin(ws)
@@ -528,8 +532,8 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 ```
 
 `StandardTools` 工具清单：
-* **只读工具（`READ_ONLY`）**：`read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
-* **读写与命令工具（`ALL` 额外包含）**：`write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff）、`bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀）。
+* **只读工具（`READ_ONLY`，默认）**：路径受限的 `read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
+* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及 `bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.bashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**非 OS 级沙箱**，不可信场景请配合 `Approval` 或容器/OS 隔离使用）。
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
@@ -540,8 +544,8 @@ try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
                 McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
                         .stateless()) // 可选：直连无状态 MCP 2026-07-28（默认 AUTO 自动协商）
-        .prefixToolNames(true)
-        .maxOutputChars(20_000)) {
+        .withPrefixToolNames(true)
+        .withMaxOutputChars(20_000)) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -549,6 +553,8 @@ try (McpPlugin mcp = McpPlugin.connect(
     System.out.println(agent.run("列出远程 MCP 提供的工具并执行检查").text());
 }
 ```
+
+MCP 服务端上报的 `ToolAnnotations` 属于不可信提示：默认所有发现的 MCP 工具都获得 `AgentTool.ExecutionPolicy.CONSERVATIVE`，远程自称的 `readOnly`/`idempotent` 不会单独触发提前派发、结果缓存或守卫豁免。仅对完全可信的服务端才通过 `McpPlugin.withTrustAnnotations(true)`（Spring 属性 `ji.mcp.trust-annotations: true`）按上报注解推导执行策略，或用 `McpPlugin.withExecutionPolicy(...)` 做逐工具精细控制。
 
 ### 8.3 Agent Client Protocol（ACP v1）服务端 (`ji-acp`)
 
@@ -578,14 +584,14 @@ AcpServer.builder(sessionManager)
 引入可选模块 `io.github.bubbletea007:ji-eval`（除 `ji-agent-core` 外零新增运行时依赖，不绑定任何测试框架），即可在单元测试与 CI 中运行确定性回放与多维度评估门禁：
 
 * **`MockChatModel`**：线程安全的可编排 `ChatModel`（`enqueueText`、`enqueueThinking`、`enqueueToolCall`、`enqueueStructured`、`enqueueError`、`onRequest`），自动记录全部请求（`requests()`、`callCount()`、`lastRequest()`）。
-* **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），冻结模型响应，支持按请求 SHA-256 指纹匹配（`MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`MatchMode.SEQUENTIAL`）。
+* **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），冻结模型响应，支持按请求 SHA-256 指纹匹配（`Vcr.MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`Vcr.MatchMode.SEQUENTIAL`）。
 * **`RecordingTools`**：与 `RecordingChatModel` 镜像对称的工具级 VCR 拦截器（`record`、`replay`、`auto`、`.onlyTools(...)`、`.excludeTools(...)`），冻结外部工具 I/O，用同一份生产快照离线回归新 Prompt、新模型或新压缩策略。
 * **`Grader`**：可组合 `@FunctionalInterface`，内置输出检查（`contains`、`matches`、`exactMatch`）、工具轨迹检查（`calledTool`、`notCalledTool`、`calledToolsInOrder`、`toolArgumentsMatch`、`noToolErrors`）、预算检查（`withinTurns`、`withinTokens`、`withinDuration`）以及结构化大模型裁判（`llmJudge(judgeModel, rubric, passThreshold)`）。
 * **`Eval`**：基于虚拟线程的并发数据集执行器（支持 `.target(AgentRunner)` 或自定义 `.task(Function<Eval.Case, AgentResponse>)`），生成带可读 `summary()`（含 `cacheHit%`）与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
 
 ```java
 Eval.Report report = Eval.suite("support-eval")
-        .target(Handoff.from(triage))
+        .target(triage)
         .grader(Grader.noToolErrors())
         .grader(Grader.withinTurns(5))
         .grader(Grader.llmJudge(judgeModel, "回答准确且礼貌"))
@@ -614,13 +620,18 @@ ji:
       api-key: ${DEEPSEEK_API_KEY}
       model: deepseek-v4-pro               # 必填
       api-mode: chat-completions           # 可选：responses（OpenAI 官方端点默认） | chat-completions（兼容端点默认）
+      headers:                             # 可选：附加到每次请求的静态 HTTP 请求头
+        x-tenant: acme
       extra-body:
         thinking:
           type: enabled
       reasoning: true
       default-max-tokens: 8192
       context-window: 1000000
-      timeout: 60s
+      ttfb-timeout: 60s                  # 可选；响应头超时（默认 60s）
+      idle-timeout: 120s                 # 可选；SSE 块间空闲超时（默认 2m）
+      # total-timeout: 10m               # 可选；端到端总预算（不设则不限）
+      max-sse-frame-bytes: 4194304       # 可选；SSE 帧/行上限（默认 4 MiB，最小 1024）
       http-proxy: ""                       # 可选 HTTP 代理，如 http://127.0.0.1:7890
       max-retries: 2                       # 最大重试次数（0 表示不重试）
       primary: true                        # 多模型时标记主模型
@@ -638,6 +649,7 @@ ji:
     # thinking-level: medium               # 可选：off | minimal | low | medium | high | xhigh | max（不配则保持模型默认）
     tool-execution-mode: parallel          # parallel（默认） | sequential
     max-turns: 50                          # 默认 50（0 表示不限）
+    max-handoffs: 10                       # 默认 10（0 表示不限）
     run-timeout: 120s
     max-total-tokens: 0                    # 默认 0（0 表示不限）
     max-tokens: 4096
@@ -648,24 +660,33 @@ ji:
     tools: read-only                       # none（默认） | read-only | all
     confine: true                          # 默认 true
     load-resources: true                   # 默认 true
+    bash-env-allowlist: []                 # 可选；免于 bash 环境清洗的变量名白名单
+    inherit-full-bash-env: false           # 可选；true 则 bash 继承父进程全量环境（不推荐）
   session:
     dir: ./sessions                        # 配置后自动装配 JsonlSessionStore；未配但有 Workspace 时复用 <workspace>/.ji/sessions
+    fsync: false                           # 可选；每次 JSONL 追加后 fsync（默认 false）
     cwd: ./workspace                       # 写入 SessionHeader.cwd，默认回退到 ji.workspace.path
     compaction:
       enabled: true                        # 自动装配 Compactor 无损压缩拦截器
       model: reasoner                      # 可选：指定摘要模型（默认复用主模型）
       reserve-tokens: 16384
       keep-recent-tokens: 20000
+      # context-window: 128000             # 可选；摘要模型上下文窗口覆盖值
   mcp:
     prefix-tool-names: true                # 可选：多服务时默认 true
     max-output-chars: 20000
+    trust-annotations: false               # 可选；仅对完全可信的 MCP 服务端开启
     servers:
       docs:
+        transport: http                    # 可选；也可由 url/command 自动推断
         url: https://mcp.example.com/mcp   # 自动推断 HTTP 传输
+        headers: {}                        # 可选静态 HTTP 请求头
+        timeout: 30s                       # 可选；请求超时（默认 30s）
         protocol: stateless                # auto（默认） | session | stateless
       git:
         command: mcp-git                   # 自动推断 STDIO 传输
         args: ["--stdio"]
+        env: {}                            # 可选；STDIO 服务端环境变量
 ```
 
 ### 9.2 自动装配与扩展点说明
@@ -674,7 +695,8 @@ ji:
 2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时自动注册的 `Compactor`）、`AgentPlugin`（含自动创建的 `Workspace` 与配置 `ji.mcp.servers.*` 时自动连接的 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
    * **避免循环依赖**：如果一个声明了 `@Tool` 的 Spring Bean 同时需要注入 `Agent`，请对该依赖添加 `@Lazy Agent`，或关闭 `ji.agent.scan-tool-beans=false` 改为显式注册 `@Bean AgentTool<?>`。
 3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionInterceptor` 与 `SessionEvent.Listener` Bean。
-4. **条件退让**：未引入可选依赖 `ji-agent` 或 MCP SDK 时，Starter 自动跳过 `Workspace`、`JsonlSessionStore` 与 `McpPlugin`，仅装配核心 `ChatModel` / `Agent` / `Compactor` / `ModelRegistry`。
+4. **条件装配**：`ji-agent` 现为 Starter 的直接依赖，`Workspace` Bean 仅由 `ji.workspace.path` 触发。MCP 分两种情形：未配置任何 `ji.mcp.servers.*` 时跳过装配；**已配置 servers 但缺 MCP SDK 依赖时，启动期直接 fail-fast 并给出明确错误**，不再静默跳过。
+5. **运行环境说明**：`ji-spring-boot-starter` 当前面向标准 JVM 运行时（Java 21+ 虚拟线程），暂未内置 GraalVM Native Image / Spring AOT 反射提示。
 
 ---
 
@@ -698,7 +720,69 @@ ji:
 
 ### 10.2 ArchUnit 强制架构守卫
 
-可通过 `./mvnw clean verify` 运行全部测试与 10 条 ArchUnit 架构规则（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
+可通过 `./mvnw clean verify` 运行全部测试与 11 条 ArchUnit 架构测试（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
 * `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、`ji.acp`、`ji.eval`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji.agent`、`ji.mcp`、`ji.acp`、`ji.eval`）彼此严格独立。
 * 全 SDK 公共 API（含方法参数、返回值、字段及递归泛型参数）禁止暴露 `tools.jackson.*` 或 `io.modelcontextprotocol.*`。
 * 禁止存在 `internal` 包，禁止包间循环依赖，禁止生产代码直接调用 `System.out` / `System.err`。
+
+---
+
+## 11. 生产可观测性与多租户安全实践
+
+`ji-agent-core` 刻意保持零可观测性/日志框架依赖。生产应用只需在接入层通过 `AgentInterceptor` 与不可变 `Agent` / `Workspace` 组合，即可无侵入接入链路追踪、指标上报与多租户隔离。
+
+### 11.1 可观测性接入（OpenTelemetry / Micrometer 桥接）
+
+通过单个 `@Bean AgentInterceptor`（或 `Agent.builder().interceptor(...)`）同时包裹 `interceptRun`、`interceptModel` 与 `interceptTool`，即可将 `AgentResponse.Metrics` 与各阶段耗时无缝桥接到 OpenTelemetry 或 Micrometer：
+
+```java
+AgentInterceptor telemetry = new AgentInterceptor() {
+    @Override
+    public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+        // 在整个 Run 外层开启 OpenTelemetry Span 或 Micrometer Observation
+        AgentResponse res = next.proceed(call);
+        AgentResponse.Metrics m = res.metrics();
+        // 直接上报内核采集的零额外依赖指标：
+        //   首字延迟 TTFT：  m.firstTokenMs()
+        //   模型累计耗时：   m.modelDurationMs()
+        //   工具累计耗时：   m.toolDurationMs()
+        //   工具调用与命中： m.toolCalls()、m.toolErrors()、m.eagerToolHits()
+        //   Token 与缓存：   res.usage().input()、res.usage().output()、res.cacheHitRate()
+        //   结束原因：       res.stopReason()
+        return res;
+    }
+
+    @Override
+    public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
+        // Span 属性建议：call.sessionId()、call.turn()、call.model().info().id()
+        return next.proceed(call);
+    }
+
+    @Override
+    public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+        // Span 属性建议：call.toolCall().name()、call.toolCall().id()、call.parentToolCallId()
+        return next.proceed(call);
+    }
+};
+```
+
+如需采集底层 HTTP 传输指标（状态码、重试次数、厂商 `request-id` 响应头），可在 `ChatModel` 构建器或 Spring 容器中注册 `HttpInterceptor`。
+
+### 11.2 多租户与安全检查清单
+
+1. **共享不可变 `Agent`，按请求隔离可变态**：`Agent` 不可变且线程安全，适合作为单例复用；租户专属工具、拦截器、`ChatOptions` 或 `CancellationToken` 应通过每次调用的 `agent.stream(...).tools(...).interceptor(...).cancellation(...)`（或独立的 `AgentSession`）注入。
+2. **租户工作区目录隔离**：使用 `Workspace tenantWs = baseWorkspace.resolve(tenantId)` 派生租户子工作区（会自动校验 `tenantId` 防止路径穿越，并隔离工作区文件与 `.ji/sessions`），同时保持默认 `confine = true`，阻止软链接与 `..` 逃逸出租户目录。
+3. **最小权限工具与 `bash` 隔离**：生产环境默认使用 `Workspace.of(root)`（`ToolsMode.READ_ONLY`）。显式开启 `ToolsMode.ALL` 时务必注意：`bash` 工具在宿主机进程内执行（敏感环境变量默认已剥离，见 §8.1），但**不提供操作系统级沙箱**——应配合 `Approval` / `AgentInterceptor.guardTool(...)` 进行人工审批或命令拦截，并在容器 / microVM / 独立低权限 Worker 中运行。
+4. **切勿跨租户共享可变缓存**：`Interceptors.cacheReadOnlyTools(...)` 会在内存中缓存只读工具返回结果，必须按租户或按 `AgentSession` 隔离实例，切勿注册为跨租户全局单例。
+5. **配置硬预算护栏**：在 `Agent.builder()` 或 `application.yml` 的 `ji.agent.*` 中显式设定 `maxTurns`、`runTimeout`、`maxTotalTokens` 与 `maxHandoffs`，确保异常死循环或恶意输入按预期以 `JiException.Code.BUDGET_EXCEEDED` 或 `TIMEOUT` 终止。
+6. **凭据与日志脱敏**：在自定义 `HttpInterceptor` 或 `AgentEvent.Listener` 中切勿打印原始 API Key 或租户鉴权头；租户链路追踪头建议通过 `HttpInterceptor` 或模型级静态 `headers` 透传。
+
+### 11.3 已知边界与限制（0.3.0）
+
+* **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。
+* **MCP 能力范围**：`McpPlugin` 目前聚焦于 MCP **Tools**（`listTools`/`callTool`、annotations、分页及无状态 `2026-07-28` 回退），暂未集成 MCP resources、prompts、roots、sampling、elicitation。
+* **ACP 能力范围**：`AcpServer` 支持 ACP v1 核心会话/流式/审批/配置/计划/Diff/客户端文件读写流程；`session/list` 暂不支持游标分页，且未实现服务端主动调用客户端 terminal API。
+* **`@Tool` 扫描边界**：仅扫描 `public` 方法（兼容 JDK / CGLIB 代理后的公开接口/父类方法），且带参方法需开启 `-parameters` 编译参数。如需零反射注册，请使用 `AgentTool.of(name, desc, Schema, decoder, handler)` 或 `AgentTool.ofMap(...)`。
+* **`Schema` 本地校验子集**：仅本地校验 strict-first LLM 子集（`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`anyOf`、`pattern`、`minimum`/`maximum`）。通过 `Schema.fromMap(...)` 传入的 `oneOf`/`allOf`/`$ref`/`minLength`/`format` 等完整 Draft 2020-12 关键字会原样透传（同时 `strictCompatible()` 返回 `false`），但不会在本地校验。
+* **`AgentSession` 生命周期**：`Agent` 不可变且线程安全，可全局单例共享；`AgentSession` 面向单所有权会话使用，`close()` 会优雅中止并阻塞等待在途 run 退出（自定义工具应尊重 `ctx.cancellation()`）。
+* **Spring Boot Starter 范围**：不内置 GraalVM Native/AOT hints 与 Micrometer/Observation 自动装配（可按 11.1 节的 `AgentInterceptor` 桥接模板接入）。

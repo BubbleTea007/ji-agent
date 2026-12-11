@@ -21,8 +21,7 @@ public final class CompatibleProviderExample {
     private CompatibleProviderExample() {}
 
     public static void main(String[] args) {
-        ChatModel model = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
-                .provider("deepseek")
+        ChatModel model = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
                 .apiKey(System.getenv("DEEPSEEK_API_KEY"))
                 .reasoning(true)
                 .extraBody("thinking", Map.of("type", "enabled"))

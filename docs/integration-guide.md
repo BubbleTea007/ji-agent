@@ -15,9 +15,10 @@
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
 7. [Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-tree--compaction-agentsession--jisession)
-8. [Sandboxed Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)](#8-sandboxed-workspace-tools-mcp-acp--eval-ji-agent-ji-acp-ji-eval)
+8. [Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)](#8-workspace-tools-mcp-acp--eval-ji-agent-ji-acp-ji-eval)
 9. [Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)](#9-spring-boot-4-auto-configuration-ji-spring-boot-starter)
 10. [Error Codes (`JiException`) & Enforced Architecture Boundaries](#10-error-codes-jiexception--enforced-architecture-boundaries)
+11. [Production Observability & Multi-Tenant Security](#11-production-observability--multi-tenant-security)
 
 ---
 
@@ -28,21 +29,21 @@
 
 | Use Case | Module(s) to Add |
 |---|---|
-| Pure in-memory / server-side agent with zero file or process I/O | `ji-agent-core` |
-| Sandboxed workspace tools (`read`/`write`/`edit`/`ls`/`find`/`grep`/`bash`), `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
+| Pure in-memory / server-side agent with zero file or process I/O (including `Interceptors` & `ToolSearch`) | `ji-agent-core` |
+| Path-confined workspace file tools (`read`/`write`/`edit`/`ls`/`find`/`grep`) + opt-in non-OS-sandboxed `bash`, `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
 | Connecting to MCP servers | `ji-agent` + `io.modelcontextprotocol.sdk:mcp` (marked `<optional>true</optional>` in `ji-agent`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
 | Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |
-| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (optionally add `ji-agent` for `Workspace`, `JsonlSessionStore`, and declarative `McpPlugin`) |
+| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (brings `ji-agent` transitively with `ji.workspace.tools=NONE` by default; add `io.modelcontextprotocol.sdk:mcp` explicitly only for declarative `McpPlugin`) |
 
 Strict cycle-free package layering (enforced by ArchUnit):
-* `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
-* `ji.core`: immutable `Agent`, `AgentSession`, `Handoff`, `ToolSearch`, `AgentTool`, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`.
+* `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Chain`, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
+* `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff`), `RunContext`, `AgentTool`, `ToolSearch`, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`.
 * `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionInterceptor`, `Compactor`.
 * `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
-* `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
-* `ji.spring`: Spring Boot 4 auto-configuration and `@ConfigurationProperties`.
+* `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
+* `ji.spring`: Spring Boot 4 auto-configuration, `AgentBuilderCustomizer`, `SessionManagerBuilderCustomizer`, and `@ConfigurationProperties`.
 
 ---
 
@@ -130,12 +131,11 @@ ChatModel gemini = Models.gemini("gemini-4-neon").build();
 
 // 5) OpenAI-compatible vendors (Chat Completions by default; automatically replays reasoning_content when streamed;
 //    pass vendor-specific top-level fields via extraBody, or dynamic per-request transforms via HttpInterceptor)
-ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-v4-pro")
-        .provider("deepseek")
+ChatModel deepseek = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
         .extraBody("thinking", Map.of("type", "enabled"))
-        .timeout(Duration.ofSeconds(60))
+        .timeouts(Timeouts.defaults().withTtfb(Duration.ofSeconds(30)).withIdle(Duration.ofSeconds(60)))
         .build();
 ```
 
@@ -146,7 +146,7 @@ ChatModel deepseek = Models.compatible("https://api.deepseek.com/v1", "deepseek-
 `HttpInterceptor` wraps the entire HTTP + SSE call stack. Auth header validation runs *after* interceptors execute, allowing dynamic token headers or custom request-body fields:
 
 ```java
-ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model")
+ChatModel model = Models.compatible("corp-gateway", "https://gateway.example.com/v1", "my-model")
         .interceptor(HttpInterceptor.beforeRequest(call -> call
                 .withHeader("Authorization", "Bearer " + fetchDynamicToken())
                 .withBody("trace_id", call.request().sessionId())
@@ -160,14 +160,14 @@ ChatModel model = Models.compatible("https://gateway.example.com/v1", "my-model"
 Retries and fallbacks only trigger before any `AssistantEvent` delta has been emitted to the caller:
 
 ```java
-// Up to 3 total attempts (initial + 2 retries), honoring Retry-After (seconds or HTTP-date)
+// Up to 2 stream-safe retries with exponential backoff (honoring capped Retry-After), plus ordered fallback chain
 ChatModel resilient = primary
-        .withRetry(3)
-        .withFallback(backup);
+        .withRetry(RetryPolicy.of(2))
+        .withFallback(backupA, backupB);
 
 // Dynamic per-request routing
-ChatModel router = ChatModel.routed(primary.info(), req ->
-        req.context().messages().size() > 10 ? strongModel : fastModel);
+ChatModel router = ChatModel.dynamic(primary.info(), req ->
+        req.prompt().messages().size() > 10 ? strongModel : fastModel);
 
 // Lookup registry keyed by canonical provider/modelId (used by SessionManager to restore model state)
 ModelRegistry registry = ModelRegistry.of(primary, backup, fastModel);
@@ -226,6 +226,7 @@ AgentTool<CalcInput> addTool = AgentTool.of(
 ```
 
 * **Annotations (`AgentTool.Annotations`)**: `.readOnly()`, `.destructive()`, `.withMetadata(...)`, consumed by `Approval` policies.
+* **Execution policy (`AgentTool.ExecutionPolicy`)**: local trust policy (`eagerEligible`, `cacheable`, `parallelGuardExempt`) deliberately decoupled from the untrusted `Annotations` hints. Local tools derive it from annotations by default (so `.readOnly()` also enables eager dispatch and caching); override explicitly with `.withExecutionPolicy(...)`. Remote MCP tools always start from `ExecutionPolicy.CONSERVATIVE` unless trust is opted into (see §8.2).
 * **Exposure (`AgentTool.Exposure`)**:
   * `DIRECT` (default): declared to the model and callable via nested `ctx.callTool(name, args)`.
   * `MODEL_ONLY`: declared to the model, blocked from nested `ctx.callTool(...)`.
@@ -254,11 +255,12 @@ Agent billing = Agent.builder(strongModel).systemPrompt("Billing specialist").bu
 Agent triage = Agent.builder(fastModel)
         .systemPrompt("Route billing requests to the billing specialist.")
         .tool(Handoff.to("transfer_to_billing", "Transfer control to billing specialist", billing))
+        .maxHandoffs(5)
         .build();
 
-try (Handoff.Session session = Handoff.from(triage).maxHandoffs(5).newSession()) {
+try (AgentSession session = triage.newSession()) {
     session.run("My invoice #42 was charged twice"); // triage hands off -> billing responds
-    // session.currentAgent() is now billing; subsequent turns route directly to billing
+    // session.agent() is now billing; subsequent turns route directly to billing
     session.run("Here is my receipt.");
 }
 ```
@@ -304,21 +306,23 @@ AgentResponse response = agent.stream("Analyze the architecture")
         .onThinking(chunk -> System.out.print("[thinking] " + chunk))
         .onToolCall(tc -> System.out.println("\n[call] " + tc.name()))
         .onToolResult((tc, result) -> System.out.println("[done] " + tc.name() + " err=" + result.isError()))
-        .withCancellation(cancel)
-        .withOptions(ChatOptions.builder().temperature(0.2).build())
-        .withTools(extraOneShotTool)
-        .withInterceptor(extraOneShotInterceptor)
+        .cancellation(cancel)
+        .options(ChatOptions.builder().temperature(0.2).build())
+        .tools(extraOneShotTool)
+        .interceptor(extraOneShotInterceptor)
         .complete();
 
 // Runs on a virtual thread; future.cancel(true) cancels the linked CancellationToken
 CompletableFuture<AgentResponse> future = agent.stream("Background task").completeAsync();
 ```
 
+> **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel/eager tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
+
 ### 5.2 Guardrails, Eager Dispatch, ToolSearch & Kernel Metrics
 
 ```java
 Agent agent = Agent.builder(model)
-        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // default; readOnly()+idempotent tools dispatch eagerly during streaming
+        .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL) // default; locally-trusted readOnly()+idempotent tools (ExecutionPolicy.eagerEligible) dispatch eagerly during streaming
         .plugin(ToolSearch.of(manyMcpTools))                 // mounts catalog as DEFERRED + fixed search_tools/invoke_tool (KV-cache stable)
         .maxTurns(20)                                        // 0 = unlimited
         .runTimeout(Duration.ofSeconds(60))                  // per-run wall-clock timeout
@@ -340,9 +344,10 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 > **Runtime performance & accuracy guarantees**:
 > * `JsonCodec` enforces deterministic sorted map keys across all outbound provider payloads, `loopGuard` keys, and VCR fingerprints; OpenAI Responses places system instructions as the leading `developer` message for prefix cache hits; `AnthropicProtocol` enables top-level automatic `cache_control` by default (overridable via `extraBody`, e.g. `ttl: "1h"`).
-> * Under `ToolExecutionMode.PARALLEL`, tools annotated `.readOnly()` (`readOnly = true, idempotent = true`) dispatch eagerly on virtual threads as soon as their streaming `ToolCallEnd` seals across all 4 wire protocols (OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini), enforcing a read-after-write barrier; mixed batches with `.sequential()` tools use segmented barrier scheduling instead of degrading the entire batch to sequential.
+> * Under `ToolExecutionMode.PARALLEL`, locally registered tools whose `ExecutionPolicy.eagerEligible` is true (derived by default from `.readOnly()` + `idempotent = true`; remote MCP tools are excluded unless trust is opted into per §8.2) dispatch eagerly via the configured `Executor` (virtual threads by default) as soon as their streaming `ToolCallEnd` seals across all 4 wire protocols (OpenAI Chat Completions, OpenAI Responses, Anthropic, Gemini), enforcing a read-after-write barrier; mixed batches with `.sequential()` tools use segmented barrier scheduling instead of degrading the entire batch to sequential.
 > * `ToolSearch` ranks deferred tools with zero-dependency camelCase/snake_case + CJK bigram tokenization and BM25 IDF scoring (plus an optional pluggable `ToolSearch.Retriever`).
 > * `Schema.validateToolArguments` applies lossless scalar coercion (`"42"` → `42L`, `"3.5"` → `3.5`, `"true"` → `true`) before validation, and unknown tool calls suggest closest visible names via edit distance (`Did you mean: "..."?`).
+> * Model-supplied regexes in `grep` and `Schema` pattern validation run through `BoundedRegex`: pattern length capped at 2,048 chars and a 250 ms per-line deadline, so catastrophic backtracking fails fast (tool error / validation timeout) instead of pinning a thread. Apply the same treatment to any regex built from untrusted input.
 > * By default `thinkingLevel` is `null` (preserving each model's native default). Set `.thinkingLevel(ThinkingLevel.LOW / MEDIUM / HIGH / MAX / OFF)` explicitly to override.
 
 ---
@@ -351,7 +356,7 @@ Agent fastVariant = agent.toBuilder().model(fastModel).removeTool("bash").maxTur
 
 ### 6.1 Four-Stage Stack-Scoped Interceptors (`AgentInterceptor` & `Interceptors`)
 
-Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`. Built-in production middleware is collected in `Interceptors`:
+Execution flows through four symmetric around-interception stages: `interceptRun → interceptTurn → interceptModel → interceptTool`. Built-in production middleware is collected in `Interceptors`. Each interceptor declares its stages via `stages()` (conservative default: all four stages). The `aroundRun`/`aroundTurn`/`aroundModel`/`aroundTool` factories declare exactly their own stage; a custom interceptor that wants eager parallel tool preflight to stay enabled must explicitly declare a `stages()` set that omits `Stage.TOOL`.
 
 ```java
 // 1) Ephemeral dynamic tail context (preserves static systemPrompt KV-cache & does not pollute history)
@@ -387,7 +392,7 @@ Agent agent = Agent.builder(fastModel)
 
 ### 6.2 Human-in-the-Loop Approvals (`Approval` + `SignalBus`)
 
-`Approval` implements `AgentInterceptor` and can be attached globally on `Agent.Builder` or per run via `stream(...).withInterceptor(approval)`:
+`Approval` implements `AgentInterceptor` and can be attached globally on `Agent.Builder` or per run via `stream(...).interceptor(approval)`:
 
 ```java
 SignalBus bus = new SignalBus();
@@ -503,18 +508,17 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 
 ---
 
-## 8. Sandboxed Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)
+## 8. Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)
 
 ### 8.1 `Workspace` Plugin
 
-`Workspace` implements `AgentPlugin`, bundling sandboxed tools, resource discovery, and a shared `JsonlSessionStore`:
+`Workspace` implements `AgentPlugin`, bundling path-confined workspace file tools (defaulting to `READ_ONLY`), resource discovery, and a shared `JsonlSessionStore`:
 
 ```java
-Workspace ws = Workspace.of(Path.of("./repo"))
-        .readOnly()                       // ALL / READ_ONLY / NONE
-        .confine(true)                    // default true: blocks traversal and chained/dangling symlink escapes
-        .loadResources(true)              // discovers AGENTS.md / CLAUDE.md and .pi/skills or .agents/skills SKILL.md
-        .sessionsDirectory(Path.of("./sessions"));
+Workspace ws = Workspace.of(Path.of("./repo")) // defaults to READ_ONLY; use .allTools() to opt into write/edit/bash
+        .withConfine(true)                     // default true: blocks traversal and chained/dangling symlink escapes for file tools
+        .withLoadResources(true)               // discovers AGENTS.md / CLAUDE.md and .ji/skills or .agents/skills SKILL.md
+        .withSessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)
         .plugin(ws)
@@ -528,8 +532,8 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 ```
 
 `StandardTools` summary:
-* **`READ_ONLY`**: `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
-* **`ALL`** (adds write & shell tools): `write`, `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill).
+* **`READ_ONLY`** (default): path-confined `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
+* **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, exempt specific names via `Workspace.bashEnvAllowlist(...)`, restore full inheritance only via `withInheritFullBashEnv(true)` — **not OS-sandboxed**; pair with `Approval` or OS/container isolation when running untrusted commands).
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
@@ -540,8 +544,8 @@ try (McpPlugin mcp = McpPlugin.connect(
                 McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
                 McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
                         .stateless()) // optional: direct stateless MCP 2026-07-28 (default AUTO negotiates)
-        .prefixToolNames(true)
-        .maxOutputChars(20_000)) {
+        .withPrefixToolNames(true)
+        .withMaxOutputChars(20_000)) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -549,6 +553,8 @@ try (McpPlugin mcp = McpPlugin.connect(
     System.out.println(agent.run("Inspect the available MCP tools and run a check").text());
 }
 ```
+
+MCP-reported `ToolAnnotations` are untrusted hints: by default every discovered MCP tool receives `AgentTool.ExecutionPolicy.CONSERVATIVE`, so remote declarations of `readOnly`/`idempotent` never trigger eager pre-execution, result caching, or guard exemptions on their own. Only for fully trusted servers, opt in via `McpPlugin.withTrustAnnotations(true)` (Spring: `ji.mcp.trust-annotations: true`) to derive the execution policy from the reported annotations, or use `McpPlugin.withExecutionPolicy(...)` for per-tool control.
 
 ### 8.3 Agent Client Protocol (ACP v1) Server (`ji-acp`)
 
@@ -578,14 +584,14 @@ See [`AcpStdioExample.java`](../examples/src/main/java/io/github/bubbletea007/ji
 Add the optional `io.github.bubbletea007:ji-eval` module (zero extra runtime dependencies beyond `ji-agent-core`, JUnit-agnostic) for deterministic tests and CI deployment gates:
 
 * **`MockChatModel`**: thread-safe scripted `ChatModel` (`enqueueText`, `enqueueThinking`, `enqueueToolCall`, `enqueueStructured`, `enqueueError`, `onRequest`) with request recording (`requests()`, `callCount()`, `lastRequest()`).
-* **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) freezing LLM replies with `MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `MatchMode.SEQUENTIAL`.
+* **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) freezing LLM replies with `Vcr.MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `Vcr.MatchMode.SEQUENTIAL`.
 * **`RecordingTools`**: symmetric VCR-style `AgentInterceptor` (`record`, `replay`, `auto`, `.onlyTools(...)`, `.excludeTools(...)`) freezing external tool I/O so new prompts, models, or compaction policies can be evaluated offline against identical real-world snapshots.
 * **`Grader`**: composable `@FunctionalInterface` with built-in output graders (`contains`, `matches`, `exactMatch`), tool trajectory graders (`calledTool`, `notCalledTool`, `calledToolsInOrder`, `toolArgumentsMatch`, `noToolErrors`), budget graders (`withinTurns`, `withinTokens`, `withinDuration`), and structured LLM-as-a-Judge (`llmJudge(judgeModel, rubric, passThreshold)`).
 * **`Eval`**: concurrent virtual-thread dataset runner (`.target(AgentRunner)` or custom `.task(Function<Eval.Case, AgentResponse>)`) producing `Eval.Report` with ASCII `summary()` (including `cacheHit%`) and `assertPassRate(double)` / `assertAllPassed()`.
 
 ```java
 Eval.Report report = Eval.suite("support-eval")
-        .target(Handoff.from(triage))
+        .target(triage)
         .grader(Grader.noToolErrors())
         .grader(Grader.withinTurns(5))
         .grader(Grader.llmJudge(judgeModel, "Accurate and polite"))
@@ -614,13 +620,18 @@ ji:
       api-key: ${DEEPSEEK_API_KEY}
       model: deepseek-v4-pro               # required
       api-mode: chat-completions           # optional: responses (default on official OpenAI) | chat-completions (default on compatible hosts)
+      headers:                             # optional static HTTP headers sent with every request
+        x-tenant: acme
       extra-body:
         thinking:
           type: enabled
       reasoning: true
       default-max-tokens: 8192
       context-window: 1000000
-      timeout: 60s
+      ttfb-timeout: 60s                  # optional; response-headers timeout (default 60s)
+      idle-timeout: 120s                 # optional; SSE inter-chunk idle gap (default 2m)
+      # total-timeout: 10m               # optional; end-to-end budget (unset = no total cap)
+      max-sse-frame-bytes: 4194304       # optional; SSE frame/line cap (default 4 MiB, min 1024)
       http-proxy: ""                       # optional HTTP proxy, e.g. http://127.0.0.1:7890
       max-retries: 2                       # max retry attempts (0 disables retries)
       primary: true                        # marks this ChatModel bean @Primary
@@ -638,6 +649,7 @@ ji:
     # thinking-level: medium               # optional: off | minimal | low | medium | high | xhigh | max (unset = model default)
     tool-execution-mode: parallel          # parallel (default) | sequential
     max-turns: 50                          # default 50 (0 = unlimited)
+    max-handoffs: 10                       # default 10 (0 = unlimited)
     run-timeout: 120s
     max-total-tokens: 0                    # default 0 (0 = unlimited)
     max-tokens: 4096
@@ -648,24 +660,33 @@ ji:
     tools: read-only                       # none (default) | read-only | all
     confine: true                          # default true
     load-resources: true                   # default true
+    bash-env-allowlist: []                 # optional; env var names exempt from bash scrubbing
+    inherit-full-bash-env: false           # optional; true restores full parent env for bash (not recommended)
   session:
     dir: ./sessions                        # auto-configures JsonlSessionStore; otherwise reuses <workspace>/.ji/sessions
+    fsync: false                           # optional; fsync after each JSONL append (default false)
     cwd: ./workspace                       # recorded in SessionHeader.cwd; defaults to ji.workspace.path
     compaction:
       enabled: true                        # auto-configures Compactor interceptor bean
       model: reasoner                      # optional summarizer model (defaults to primary model)
       reserve-tokens: 16384
       keep-recent-tokens: 20000
+      # context-window: 128000             # optional; summarizer context-window override
   mcp:
     prefix-tool-names: true                # optional; defaults to true when multiple servers are configured
     max-output-chars: 20000
+    trust-annotations: false               # optional; only enable for fully trusted MCP servers
     servers:
       docs:
+        transport: http                    # optional; auto-inferred from url/command
         url: https://mcp.example.com/mcp   # auto-infers HTTP transport
+        headers: {}                        # optional static HTTP headers
+        timeout: 30s                       # optional; request timeout (default 30s)
         protocol: stateless                # auto (default) | session | stateless
       git:
         command: mcp-git                   # auto-infers STDIO transport
         args: ["--stdio"]
+        env: {}                            # optional; environment variables for the stdio server
 ```
 
 ### 9.2 Auto-Wiring & Extension Points
@@ -674,7 +695,8 @@ ji:
 2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true`), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
    * **Avoiding circular dependencies**: if a `@Tool`-annotated Spring bean injects `Agent`, mark the injection `@Lazy Agent`, or set `ji.agent.scan-tool-beans=false` and register explicit `@Bean AgentTool<?>` beans.
 3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionInterceptor` and `SessionEvent.Listener` beans.
-4. **Clean back-off**: when the optional `ji-agent` module or MCP SDK is absent from the classpath, `Workspace`, `JsonlSessionStore`, and `McpPlugin` auto-configurations back off cleanly while `ChatModel`, `Agent`, `Compactor`, and `ModelRegistry` continue working.
+4. **Conditional activation**: since `ji-agent` is now a direct starter dependency, the `Workspace` bean activates solely on `ji.workspace.path`. For MCP: when no `ji.mcp.servers.*` are configured the plugin backs off; when servers **are** configured but the MCP SDK is absent, startup **fails fast** with an actionable error instead of silently skipping the plugin.
+5. **JVM target**: `ji-spring-boot-starter` currently targets standard JVM runtimes (Java 21+ with Virtual Threads) and does not yet ship GraalVM Native Image / Spring AOT runtime hints.
 
 ---
 
@@ -698,7 +720,69 @@ ji:
 
 ### 10.2 ArchUnit Guardrails
 
-Run `./mvnw clean verify` to execute all tests and 10 ArchUnit rules ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
+Run `./mvnw clean verify` to execute all tests and 11 ArchUnit tests ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
 * `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, `ji.acp`, `ji.eval`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional add-ons (`ji.agent`, `ji.mcp`, `ji.acp`, `ji.eval`) are strictly mutually independent.
 * Public API signatures across all modules (including recursive generic type arguments) never expose `tools.jackson.*` or `io.modelcontextprotocol.*`.
 * Zero `internal` packages, zero package cycles, and zero direct `System.out` / `System.err` calls in SDK production code.
+
+---
+
+## 11. Production Observability & Multi-Tenant Security
+
+`ji-agent-core` deliberately keeps zero telemetry or logging framework dependencies. Production services wire tracing, metrics, and tenant isolation at the application edge via `AgentInterceptor` and immutable `Agent` / `Workspace` composition.
+
+### 11.1 Observability (OpenTelemetry / Micrometer Bridge)
+
+Wrap `interceptRun`, `interceptModel`, and `interceptTool` in a single `@Bean AgentInterceptor` (or register it on `Agent.builder().interceptor(...)`) to emit GenAI spans, latency timers, and token counters directly from `AgentResponse.Metrics`:
+
+```java
+AgentInterceptor telemetry = new AgentInterceptor() {
+    @Override
+    public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+        // Start an OpenTelemetry span or Micrometer Observation around the full run
+        AgentResponse res = next.proceed(call);
+        AgentResponse.Metrics m = res.metrics();
+        // Export zero-overhead kernel metrics to Micrometer / OpenTelemetry:
+        //   ttft:           m.firstTokenMs()
+        //   modelDuration:  m.modelDurationMs()
+        //   toolDuration:   m.toolDurationMs()
+        //   toolCalls/Err:  m.toolCalls(), m.toolErrors(), m.eagerToolHits()
+        //   tokens/cache:   res.usage().input(), res.usage().output(), res.cacheHitRate()
+        //   stopReason:     res.stopReason()
+        return res;
+    }
+
+    @Override
+    public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
+        // Span attributes: call.sessionId(), call.turn(), call.model().info().id()
+        return next.proceed(call);
+    }
+
+    @Override
+    public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+        // Span attributes: call.toolCall().name(), call.toolCall().id(), call.parentToolCallId()
+        return next.proceed(call);
+    }
+};
+```
+
+For raw HTTP transport metrics (status codes, retry counts, provider `request-id` headers), attach an `HttpInterceptor` to your `ChatModel` builders (or declare a Spring `@Bean HttpInterceptor`).
+
+### 11.2 Multi-Tenant & Security Checklist
+
+1. **Share immutable `Agent`, isolate per-request state**: `Agent` is immutable and thread-safe—register it as a singleton and pass tenant-scoped tools, interceptors, `ChatOptions`, or `CancellationToken` per call via `agent.stream(...).tools(...).interceptor(...).cancellation(...)` (or via a per-session `AgentSession`).
+2. **Isolate tenant workspaces**: derive per-tenant roots with `Workspace tenantWs = baseWorkspace.resolve(tenantId)` (which validates `tenantId` against path traversal and isolates both workspace files and `.ji/sessions`). Keep `confine = true` (default) so symlinks and `..` cannot escape the tenant root.
+3. **Least-privilege tools & `bash` sandboxing**: keep `Workspace.of(root)` (`ToolsMode.READ_ONLY`) as the default. When opting into `ToolsMode.ALL`, note that `bash` runs in the host process (with sensitive env vars stripped by default — see §8.1) but is **not** an OS sandbox—always gate destructive tools with `Approval` / `AgentInterceptor.guardTool(...)` and run `bash` inside a container, microVM, or dedicated unprivileged worker.
+4. **Never share mutable caches across tenants**: `Interceptors.cacheReadOnlyTools(...)` memoizes read-only tool outputs in memory. Scope cache instances per tenant or per `AgentSession`, never as a global singleton across unrelated tenants.
+5. **Enforce hard budgets**: configure `maxTurns`, `runTimeout`, `maxTotalTokens`, and `maxHandoffs` on `Agent.builder()` (or `ji.agent.*` in `application.yml`) so runaway loops or adversarial prompts terminate predictably with `JiException.Code.BUDGET_EXCEEDED` or `TIMEOUT`.
+6. **Protect secrets and headers**: never log raw API keys or tenant auth tokens in `HttpInterceptor` or `AgentEvent.Listener`; pass per-request tenant correlation headers cleanly via `HttpInterceptor` or per-model static `headers`.
+
+### 11.3 Known Limitations (0.3.0)
+
+* **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput.
+* **MCP scope**: `McpPlugin` exposes MCP **tools** (`listTools`/`callTool`, annotations, pagination, stateless `2026-07-28` fallback). MCP resources, prompts, roots, sampling, and elicitation are not currently integrated.
+* **ACP scope**: `AcpServer` implements ACP v1 core session/prompt/permission/config/plan/diff/fs flows, but `session/list` returns the full filtered list without cursor pagination and does not invoke client-side terminal APIs.
+* **`@Tool` discovery**: Only `public` methods are scanned (including public interface/superclass methods behind JDK/CGLIB proxies), and classes with parameterized `@Tool` methods must be compiled with `-parameters`. For reflection-free registration, use `AgentTool.of(name, desc, Schema, decoder, handler)` or `AgentTool.ofMap(...)`.
+* **`Schema` local validation**: Enforces the strict-first LLM subset (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `anyOf`, `pattern`, `minimum`/`maximum`). Draft 2020-12 keywords such as `oneOf`, `allOf`, `$ref`, `minLength`, and `format` are preserved in `Schema#toMap()` when passed via `Schema.fromMap(...)` (causing `strictCompatible()` to return `false`), but are not locally validated.
+* **`AgentSession` lifecycle**: `Agent` is immutable and thread-safe for singleton sharing; an `AgentSession` is designed for single-owner conversational use, and `AgentSession#close()` performs a graceful blocking abort-and-wait (`awaitDone()`) until an in-flight run exits (tools should honor `ctx.cancellation()`).
+* **Spring Boot starter**: Does not ship GraalVM native/AOT hints or built-in Micrometer/Observation auto-configuration (use the `AgentInterceptor` bridge pattern in Section 11.1).
