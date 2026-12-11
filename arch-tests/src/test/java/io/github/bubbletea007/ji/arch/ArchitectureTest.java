@@ -231,22 +231,67 @@ class ArchitectureTest {
                 .resideOutsideOfPackages("io.github.bubbletea007.ji.ai..", "io.github.bubbletea007.ji.mcp..")
                 .should()
                 .dependOnClassesThat()
-                .resideInAPackage("tools.jackson..")
+                .resideInAnyPackage("tools.jackson..", "com.fasterxml.jackson.annotation..")
                 .check(classes);
     }
 
     @Test
-    void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingGenerics() {
-        List<String> forbiddenPrefixes = List.of("io.modelcontextprotocol.", "tools.jackson.");
+    void reflectionIsConfinedToOptInUserBindingAdapters() {
+        noClasses()
+                .that()
+                .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.ai..",
+                        "io.github.bubbletea007.ji.core..",
+                        "io.github.bubbletea007.ji.session..",
+                        "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.mcp..",
+                        "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.eval..")
+                .and()
+                .haveNameNotMatching(
+                        "io\\.github\\.bubbletea007\\.ji\\.(ai\\.(Schema|TypeToken|JsonCodec)|core\\.AgentTools)(\\$.*)?")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage("java.lang.reflect..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji.agent..")
+                .should()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("io.github.bubbletea007.ji.core.AgentTools")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("io.github.bubbletea007.ji.core.Tool")
+                .check(classes);
+    }
+
+    @Test
+    void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingGenericsAndAnnotations() {
+        List<String> forbiddenPrefixes =
+                List.of("io.modelcontextprotocol.", "tools.jackson.", "com.fasterxml.jackson.");
 
         ArchCondition<JavaClass> haveCleanPublicSignatures =
-                new ArchCondition<>("not expose third-party SDK or Jackson types in public API signatures") {
+                new ArchCondition<>("not expose third-party SDK or Jackson types/annotations in public API") {
                     @Override
                     public void check(JavaClass clazz, ConditionEvents events) {
+                        checkAnnotations(
+                                clazz,
+                                "class " + clazz.getFullName(),
+                                clazz.getAnnotations(),
+                                forbiddenPrefixes,
+                                events);
                         for (JavaMethod method : clazz.getMethods()) {
                             if (!method.getModifiers().contains(JavaModifier.PUBLIC)
                                     || method.getModifiers().contains(JavaModifier.SYNTHETIC)
                                     || method.getModifiers().contains(JavaModifier.BRIDGE)) continue;
+                            checkAnnotations(
+                                    clazz,
+                                    "method " + method.getFullName(),
+                                    method.getAnnotations(),
+                                    forbiddenPrefixes,
+                                    events);
                             checkJavaType(
                                     clazz,
                                     "method " + method.getFullName() + " return type",
@@ -263,10 +308,23 @@ class ArchitectureTest {
                                         events,
                                         new HashSet<>());
                             }
+                            method.getParameters()
+                                    .forEach(p -> checkAnnotations(
+                                            clazz,
+                                            "method " + method.getFullName() + " parameter",
+                                            p.getAnnotations(),
+                                            forbiddenPrefixes,
+                                            events));
                         }
                         for (JavaConstructor ctor : clazz.getConstructors()) {
                             if (!ctor.getModifiers().contains(JavaModifier.PUBLIC)
                                     || ctor.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            checkAnnotations(
+                                    clazz,
+                                    "constructor " + ctor.getFullName(),
+                                    ctor.getAnnotations(),
+                                    forbiddenPrefixes,
+                                    events);
                             for (JavaType param : ctor.getParameterTypes()) {
                                 checkJavaType(
                                         clazz,
@@ -276,10 +334,23 @@ class ArchitectureTest {
                                         events,
                                         new HashSet<>());
                             }
+                            ctor.getParameters()
+                                    .forEach(p -> checkAnnotations(
+                                            clazz,
+                                            "constructor " + ctor.getFullName() + " parameter",
+                                            p.getAnnotations(),
+                                            forbiddenPrefixes,
+                                            events));
                         }
                         for (JavaField field : clazz.getFields()) {
                             if (!field.getModifiers().contains(JavaModifier.PUBLIC)
                                     || field.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            checkAnnotations(
+                                    clazz,
+                                    "field " + field.getFullName(),
+                                    field.getAnnotations(),
+                                    forbiddenPrefixes,
+                                    events);
                             checkJavaType(
                                     clazz,
                                     "field " + field.getFullName(),
@@ -298,6 +369,23 @@ class ArchitectureTest {
                 .arePublic()
                 .should(haveCleanPublicSignatures)
                 .check(classes);
+    }
+
+    private static void checkAnnotations(
+            JavaClass owner,
+            String site,
+            Set<? extends com.tngtech.archunit.core.domain.JavaAnnotation<?>> annotations,
+            List<String> forbiddenPrefixes,
+            ConditionEvents events) {
+        for (var ann : annotations) {
+            String rawName = ann.getRawType().getName();
+            for (String prefix : forbiddenPrefixes) {
+                if (rawName.startsWith(prefix)) {
+                    events.add(
+                            SimpleConditionEvent.violated(owner, site + " exposes forbidden annotation @" + rawName));
+                }
+            }
+        }
     }
 
     private static void checkJavaType(
