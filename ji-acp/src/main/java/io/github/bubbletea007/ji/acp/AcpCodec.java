@@ -10,6 +10,7 @@ import java.util.function.Consumer;
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
@@ -48,19 +49,18 @@ final class AcpCodec {
                 }
                 case "resource" -> {
                     if (m.get("resource") instanceof Map<?, ?> res) {
-                        String uri = str(res.get("uri"));
                         String text = str(res.get("text"));
                         if (text != null) {
-                            String prefix = uri != null ? "[Resource: " + uri + "]\n" : "";
-                            out.add(Content.text(prefix + text));
+                            String uri = str(res.get("uri"));
+                            out.add(Content.text((uri != null ? "[Resource: " + uri + "]\n" : "") + text));
                         }
                     }
                 }
                 case "resource_link" -> {
                     String uri = str(m.get("uri"));
-                    String name = str(m.get("name"));
-                    String desc = str(m.get("description"));
                     if (uri != null) {
+                        String name = str(m.get("name"));
+                        String desc = str(m.get("description"));
                         StringBuilder sb = new StringBuilder("[Resource Link");
                         if (name != null) sb.append(' ').append(name);
                         sb.append(": ").append(uri).append(']');
@@ -68,9 +68,7 @@ final class AcpCodec {
                         out.add(Content.text(sb.toString()));
                     }
                 }
-                default -> {
-                    // Unsupported block types (e.g. audio when not advertised) are ignored gracefully.
-                }
+                default -> {}
             }
         }
         return List.copyOf(out);
@@ -85,14 +83,23 @@ final class AcpCodec {
             if (name == null) continue;
             String type = str(m.get("type"));
             if ("http".equals(type) || "sse".equals(type)) {
-                String url = str(m.get("url"));
-                Map<String, String> headers = decodeNameValuePairs(m.get("headers"));
-                out.add(new AcpClient.McpServerSpec(type, name, null, List.of(), Map.of(), url, headers));
+                out.add(new AcpClient.McpServerSpec(
+                        type,
+                        name,
+                        null,
+                        List.of(),
+                        Map.of(),
+                        str(m.get("url")),
+                        decodeNameValuePairs(m.get("headers"))));
             } else {
-                String command = str(m.get("command"));
-                List<String> args = decodeStringList(m.get("args"));
-                Map<String, String> env = decodeNameValuePairs(m.get("env"));
-                out.add(new AcpClient.McpServerSpec("stdio", name, command, args, env, null, Map.of()));
+                out.add(new AcpClient.McpServerSpec(
+                        "stdio",
+                        name,
+                        str(m.get("command")),
+                        decodeStringList(m.get("args")),
+                        decodeNameValuePairs(m.get("env")),
+                        null,
+                        Map.of()));
             }
         }
         return List.copyOf(out);
@@ -100,14 +107,9 @@ final class AcpCodec {
 
     static AcpClient.Capabilities decodeClientCapabilities(Map<String, Object> raw) {
         if (raw == null || raw.isEmpty()) return AcpClient.Capabilities.EMPTY;
-        boolean readTextFile = false;
-        boolean writeTextFile = false;
-        if (raw.get("fs") instanceof Map<?, ?> fs) {
-            readTextFile = Boolean.TRUE.equals(fs.get("readTextFile"));
-            writeTextFile = Boolean.TRUE.equals(fs.get("writeTextFile"));
-        }
-        boolean terminal = Boolean.TRUE.equals(raw.get("terminal"));
-        return new AcpClient.Capabilities(readTextFile, writeTextFile, terminal);
+        boolean readTextFile = raw.get("fs") instanceof Map<?, ?> fs && Boolean.TRUE.equals(fs.get("readTextFile"));
+        boolean writeTextFile = raw.get("fs") instanceof Map<?, ?> fs && Boolean.TRUE.equals(fs.get("writeTextFile"));
+        return new AcpClient.Capabilities(readTextFile, writeTextFile, Boolean.TRUE.equals(raw.get("terminal")));
     }
 
     static AcpClient.ClientInfo decodeClientInfo(Map<String, Object> raw) {
@@ -129,15 +131,14 @@ final class AcpCodec {
             }
             return null;
         }
-        if (event instanceof AgentEvent.ToolExecutionStart start) {
-            return toolCallStartUpdate(start.toolCall(), agent);
-        }
-        if (event instanceof AgentEvent.ToolExecutionProgress progress) {
-            return toolCallUpdate(progress.toolCall().id(), "in_progress", progress.update());
+        if (event instanceof AgentEvent.ToolExecutionStart start) return toolCallStartUpdate(start.toolCall(), agent);
+        if (event instanceof AgentEvent.ToolExecutionProgress p) {
+            return toolCallUpdate(p.toolCall().id(), "in_progress", p.update(), null);
         }
         if (event instanceof AgentEvent.ToolExecutionEnd end) {
             String status = end.result().isError() ? "failed" : "completed";
-            return toolCallUpdate(end.toolCall(), status, end.result(), agent);
+            Map<String, Object> diff = !end.result().isError() ? extractDiff(end.toolCall(), agent) : null;
+            return toolCallUpdate(end.toolCall().id(), status, end.result(), diff);
         }
         return null;
     }
@@ -163,10 +164,12 @@ final class AcpCodec {
                         }
                     }
                 }
-                case Message.ToolResult tr -> {
-                    ToolResult wrapped = new ToolResult(tr.content(), tr.isError(), false, null, null);
-                    sendUpdate.accept(toolCallUpdate(tr.toolCallId(), tr.isError() ? "failed" : "completed", wrapped));
-                }
+                case Message.ToolResult tr ->
+                    sendUpdate.accept(toolCallUpdate(
+                            tr.toolCallId(),
+                            tr.isError() ? "failed" : "completed",
+                            new ToolResult(tr.content(), tr.isError(), false, null, null),
+                            null));
             }
         }
     }
@@ -187,82 +190,77 @@ final class AcpCodec {
                 choices.add(selectOption(key, info.id(), info.provider()));
             }
             if (!currentIncluded) {
-                ModelInfo info = current.info();
-                choices.addFirst(selectOption(currentKey, info.id(), info.provider()));
+                choices.addFirst(selectOption(
+                        currentKey, current.info().id(), current.info().provider()));
             }
-            Map<String, Object> modelOpt = new LinkedHashMap<>();
-            modelOpt.put("id", CONFIG_MODEL);
-            modelOpt.put("name", "Model");
-            modelOpt.put("category", "model");
-            modelOpt.put("type", "select");
-            modelOpt.put("currentValue", currentKey);
-            modelOpt.put("options", choices);
-            options.add(modelOpt);
+            options.add(JsonCodec.obj(
+                    "id",
+                    CONFIG_MODEL,
+                    "name",
+                    "Model",
+                    "category",
+                    "model",
+                    "type",
+                    "select",
+                    "currentValue",
+                    currentKey,
+                    "options",
+                    choices));
         }
         if (exposeThinkingLevels) {
             List<Map<String, Object>> levels = new ArrayList<>();
             for (ThinkingLevel level : ThinkingLevel.values()) {
                 levels.add(selectOption(level.json(), capitalize(level.json()), null));
             }
-            Map<String, Object> thoughtOpt = new LinkedHashMap<>();
-            thoughtOpt.put("id", CONFIG_THOUGHT_LEVEL);
-            thoughtOpt.put("name", "Thinking Level");
-            thoughtOpt.put("category", "thought_level");
-            thoughtOpt.put("type", "select");
-            ThinkingLevel currentThinking =
-                    session.thinkingLevel() != null ? session.thinkingLevel() : ThinkingLevel.OFF;
-            thoughtOpt.put("currentValue", currentThinking.json());
-            thoughtOpt.put("options", levels);
-            options.add(thoughtOpt);
+            ThinkingLevel cur = session.thinkingLevel() != null ? session.thinkingLevel() : ThinkingLevel.OFF;
+            options.add(JsonCodec.obj(
+                    "id",
+                    CONFIG_THOUGHT_LEVEL,
+                    "name",
+                    "Thinking Level",
+                    "category",
+                    "thought_level",
+                    "type",
+                    "select",
+                    "currentValue",
+                    cur.json(),
+                    "options",
+                    levels));
         }
         return options;
     }
 
     static Map<String, Object> configOptionUpdate(List<Map<String, Object>> configOptions) {
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "config_option_update");
-        update.put("configOptions", configOptions);
-        return update;
+        return JsonCodec.obj("sessionUpdate", "config_option_update", "configOptions", configOptions);
     }
 
     static Map<String, Object> usageUpdate(long used, long size) {
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "usage_update");
-        update.put("used", used);
-        update.put("size", size);
-        return update;
+        return JsonCodec.obj("sessionUpdate", "usage_update", "used", used, "size", size);
     }
 
     static Map<String, Object> availableCommandsUpdate(List<AcpServer.SlashCommand> commands) {
-        List<Map<String, Object>> encoded = new ArrayList<>(commands.size());
-        for (AcpServer.SlashCommand cmd : commands) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("name", cmd.name());
-            item.put("description", cmd.description());
-            if (cmd.inputHint() != null && !cmd.inputHint().isBlank()) {
-                item.put("input", Map.of("hint", cmd.inputHint()));
-            }
-            encoded.add(item);
-        }
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "available_commands_update");
-        update.put("availableCommands", encoded);
-        return update;
+        List<Map<String, Object>> encoded = commands.stream()
+                .map(cmd -> JsonCodec.obj(
+                        "name",
+                        cmd.name(),
+                        "description",
+                        cmd.description(),
+                        "input",
+                        (cmd.inputHint() != null && !cmd.inputHint().isBlank())
+                                ? Map.of("hint", cmd.inputHint())
+                                : null))
+                .toList();
+        return JsonCodec.obj("sessionUpdate", "available_commands_update", "availableCommands", encoded);
     }
 
     static Map<String, Object> planUpdate(List<AcpClient.PlanEntry> entries) {
-        List<Map<String, Object>> encoded = new ArrayList<>(entries.size());
-        for (AcpClient.PlanEntry entry : entries) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("content", entry.content());
-            item.put("priority", entry.priority().wire());
-            item.put("status", entry.status().wire());
-            encoded.add(item);
-        }
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "plan");
-        update.put("entries", encoded);
-        return update;
+        List<Map<String, Object>> encoded = entries.stream()
+                .map(e -> JsonCodec.obj(
+                        "content", e.content(),
+                        "priority", e.priority().wire(),
+                        "status", e.status().wire()))
+                .toList();
+        return JsonCodec.obj("sessionUpdate", "plan", "entries", encoded);
     }
 
     static Map<String, Object> textChunkUpdate(String sessionUpdate, String text) {
@@ -276,7 +274,7 @@ final class AcpCodec {
             case LENGTH -> "max_tokens";
             case TOOL_USE -> "max_turn_requests";
             case ABORTED -> "cancelled";
-            case ERROR -> "refusal";
+            case REFUSAL, ERROR -> "refusal";
         };
     }
 
@@ -304,10 +302,8 @@ final class AcpCodec {
     static String formatToolTitle(String toolName, Map<String, Object> args) {
         if (args != null && !args.isEmpty()) {
             for (String key : List.of("path", "file", "command", "pattern", "query", "url")) {
-                Object val = args.get(key);
-                if (val instanceof String s && !s.isBlank()) {
-                    String compact = s.length() > 80 ? s.substring(0, 77) + "..." : s;
-                    return toolName + " " + compact;
+                if (args.get(key) instanceof String s && !s.isBlank()) {
+                    return toolName + " " + (s.length() > 80 ? s.substring(0, 77) + "..." : s);
                 }
             }
         }
@@ -315,50 +311,44 @@ final class AcpCodec {
     }
 
     private static Map<String, Object> toolCallStartUpdate(Content.ToolCall tc, Agent agent) {
-        AgentTool.Annotations annotations = findAnnotations(agent, tc.name());
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "tool_call");
-        update.put("toolCallId", tc.id());
-        update.put("title", formatToolTitle(tc.name(), tc.arguments()));
-        update.put("name", tc.name());
-        update.put("kind", inferToolKind(tc.name(), annotations));
-        update.put("status", "in_progress");
-        if (!tc.arguments().isEmpty()) {
-            update.put("rawInput", tc.arguments());
-            List<Map<String, Object>> locations = extractLocations(tc.arguments());
-            if (!locations.isEmpty()) update.put("locations", locations);
-        }
-        return update;
-    }
-
-    private static Map<String, Object> toolCallUpdate(String toolCallId, String status, ToolResult result) {
-        return toolCallUpdate(toolCallId, status, result, null);
-    }
-
-    private static Map<String, Object> toolCallUpdate(
-            Content.ToolCall tc, String status, ToolResult result, Agent agent) {
-        Map<String, Object> diff = (result != null && !result.isError()) ? extractDiff(tc, result, agent) : null;
-        return toolCallUpdate(tc.id(), status, result, diff);
+        List<Map<String, Object>> locations = tc.arguments().isEmpty() ? List.of() : extractLocations(tc.arguments());
+        return JsonCodec.obj(
+                "sessionUpdate",
+                "tool_call",
+                "toolCallId",
+                tc.id(),
+                "title",
+                formatToolTitle(tc.name(), tc.arguments()),
+                "name",
+                tc.name(),
+                "kind",
+                inferToolKind(tc.name(), findAnnotations(agent, tc.name())),
+                "status",
+                "in_progress",
+                "rawInput",
+                tc.arguments().isEmpty() ? null : tc.arguments(),
+                "locations",
+                locations.isEmpty() ? null : locations);
     }
 
     private static Map<String, Object> toolCallUpdate(
             String toolCallId, String status, ToolResult result, Map<String, Object> diffBlock) {
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", "tool_call_update");
-        update.put("toolCallId", toolCallId);
-        update.put("status", status);
+        List<Map<String, Object>> content = new ArrayList<>();
+        Object rawOutput = null;
         if (result != null) {
-            List<Map<String, Object>> content = new ArrayList<>();
             if (diffBlock != null) content.add(diffBlock);
             content.addAll(encodeToolCallContent(result.content()));
-            if (!content.isEmpty()) update.put("content", content);
-            Object rawOutput = result.details() != null ? result.details() : result.text();
-            if (rawOutput != null) update.put("rawOutput", rawOutput);
+            rawOutput = result.details() != null ? result.details() : result.text();
         }
-        return update;
+        return JsonCodec.obj(
+                "sessionUpdate", "tool_call_update",
+                "toolCallId", toolCallId,
+                "status", status,
+                "content", content.isEmpty() ? null : content,
+                "rawOutput", rawOutput);
     }
 
-    private static Map<String, Object> extractDiff(Content.ToolCall tc, ToolResult result, Agent agent) {
+    private static Map<String, Object> extractDiff(Content.ToolCall tc, Agent agent) {
         Map<String, Object> args = tc.arguments();
         String path = str(args.get("path"));
         if (path == null || path.isBlank()) return null;
@@ -367,13 +357,9 @@ final class AcpCodec {
         if (newText == null && "edit".equals(inferToolKind(tc.name(), findAnnotations(agent, tc.name())))) {
             newText = str(args.get("content"));
         }
-        if (newText == null) return null;
-        Map<String, Object> diff = new LinkedHashMap<>();
-        diff.put("type", "diff");
-        diff.put("path", path);
-        if (oldText != null) diff.put("oldText", oldText);
-        diff.put("newText", newText);
-        return diff;
+        return newText == null
+                ? null
+                : JsonCodec.obj("type", "diff", "path", path, "oldText", oldText, "newText", newText);
     }
 
     private static String firstString(Map<String, Object> map, String firstKey, String secondKey) {
@@ -385,12 +371,7 @@ final class AcpCodec {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Content block : blocks) {
             Map<String, Object> encoded = encodeContentBlock(block);
-            if (encoded != null) {
-                Map<String, Object> wrapper = new LinkedHashMap<>();
-                wrapper.put("type", "content");
-                wrapper.put("content", encoded);
-                out.add(wrapper);
-            }
+            if (encoded != null) out.add(JsonCodec.obj("type", "content", "content", encoded));
         }
         return out;
     }
@@ -400,38 +381,22 @@ final class AcpCodec {
     }
 
     private static Map<String, Object> chunkUpdate(String sessionUpdate, Map<String, Object> encodedContent) {
-        Map<String, Object> update = new LinkedHashMap<>();
-        update.put("sessionUpdate", sessionUpdate);
-        update.put("content", encodedContent);
-        return update;
+        return JsonCodec.obj("sessionUpdate", sessionUpdate, "content", encodedContent);
     }
 
     private static Map<String, Object> encodeContentBlock(Content block) {
-        if (block instanceof Content.Text t) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("type", "text");
-            m.put("text", t.text());
-            return m;
-        }
+        if (block instanceof Content.Text t) return JsonCodec.obj("type", "text", "text", t.text());
         if (block instanceof Content.Image img) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("type", "image");
-            m.put("data", img.data());
-            m.put("mimeType", img.mimeType());
-            return m;
+            return JsonCodec.obj("type", "image", "data", img.data(), "mimeType", img.mimeType());
         }
         return null;
     }
 
     private static List<Map<String, Object>> extractLocations(Map<String, Object> args) {
-        Object pathObj = args.get("path");
-        if (!(pathObj instanceof String path) || path.isBlank()) return List.of();
-        Map<String, Object> loc = new LinkedHashMap<>();
-        loc.put("path", path);
-        Object lineObj = args.get("line");
-        if (!(lineObj instanceof Number)) lineObj = args.get("offset");
-        if (lineObj instanceof Number n && n.intValue() >= 0) loc.put("line", n.intValue());
-        return List.of(loc);
+        if (!(args.get("path") instanceof String path) || path.isBlank()) return List.of();
+        Object lineObj = args.get("line") instanceof Number ? args.get("line") : args.get("offset");
+        Integer line = lineObj instanceof Number n && n.intValue() >= 0 ? n.intValue() : null;
+        return List.of(JsonCodec.obj("path", path, "line", line));
     }
 
     private static AgentTool.Annotations findAnnotations(Agent agent, String toolName) {
@@ -443,11 +408,10 @@ final class AcpCodec {
     }
 
     private static Map<String, Object> selectOption(String value, String name, String description) {
-        Map<String, Object> opt = new LinkedHashMap<>();
-        opt.put("value", value);
-        opt.put("name", name);
-        if (description != null && !description.isBlank()) opt.put("description", description);
-        return opt;
+        return JsonCodec.obj(
+                "value", value,
+                "name", name,
+                "description", (description != null && !description.isBlank()) ? description : null);
     }
 
     private static Map<String, String> decodeNameValuePairs(Object raw) {
@@ -466,9 +430,7 @@ final class AcpCodec {
     static List<String> decodeStringList(Object raw) {
         if (!(raw instanceof List<?> list) || list.isEmpty()) return List.of();
         List<String> out = new ArrayList<>(list.size());
-        for (Object item : list) {
-            if (item != null) out.add(String.valueOf(item));
-        }
+        for (Object item : list) if (item != null) out.add(String.valueOf(item));
         return List.copyOf(out);
     }
 
@@ -477,7 +439,6 @@ final class AcpCodec {
     }
 
     private static String capitalize(String s) {
-        if (s == null || s.isEmpty()) return "";
-        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
+        return (s == null || s.isEmpty()) ? "" : Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 }

@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,10 +19,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
-import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.StopReason;
@@ -87,6 +88,11 @@ public final class AcpServer {
         return new Builder(null, ctx -> agent.newSession(), false);
     }
 
+    /**
+     * Creates a builder backed by a shared {@link SessionManager}. For multi-workspace IDEs where
+     * each {@code session/new} needs workspace-specific tools/resources bound to the client's
+     * {@code cwd}, prefer {@link #builder(AcpSessionFactory)}.
+     */
     public static Builder builder(SessionManager sessionManager) {
         Objects.requireNonNull(sessionManager, "sessionManager");
         return new Builder(sessionManager, null, true);
@@ -275,39 +281,27 @@ public final class AcpServer {
                     AcpCodec.decodeClientCapabilities(rawClientCaps), AcpCodec.decodeClientInfo(rawClientInfo));
             initialized.set(true);
 
-            Map<String, Object> promptCaps = new LinkedHashMap<>();
-            promptCaps.put("image", true);
-            promptCaps.put("audio", false);
-            promptCaps.put("embeddedContext", true);
-
-            Map<String, Object> mcpCaps = new LinkedHashMap<>();
-            mcpCaps.put("http", false);
-            mcpCaps.put("sse", false);
-
-            Map<String, Object> sessionCaps = new LinkedHashMap<>();
-            sessionCaps.put("close", Map.of());
-            if (server.sessionManager != null) {
-                sessionCaps.put("list", Map.of());
-                sessionCaps.put("delete", Map.of());
-            }
-
-            Map<String, Object> agentCaps = new LinkedHashMap<>();
-            agentCaps.put("loadSession", server.loadSessionSupported);
-            agentCaps.put("promptCapabilities", promptCaps);
-            agentCaps.put("mcpCapabilities", mcpCaps);
-            agentCaps.put("sessionCapabilities", sessionCaps);
-
-            Map<String, Object> agentInfo = new LinkedHashMap<>();
-            agentInfo.put("name", server.name);
-            agentInfo.put("version", server.version);
-            if (server.title != null) agentInfo.put("title", server.title);
-
-            Map<String, Object> response = new LinkedHashMap<>();
-            response.put("protocolVersion", AcpCodec.PROTOCOL_VERSION);
-            response.put("agentCapabilities", agentCaps);
-            response.put("agentInfo", agentInfo);
-            response.put("authMethods", List.of());
-            return response;
+            Map<String, Object> sessionCaps = JsonCodec.obj(
+                    "close", Map.of(),
+                    "list", server.sessionManager != null ? Map.of() : null,
+                    "delete", server.sessionManager != null ? Map.of() : null);
+            return JsonCodec.obj(
+                    "protocolVersion",
+                    AcpCodec.PROTOCOL_VERSION,
+                    "agentCapabilities",
+                    JsonCodec.obj(
+                            "loadSession",
+                            server.loadSessionSupported,
+                            "promptCapabilities",
+                            JsonCodec.obj("image", true, "audio", false, "embeddedContext", true),
+                            "mcpCapabilities",
+                            JsonCodec.obj("http", false, "sse", false),
+                            "sessionCapabilities",
+                            sessionCaps),
+                    "agentInfo",
+                    JsonCodec.obj("name", server.name, "version", server.version, "title", server.title),
+                    "authMethods",
+                    List.of());
         }
 
         private Map<String, Object> handleSessionNew(Map<String, Object> params) {
@@ -317,7 +311,7 @@ public final class AcpServer {
 
             AgentSession session;
             if (server.sessionManager != null) {
-                session = server.sessionManager.open();
+                session = server.sessionManager.open(null, cwd, null);
             } else {
                 session = server.sessionFactory.open(
                         new AcpSessionFactory.Context(null, cwd, additionalDirs, mcpServers, client));
@@ -328,12 +322,10 @@ public final class AcpServer {
             registerSession(session);
             sendAvailableCommands(session.id());
 
-            Map<String, Object> response = new LinkedHashMap<>();
-            response.put("sessionId", session.id());
             List<Map<String, Object>> configOptions =
                     AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
-            if (!configOptions.isEmpty()) response.put("configOptions", configOptions);
-            return response;
+            return JsonCodec.obj(
+                    "sessionId", session.id(), "configOptions", configOptions.isEmpty() ? null : configOptions);
         }
 
         private Map<String, Object> handleSessionLoad(Map<String, Object> params) {
@@ -373,11 +365,9 @@ public final class AcpServer {
             AcpCodec.replayHistory(session.messages(), session.agent(), update -> sendUpdate(sessionId, update));
             sendAvailableCommands(sessionId);
 
-            Map<String, Object> response = new LinkedHashMap<>();
             List<Map<String, Object>> configOptions =
                     AcpCodec.buildConfigOptions(session, server.modelRegistry, server.exposeThinkingLevels);
-            if (!configOptions.isEmpty()) response.put("configOptions", configOptions);
-            return response;
+            return JsonCodec.obj("configOptions", configOptions.isEmpty() ? null : configOptions);
         }
 
         private Map<String, Object> handleSessionList(Map<String, Object> params) {
@@ -385,19 +375,33 @@ public final class AcpServer {
                 throw new AcpRpc.RpcException(AcpRpc.ERR_METHOD_NOT_FOUND, "session/list is not supported");
             }
             String filterCwd = AcpCodec.str(params.get("cwd"));
-            List<Map<String, Object>> list = new ArrayList<>();
+            record Row(Instant updatedAt, Map<String, Object> item) {}
+            List<Row> rows = new ArrayList<>();
             for (String id : server.sessionManager.listIds()) {
                 Optional<SessionHeader> header = server.sessionManager.header(id);
                 String cwd = header.map(SessionHeader::cwd).orElse("");
                 if (filterCwd != null && !filterCwd.isBlank() && !filterCwd.equals(cwd)) continue;
-                Map<String, Object> info = new LinkedHashMap<>();
-                info.put("sessionId", id);
-                info.put("cwd", cwd);
-                server.sessionManager.sessionName(id).ifPresent(name -> info.put("title", name));
-                header.map(SessionHeader::timestamp).map(Instant::toString).ifPresent(ts -> info.put("updatedAt", ts));
-                list.add(info);
+                Instant updatedAt = resolveUpdatedAt(id, header);
+                rows.add(new Row(
+                        updatedAt,
+                        JsonCodec.obj(
+                                "sessionId",
+                                id,
+                                "cwd",
+                                cwd,
+                                "title",
+                                server.sessionManager.sessionName(id).orElse(null),
+                                "updatedAt",
+                                updatedAt != null ? updatedAt.toString() : null)));
             }
-            return Map.of("sessions", list);
+            rows.sort(Comparator.comparing(Row::updatedAt, Comparator.nullsLast(Comparator.reverseOrder())));
+            return Map.of("sessions", rows.stream().map(Row::item).toList());
+        }
+
+        private Instant resolveUpdatedAt(String sessionId, Optional<SessionHeader> header) {
+            return server.sessionManager
+                    .lastUpdatedAt(sessionId)
+                    .orElseGet(() -> header.map(SessionHeader::timestamp).orElse(null));
         }
 
         private Map<String, Object> handleSessionClose(Map<String, Object> params) {
@@ -443,18 +447,17 @@ public final class AcpServer {
             }
 
             AgentSession session = managed.session();
-            try (CancellationToken turnCancel = new CancellationToken()) {
+            try {
                 if (tryHandleSlashCommand(sessionId, session, content)) {
                     return Map.of("stopReason", "end_turn");
                 }
                 AgentStream stream = session.stream(List.of(Message.user(content)))
-                        .withCancellation(turnCancel)
                         .onEvent(event -> {
                             Map<String, Object> update = AcpCodec.encodeEventUpdate(event, session.agent());
                             if (update != null) sendUpdate(sessionId, update);
                         });
                 if (approvalInterceptor != null) {
-                    stream.withInterceptor(approvalInterceptor);
+                    stream.interceptor(approvalInterceptor);
                 }
 
                 AgentResponse response = stream.complete();
@@ -462,7 +465,7 @@ public final class AcpServer {
                 if (response.usage().totalTokens() > 0 && contextWindow > 0) {
                     sendUpdate(sessionId, AcpCodec.usageUpdate(response.usage().totalTokens(), contextWindow));
                 }
-                if (turnCancel.isCancelled() || response.stopReason() == StopReason.ABORTED) {
+                if (response.stopReason() == StopReason.ABORTED) {
                     return Map.of("stopReason", "cancelled");
                 }
                 if (response.stopReason() == StopReason.ERROR) {

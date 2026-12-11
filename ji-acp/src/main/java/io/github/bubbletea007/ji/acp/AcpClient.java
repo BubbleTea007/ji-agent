@@ -1,7 +1,5 @@
 package io.github.bubbletea007.ji.acp;
 
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -10,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.core.Approval;
 
 /**
@@ -173,7 +172,8 @@ public final class AcpClient {
 
     /**
      * Returns an {@link Approval.Handler} backed by ACP's {@code session/request_permission}
-     * prompt, with built-in per-session caching for {@code allow_always} and {@code reject_always}.
+     * prompt, with scoped per-session caching for {@code allow_always} and {@code reject_always}
+     * (parameter-scoped for shell commands, file/URL targets, and destructive/open-world tools).
      */
     public Approval.Handler approvalHandler() {
         return (request, cancellation) -> {
@@ -181,10 +181,12 @@ public final class AcpClient {
             cancel.throwIfCancelled();
 
             String sessionId = request.sessionId();
+            String kind = AcpCodec.inferToolKind(request.toolName(), request.annotations());
+            PermissionScope scope = resolveScope(request, kind);
             if (sessionId != null) {
                 Map<String, Boolean> sessionCache = rememberedDecisions.get(sessionId);
                 if (sessionCache != null) {
-                    Boolean remembered = sessionCache.get(request.toolName());
+                    Boolean remembered = sessionCache.get(scope.cacheKey());
                     if (Boolean.TRUE.equals(remembered)) return Approval.Decision.approved();
                     if (Boolean.FALSE.equals(remembered)) {
                         return Approval.Decision.denied(
@@ -194,7 +196,11 @@ public final class AcpClient {
             }
 
             String title = AcpCodec.formatToolTitle(request.toolName(), request.arguments());
-            String kind = AcpCodec.inferToolKind(request.toolName(), request.annotations());
+            List<PermissionOption> options = List.of(
+                    new PermissionOption("allow_once", "Allow once", PermissionKind.ALLOW_ONCE),
+                    new PermissionOption("allow_always", scope.allowAlwaysLabel(), PermissionKind.ALLOW_ALWAYS),
+                    new PermissionOption("reject_once", "Reject once", PermissionKind.REJECT_ONCE),
+                    new PermissionOption("reject_always", scope.rejectAlwaysLabel(), PermissionKind.REJECT_ALWAYS));
             PermissionOutcome outcome = requestPermission(
                     sessionId,
                     request.toolCallId(),
@@ -202,7 +208,7 @@ public final class AcpClient {
                     request.toolName(),
                     kind,
                     request.arguments(),
-                    DEFAULT_OPTIONS,
+                    options,
                     cancel);
 
             return switch (outcome) {
@@ -210,14 +216,14 @@ public final class AcpClient {
                     Approval.Decision.denied("Permission request cancelled by user");
                 case PermissionOutcome.Selected(String optionId) -> {
                     if ("allow_always".equals(optionId)) {
-                        remember(sessionId, request.toolName(), true);
+                        remember(sessionId, scope.cacheKey(), true);
                         yield Approval.Decision.approved();
                     }
                     if ("allow_once".equals(optionId)) {
                         yield Approval.Decision.approved();
                     }
                     if ("reject_always".equals(optionId)) {
-                        remember(sessionId, request.toolName(), false);
+                        remember(sessionId, scope.cacheKey(), false);
                         yield Approval.Decision.denied(
                                 "Rejected by user policy for tool \"" + request.toolName() + "\"");
                     }
@@ -226,6 +232,34 @@ public final class AcpClient {
                 }
             };
         };
+    }
+
+    private record PermissionScope(String cacheKey, String allowAlwaysLabel, String rejectAlwaysLabel) {}
+
+    private static PermissionScope resolveScope(Approval.Request request, String kind) {
+        String toolName = request.toolName();
+        Map<String, Object> args = request.arguments();
+        if ("execute".equals(kind) || args.get("command") instanceof String) {
+            String cmd = args.get("command") instanceof String s ? s.trim() : JsonCodec.write(args);
+            return new PermissionScope(
+                    toolName + "|cmd:" + cmd, "Always allow this command", "Always reject this command");
+        }
+        for (String targetKey : List.of("path", "file", "url")) {
+            if (args.get(targetKey) instanceof String s && !s.isBlank()) {
+                return new PermissionScope(
+                        toolName + "|" + targetKey + ":" + s.trim(),
+                        "Always allow for this " + targetKey,
+                        "Always reject for this " + targetKey);
+            }
+        }
+        if (!args.isEmpty()
+                && (request.annotations().destructive() || request.annotations().openWorld())) {
+            return new PermissionScope(
+                    toolName + "|args:" + JsonCodec.write(args),
+                    "Always allow with these arguments",
+                    "Always reject with these arguments");
+        }
+        return new PermissionScope(toolName, "Always allow", "Always reject");
     }
 
     /** Sends an explicit {@code session/request_permission} request to the ACP client. */
@@ -242,29 +276,28 @@ public final class AcpClient {
         Objects.requireNonNull(toolCallId, "toolCallId");
         List<PermissionOption> effective = (options == null || options.isEmpty()) ? DEFAULT_OPTIONS : options;
 
-        Map<String, Object> toolCall = new LinkedHashMap<>();
-        toolCall.put("toolCallId", toolCallId);
-        if (title != null) toolCall.put("title", title);
-        if (toolName != null) toolCall.put("name", toolName);
-        if (kind != null) toolCall.put("kind", kind);
-        toolCall.put("status", "pending");
-        if (rawInput != null && !rawInput.isEmpty()) toolCall.put("rawInput", rawInput);
+        Map<String, Object> toolCall = JsonCodec.obj(
+                "toolCallId", toolCallId,
+                "title", title,
+                "name", toolName,
+                "kind", kind,
+                "status", "pending",
+                "rawInput", (rawInput != null && !rawInput.isEmpty()) ? rawInput : null);
 
-        List<Map<String, Object>> encodedOptions = new ArrayList<>(effective.size());
-        for (PermissionOption opt : effective) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("optionId", opt.optionId());
-            m.put("name", opt.name());
-            m.put("kind", opt.kind().wire());
-            encodedOptions.add(m);
-        }
+        List<Map<String, Object>> encodedOptions = effective.stream()
+                .map(opt -> JsonCodec.obj(
+                        "optionId",
+                        opt.optionId(),
+                        "name",
+                        opt.name(),
+                        "kind",
+                        opt.kind().wire()))
+                .toList();
 
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("sessionId", sessionId);
-        params.put("toolCall", toolCall);
-        params.put("options", encodedOptions);
-
-        Object result = rpc.sendRequest("session/request_permission", params, cancellation);
+        Object result = rpc.sendRequest(
+                "session/request_permission",
+                JsonCodec.obj("sessionId", sessionId, "toolCall", toolCall, "options", encodedOptions),
+                cancellation);
         if (result instanceof Map<?, ?> map && map.get("outcome") instanceof Map<?, ?> outcome) {
             if ("selected".equals(AcpCodec.str(outcome.get("outcome")))) {
                 String selectedId = AcpCodec.str(outcome.get("optionId"));
@@ -288,13 +321,18 @@ public final class AcpClient {
         if (!capabilities.readTextFile()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "ACP client does not support fs/read_text_file");
         }
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("sessionId", Objects.requireNonNull(sessionId, "sessionId"));
-        params.put("path", Objects.requireNonNull(path, "path"));
-        if (line != null) params.put("line", line);
-        if (limit != null) params.put("limit", limit);
-
-        Object result = rpc.sendRequest("fs/read_text_file", params, cancellation);
+        Object result = rpc.sendRequest(
+                "fs/read_text_file",
+                JsonCodec.obj(
+                        "sessionId",
+                        Objects.requireNonNull(sessionId, "sessionId"),
+                        "path",
+                        Objects.requireNonNull(path, "path"),
+                        "line",
+                        line,
+                        "limit",
+                        limit),
+                cancellation);
         if (result instanceof Map<?, ?> map && map.get("content") instanceof String content) {
             return content;
         }
@@ -314,26 +352,28 @@ public final class AcpClient {
         if (!capabilities.writeTextFile()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "ACP client does not support fs/write_text_file");
         }
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("sessionId", Objects.requireNonNull(sessionId, "sessionId"));
-        params.put("path", Objects.requireNonNull(path, "path"));
-        params.put("content", Objects.requireNonNull(content, "content"));
-        rpc.sendRequest("fs/write_text_file", params, cancellation);
+        rpc.sendRequest(
+                "fs/write_text_file",
+                JsonCodec.obj(
+                        "sessionId", Objects.requireNonNull(sessionId, "sessionId"),
+                        "path", Objects.requireNonNull(path, "path"),
+                        "content", Objects.requireNonNull(content, "content")),
+                cancellation);
     }
 
     /** Publishes a complete execution checklist via ACP v1 {@code session/update} ({@code plan}). */
     public void updatePlan(String sessionId, List<PlanEntry> entries) {
         Objects.requireNonNull(sessionId, "sessionId");
-        Map<String, Object> params = new LinkedHashMap<>();
-        params.put("sessionId", sessionId);
-        params.put("update", AcpCodec.planUpdate(entries == null ? List.of() : entries));
-        rpc.sendNotification("session/update", params);
+        rpc.sendNotification(
+                "session/update",
+                JsonCodec.obj(
+                        "sessionId", sessionId, "update", AcpCodec.planUpdate(entries == null ? List.of() : entries)));
     }
 
-    private void remember(String sessionId, String toolName, boolean allow) {
-        if (sessionId == null || toolName == null) return;
+    private void remember(String sessionId, String scopeKey, boolean allow) {
+        if (sessionId == null || scopeKey == null) return;
         rememberedDecisions
                 .computeIfAbsent(sessionId, ignored -> new ConcurrentHashMap<>())
-                .put(toolName, allow);
+                .put(scopeKey, allow);
     }
 }

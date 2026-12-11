@@ -25,10 +25,10 @@ import io.github.bubbletea007.ji.ai.JsonCodec;
 /**
  * Bidirectional JSON-RPC 2.0 transport over newline-delimited JSON (NDJSON).
  *
- * <p>Incoming responses and notifications are resolved directly on the reader loop while incoming
- * requests execute on virtual threads so bidirectional callbacks (e.g. {@code session/request_permission})
- * and {@code session/cancel} notifications never deadlock. Outbound frames are serialized behind a
- * single write lock so concurrent notifications and responses never interleave bytes.
+ * <p>Incoming responses and notifications resolve on the reader loop while incoming requests run on
+ * virtual threads so bidirectional callbacks (e.g. {@code session/request_permission}) and
+ * {@code session/cancel} notifications never deadlock. Outbound frames serialize behind a single
+ * write lock, and transport errors close outside the lock without self-joining worker threads.
  */
 final class AcpRpc implements AutoCloseable {
     static final int ERR_PARSE = -32700;
@@ -85,8 +85,7 @@ final class AcpRpc implements AutoCloseable {
             String line;
             while (!closed.get() && (line = reader.readLine()) != null) {
                 String trimmed = line.trim();
-                if (trimmed.isEmpty()) continue;
-                dispatchLine(trimmed, onRequest, onNotification);
+                if (!trimmed.isEmpty()) dispatchLine(trimmed, onRequest, onNotification);
             }
         } finally {
             close();
@@ -94,33 +93,19 @@ final class AcpRpc implements AutoCloseable {
     }
 
     void sendNotification(String method, Map<String, Object> params) {
-        if (closed.get()) return;
-        Map<String, Object> frame = new LinkedHashMap<>();
-        frame.put("jsonrpc", "2.0");
-        frame.put("method", method);
-        if (params != null) frame.put("params", params);
-        writeFrame(frame);
+        if (!closed.get()) writeFrame(JsonCodec.obj("jsonrpc", "2.0", "method", method, "params", params));
     }
 
     Object sendRequest(String method, Map<String, Object> params, CancellationToken cancellation) {
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
         cancel.throwIfCancelled();
-        if (closed.get()) {
-            throw new RpcException(ERR_INTERNAL, "ACP transport is closed");
-        }
+        if (closed.get()) throw new RpcException(ERR_INTERNAL, "ACP transport is closed");
         long id = nextId.getAndIncrement();
         String key = idKey(id);
         CompletableFuture<Object> future = new CompletableFuture<>();
         pending.put(key, future);
-        Runnable onCancel = () -> future.cancel(true);
-        cancel.onCancel(onCancel);
-        try {
-            Map<String, Object> frame = new LinkedHashMap<>();
-            frame.put("jsonrpc", "2.0");
-            frame.put("id", id);
-            frame.put("method", method);
-            if (params != null) frame.put("params", params);
-            writeFrame(frame);
+        try (CancellationToken.Subscription ignored = cancel.onCancel(() -> future.cancel(true))) {
+            writeFrame(JsonCodec.obj("jsonrpc", "2.0", "id", id, "method", method, "params", params));
             return future.get();
         } catch (java.util.concurrent.CancellationException e) {
             throw new JiException(JiException.Code.ABORTED, "ACP request cancelled: " + method, e);
@@ -133,7 +118,6 @@ final class AcpRpc implements AutoCloseable {
             if (cause instanceof RuntimeException re) throw re;
             throw new RpcException(ERR_INTERNAL, cause != null ? cause.getMessage() : e.getMessage());
         } finally {
-            cancel.removeListener(onCancel);
             pending.remove(key, future);
         }
     }
@@ -141,8 +125,7 @@ final class AcpRpc implements AutoCloseable {
     private void dispatchLine(String line, RequestHandler onRequest, NotificationHandler onNotification) {
         Map<String, Object> msg;
         try {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> parsed = JsonCodec.read(line, Map.class);
+            Map<String, Object> parsed = JsonCodec.readMap(line);
             msg = parsed;
         } catch (RuntimeException e) {
             sendError(null, ERR_PARSE, "Invalid JSON: " + e.getMessage());
@@ -157,12 +140,10 @@ final class AcpRpc implements AutoCloseable {
         Object id = msg.get("id");
         Object methodObj = msg.get("method");
 
-        // Response to an outbound agent -> client request.
         if (methodObj == null && hasId && (msg.containsKey("result") || msg.containsKey("error"))) {
             handleResponse(id, msg);
             return;
         }
-
         if (!(methodObj instanceof String method) || method.isBlank()) {
             sendError(hasId ? id : null, ERR_INVALID_REQUEST, "Missing or invalid method");
             return;
@@ -180,7 +161,6 @@ final class AcpRpc implements AutoCloseable {
         }
 
         if (!hasId || id == null) {
-            // Notification: execute inline so session/cancel takes effect immediately without thread lag.
             try {
                 onNotification.handle(method, params);
             } catch (RuntimeException ignored) {
@@ -188,7 +168,6 @@ final class AcpRpc implements AutoCloseable {
             return;
         }
 
-        // Request: execute on a virtual thread so the read loop stays responsive for responses & cancel.
         workers.execute(() -> {
             try {
                 Object result = onRequest.handle(method, params);
@@ -222,43 +201,39 @@ final class AcpRpc implements AutoCloseable {
     }
 
     private void sendResult(Object id, Object result) {
-        if (closed.get()) return;
-        Map<String, Object> frame = new LinkedHashMap<>();
-        frame.put("jsonrpc", "2.0");
-        frame.put("id", id);
-        frame.put("result", result);
-        writeFrame(frame);
+        if (!closed.get()) writeFrame(JsonCodec.obj("jsonrpc", "2.0", "id", id, "result", result));
     }
 
     private void sendError(Object id, int code, String message) {
-        if (closed.get()) return;
-        Map<String, Object> err = new LinkedHashMap<>();
-        err.put("code", code);
-        err.put("message", message == null ? "Error" : message);
-        Map<String, Object> frame = new LinkedHashMap<>();
-        frame.put("jsonrpc", "2.0");
-        frame.put("id", id);
-        frame.put("error", err);
-        writeFrame(frame);
+        if (!closed.get()) {
+            writeFrame(JsonCodec.obj(
+                    "jsonrpc",
+                    "2.0",
+                    "id",
+                    id,
+                    "error",
+                    JsonCodec.obj("code", code, "message", message == null ? "Error" : message)));
+        }
     }
 
     private void writeFrame(Map<String, Object> frame) {
         byte[] bytes = (JsonCodec.write(frame) + "\n").getBytes(StandardCharsets.UTF_8);
+        boolean ioFailed = false;
         writeLock.lock();
         try {
             if (closed.get()) return;
             out.write(bytes);
             out.flush();
         } catch (IOException e) {
-            close();
+            ioFailed = true;
         } finally {
             writeLock.unlock();
         }
+        if (ioFailed) close();
     }
 
     private static String idKey(Object id) {
-        if (id instanceof Number n) return "n:" + n.longValue();
-        return "s:" + String.valueOf(id);
+        return id instanceof Number n ? "n:" + n.longValue() : "s:" + id;
     }
 
     static Map<String, Object> toStringKeyMap(Map<?, ?> raw) {
@@ -272,6 +247,6 @@ final class AcpRpc implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         pending.forEach((k, f) -> f.completeExceptionally(new RpcException(ERR_INTERNAL, "ACP connection closed")));
         pending.clear();
-        workers.close();
+        workers.shutdownNow();
     }
 }

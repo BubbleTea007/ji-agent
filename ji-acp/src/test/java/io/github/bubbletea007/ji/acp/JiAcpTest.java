@@ -30,12 +30,12 @@ import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.Context;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
@@ -180,7 +180,7 @@ class JiAcpTest {
     }
 
     @Test
-    void bidirectionalPermissionApprovalWithAllowAlwaysCache() throws Exception {
+    void bidirectionalPermissionApprovalWithScopedAllowAlwaysCache() throws Exception {
         ScriptedModel model = new ScriptedModel(
                 "test",
                 "model-a",
@@ -200,7 +200,14 @@ class JiAcpTest {
                                 StopReason.TOOL_USE,
                                 null),
                         new Message.Assistant(
-                                List.of(Content.toolCall("tc-3", "bash", Map.of("command", "echo again"))),
+                                List.of(Content.toolCall("tc-3", "bash", Map.of("command", "echo hi"))),
+                                "test",
+                                "model-a",
+                                Usage.ZERO,
+                                StopReason.TOOL_USE,
+                                null),
+                        new Message.Assistant(
+                                List.of(Content.toolCall("tc-4", "bash", Map.of("command", "echo different"))),
                                 "test",
                                 "model-a",
                                 Usage.ZERO,
@@ -227,7 +234,11 @@ class JiAcpTest {
                 int n = permissionPrompts.incrementAndGet();
                 Map<String, Object> tc = asMap(params.get("toolCall"));
                 assertThat(tc.get("kind")).isEqualTo("execute");
-                String choice = (n == 1) ? "reject_once" : "allow_always";
+                String choice = switch (n) {
+                    case 1 -> "reject_once";
+                    case 2 -> "allow_always";
+                    default -> "reject_once";
+                };
                 return Map.of("outcome", Map.of("outcome", "selected", "optionId", choice));
             });
 
@@ -239,9 +250,44 @@ class JiAcpTest {
                     Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "Run commands"))));
             assertThat(res).containsEntry("stopReason", "end_turn");
 
-            // 1st call rejected, 2nd call prompted & allowed_always, 3rd call served from cache without prompting.
-            assertThat(permissionPrompts.get()).isEqualTo(2);
+            // 1st call rejected, 2nd ("echo hi") allow_always, 3rd (same "echo hi") cached, 4th (different cmd)
+            // re-prompted & rejected.
+            assertThat(permissionPrompts.get()).isEqualTo(3);
             assertThat(executions.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void refusalStopReasonMapsToAcpRefusalWhileProviderErrorReturnsRpcError() throws Exception {
+        ScriptedModel model = new ScriptedModel(
+                "test",
+                "model-a",
+                List.of(
+                        new Message.Assistant(
+                                List.of(Content.text("Cannot comply.")),
+                                "test",
+                                "model-a",
+                                Usage.ZERO,
+                                StopReason.REFUSAL,
+                                "Safety refusal"),
+                        new Message.Assistant(
+                                List.of(), "test", "model-a", Usage.ZERO, StopReason.ERROR, "Upstream 502")));
+
+        try (Harness h = new Harness(AcpServer.of(Agent.of(model)))) {
+            h.initialize(Map.of());
+            String sid = (String) h.call("session/new", Map.of("cwd", "/repo", "mcpServers", List.of()))
+                    .get("sessionId");
+
+            Map<String, Object> refusalRes = h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "bad request"))));
+            assertThat(refusalRes).containsEntry("stopReason", "refusal");
+
+            Map<String, Object> errFrame = h.callRaw(
+                    55,
+                    "session/prompt",
+                    Map.of("sessionId", sid, "prompt", List.of(Map.of("type", "text", "text", "trigger error"))));
+            assertThat(errorCode(errFrame)).isEqualTo(AcpRpc.ERR_INTERNAL);
         }
     }
 
@@ -356,6 +402,48 @@ class JiAcpTest {
             // Delete removes session from store.
             h.call("session/delete", Map.of("sessionId", sid));
             assertThat(asList(h.call("session/list", Map.of()).get("sessions"))).isEmpty();
+        }
+    }
+
+    @Test
+    void sessionNewPersistsClientCwdForSessionListFiltering() throws Exception {
+        ScriptedModel model = new ScriptedModel(
+                "test", "model-a", List.of(Message.assistant("Alpha ok"), Message.assistant("Beta ok")));
+        SessionStore store = SessionStore.inMemory();
+        SessionManager manager = SessionManager.builder(Agent.of(model), store)
+                .cwd("/default/workspace")
+                .build();
+        AcpServer server = AcpServer.builder(manager).build();
+
+        try (Harness h = new Harness(server)) {
+            h.initialize(Map.of());
+            String sidAlpha = (String) h.call("session/new", Map.of("cwd", "/workspace/alpha", "mcpServers", List.of()))
+                    .get("sessionId");
+            String sidBeta = (String) h.call("session/new", Map.of("cwd", "/workspace/beta", "mcpServers", List.of()))
+                    .get("sessionId");
+
+            h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sidAlpha, "prompt", List.of(Map.of("type", "text", "text", "a"))));
+            h.call(
+                    "session/prompt",
+                    Map.of("sessionId", sidBeta, "prompt", List.of(Map.of("type", "text", "text", "b"))));
+
+            List<Object> alphaOnly = asList(
+                    h.call("session/list", Map.of("cwd", "/workspace/alpha")).get("sessions"));
+            assertThat(alphaOnly)
+                    .singleElement()
+                    .satisfies(item -> assertThat(asMap(item))
+                            .containsEntry("sessionId", sidAlpha)
+                            .containsEntry("cwd", "/workspace/alpha"));
+
+            List<Object> betaOnly = asList(
+                    h.call("session/list", Map.of("cwd", "/workspace/beta")).get("sessions"));
+            assertThat(betaOnly)
+                    .singleElement()
+                    .satisfies(item -> assertThat(asMap(item))
+                            .containsEntry("sessionId", sidBeta)
+                            .containsEntry("cwd", "/workspace/beta"));
         }
     }
 
@@ -598,6 +686,33 @@ class JiAcpTest {
         }
     }
 
+    @Test
+    void rpcCloseUnderFailingWriteStreamNeverDeadlocks() throws Exception {
+        byte[] requestLine =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8);
+        OutputStream brokenOut = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw new IOException("broken pipe");
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                throw new IOException("broken pipe");
+            }
+        };
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        Thread.ofVirtual().start(() -> {
+            try (AcpRpc rpc = new AcpRpc(new java.io.ByteArrayInputStream(requestLine), brokenOut)) {
+                rpc.serveLoop((method, params) -> Map.of("ok", true), (method, params) -> {});
+                done.complete(null);
+            } catch (Throwable t) {
+                done.completeExceptionally(t);
+            }
+        });
+        done.get(3, TimeUnit.SECONDS);
+    }
+
     // -------------------------------------------------------------------------
     // Minimal in-memory ACP test harness & scripted ChatModel
     // -------------------------------------------------------------------------
@@ -790,7 +905,7 @@ class JiAcpTest {
     private static final class ScriptedModel implements ChatModel {
         private final ModelInfo info;
         private final Queue<Message.Assistant> replies;
-        final List<Context> seenContexts = new ArrayList<>();
+        final List<Prompt> seenContexts = new ArrayList<>();
         final List<ChatOptions> seenOptions = new ArrayList<>();
 
         ScriptedModel(String provider, String modelId, List<Message.Assistant> replies) {
@@ -806,7 +921,7 @@ class JiAcpTest {
         @Override
         public Message.Assistant chat(
                 Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
-            seenContexts.add(request.context());
+            seenContexts.add(request.prompt());
             seenOptions.add(request.options());
             Message.Assistant reply = replies.isEmpty() ? Message.assistant("") : replies.remove();
             if (onEvent != null) {
