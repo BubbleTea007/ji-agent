@@ -87,6 +87,7 @@ class JiAutoConfigurationTest {
                         "ji.models.claude.type=anthropic",
                         "ji.models.claude.model=claude-sonnet-5-5",
                         "ji.models.claude.api-key=test-ant-key",
+                        "ji.models.claude.headers.x-tenant=acme",
                         "ji.models.claude.extra-body.cache_control.type=ephemeral",
                         "ji.models.claude.extra-body.cache_control.ttl=1h",
                         "ji.models.claude.primary=true",
@@ -97,8 +98,10 @@ class JiAutoConfigurationTest {
                         "ji.session.compaction.model=deepseek",
                         "ji.session.compaction.reserve-tokens=4096",
                         "ji.agent.system-prompt=You are Ji.",
-                        "ji.agent.max-turns=12")
+                        "ji.agent.max-turns=12",
+                        "ji.agent.max-handoffs=4")
                 .withBean(HttpInterceptor.class, () -> interceptor)
+                .withBean(AgentBuilderCustomizer.class, () -> b -> b.appendSystemPrompt("Customized."))
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx.getBeansOfType(ChatModel.class)).containsOnlyKeys("deepseek", "claude", "gemini");
@@ -107,15 +110,20 @@ class JiAutoConfigurationTest {
                     Agent agent = ctx.getBean(Agent.class);
                     assertThat(agent.model().info().provider()).isEqualTo("anthropic");
                     assertThat(agent.options().thinkingLevel()).isNull();
-                    assertThat(agent.systemPrompt()).isEqualTo("You are Ji.");
+                    assertThat(agent.systemPrompt()).isEqualTo("You are Ji.\n\nCustomized.");
                     assertThat(agent.maxTurns()).isEqualTo(12);
+                    assertThat(agent.maxHandoffs()).isEqualTo(4);
                     assertThat(agent.interceptors()).anyMatch(Compactor.class::isInstance);
                     ModelRegistry registry = ctx.getBean(ModelRegistry.class);
                     assertThat(registry.find("deepseek", "deepseek-v4-pro")).isPresent();
                     assertThat(registry.find("anthropic", "claude-sonnet-5-5")).isPresent();
                     JiProperties props = ctx.getBean(JiProperties.class);
+                    assertThat(props.models().get("claude").headers()).containsEntry("x-tenant", "acme");
                     assertThat(props.models().get("claude").extraBody())
                             .containsEntry("cache_control", Map.of("type", "ephemeral", "ttl", "1h"));
+                    assertThat(props.models().get("claude").toString())
+                            .doesNotContain("test-ant-key")
+                            .contains("apiKey=***");
                     assertThat(registry.find("gemini", "gemini-2.5-pro")).isPresent();
                 });
 
@@ -160,6 +168,12 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.agent.model");
                 });
+
+        // Negative numeric guardrails fail fast during property binding
+        runner.withPropertyValues("ji.agent.max-turns=-1")
+                .run(ctx -> assertThat(ctx).hasFailed());
+        runner.withPropertyValues("ji.mcp.max-output-chars=-5")
+                .run(ctx -> assertThat(ctx).hasFailed());
     }
 
     @Test
@@ -199,6 +213,7 @@ class JiAutoConfigurationTest {
                 .withBean("faultySession", SessionEvent.Listener.class, () -> ev -> {
                     throw new RuntimeException("session listener boom");
                 })
+                .withBean(SessionManagerBuilderCustomizer.class, () -> b -> b.cwd("/custom/spring"))
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(LazyToolConfig.LAZY_CREATED.get()).isFalse();
@@ -206,6 +221,11 @@ class JiAutoConfigurationTest {
                     try (var session = manager.open("spring-1")) {
                         assertThat(session.run("Weather?").text()).isEqualTo("Sunny in Tokyo!");
                     }
+                    assertThat(ctx.getBean(SessionStore.class).loadHeader("spring-1"))
+                            .isPresent()
+                            .get()
+                            .extracting(h -> h.cwd())
+                            .isEqualTo("/custom/spring");
                     assertThat(aopCalls.get()).isEqualTo(1);
                     assertThat(agentEvents).anyMatch(AgentEvent.AgentEnd.class::isInstance);
                     assertThat(sessionEvents).anyMatch(SessionEvent.Started.class::isInstance);
@@ -250,6 +270,58 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).doesNotHaveBean(Workspace.class);
                     assertThat(ctx).doesNotHaveBean(SessionStore.class);
                 });
+
+        // Blank ji.models.<name>.model fails fast at startup with clear diagnostic
+        runner.withPropertyValues("ji.models.broken.api-key=secret").run(ctx -> {
+            assertThat(ctx).hasFailed();
+            assertThat(ctx.getStartupFailure()).hasMessageContaining("ji.models.broken.model");
+        });
+
+        // Compatible model without explicit provider defaults provider to its logical bean name
+        runner.withPropertyValues(
+                        "ji.models.ollama.base-url=http://localhost:11434/v1",
+                        "ji.models.ollama.model=llama3",
+                        "ji.models.ollama.api-key=local",
+                        "ji.models.ollama.ttfb-timeout=15s",
+                        "ji.models.ollama.idle-timeout=30s",
+                        "ji.models.ollama.total-timeout=90s")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    ChatModel ollama = ctx.getBean("ollama", ChatModel.class);
+                    assertThat(ollama.info().provider()).isEqualTo("ollama");
+                });
+
+        // Workspace without explicit ji.workspace.tools defaults safely to NONE (zero file/bash tools)
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("safe")))
+                .withPropertyValues("ji.workspace.path=" + workspace)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBean(Agent.class).tools()).isEmpty();
+                });
+
+        // Configured ji.mcp.servers.* without MCP SDK on classpath fails fast instead of silently skipping
+        runner.withClassLoader(new FilteredClassLoader("io.modelcontextprotocol."))
+                .withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
+                });
+
+        // McpServerProps redacts secrets in toString()
+        var serverProps = new JiProperties.McpServerProps(
+                JiProperties.McpTransport.HTTP,
+                null,
+                List.of(),
+                Map.of("API_TOKEN", "secret-env"),
+                "https://mcp.example.test",
+                Map.of("Authorization", "Bearer secret-hdr", "X-Env", "prod"),
+                java.time.Duration.ofSeconds(10),
+                JiProperties.McpProtocol.AUTO);
+        assertThat(serverProps.toString())
+                .doesNotContain("secret-env")
+                .doesNotContain("secret-hdr")
+                .contains("X-Env=prod");
     }
 
     private static Message.Assistant textReply(String text) {
