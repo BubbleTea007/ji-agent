@@ -6,6 +6,7 @@ import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -41,11 +42,11 @@ import io.github.bubbletea007.ji.session.SessionStore;
  */
 public final class JsonlSessionStore implements SessionStore {
     private static final int LOCK_STRIPES = 64;
+    private static final ReentrantLock[] LOCK_STRIPES_ARRAY = createStripes();
     private static final Pattern VALID_ID = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?");
 
     private final Path directory;
     private final boolean fsync;
-    private final ReentrantLock[] lockStripes = createStripes();
 
     private static ReentrantLock[] createStripes() {
         ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
@@ -273,36 +274,71 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    /** Truncates the incomplete trailing non-blank line so subsequent appends never concatenate onto garbage. */
-    private void truncateTrailingCorruptLine(Path file) {
+    /**
+     * Best-effort truncation of an incomplete trailing line. The decision is re-validated under the
+     * exclusive file lock: if the last line now parses as a complete {@link SessionEntry}, a
+     * concurrent writer finished it after this reader's stale snapshot and nothing is truncated.
+     */
+    void truncateTrailingCorruptLine(Path file) {
         try (FileChannel ch = openChannelNoFollow(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock ignored = ch.lock()) {
             long size = ch.size();
             if (size <= 0) return;
-            ByteBuffer one = ByteBuffer.allocate(1);
-            long pos = size - 1;
-            // Skip any trailing whitespace/newlines after the corrupt line
-            while (pos >= 0) {
-                one.clear();
-                ch.position(pos).read(one);
-                byte b = one.get(0);
-                if (b != '\n' && b != '\r' && b != ' ' && b != '\t') break;
-                pos--;
+            long contentEnd = lastContentByteOffset(ch, size);
+            if (contentEnd < 0) {
+                ch.truncate(0);
+                if (fsync) ch.force(false);
+                return;
             }
-            // Walk back to the newline ending the previous valid line
-            while (pos >= 0) {
-                one.clear();
-                ch.position(pos).read(one);
-                if (one.get(0) == '\n') {
-                    ch.truncate(pos + 1);
-                    if (fsync) ch.force(false);
-                    return;
-                }
-                pos--;
-            }
-            ch.truncate(0);
+            long lineStart = lastNewlineOffset(ch, contentEnd) + 1;
+            if (lineIsComplete(ch, lineStart, contentEnd + 1)) return;
+            ch.truncate(lineStart);
             if (fsync) ch.force(false);
+        } catch (OverlappingFileLockException ignored) {
+            // Another lock holder inside this JVM owns the file; self-healing is not our job here.
         } catch (IOException ignored) {
+        }
+    }
+
+    /** Returns the offset of the last byte that is not JSONL-insignificant whitespace, or {@code -1}. */
+    private static long lastContentByteOffset(FileChannel ch, long size) throws IOException {
+        ByteBuffer one = ByteBuffer.allocate(1);
+        for (long pos = size - 1; pos >= 0; pos--) {
+            one.clear();
+            ch.position(pos).read(one);
+            byte b = one.get(0);
+            if (b != '\n' && b != '\r' && b != ' ' && b != '\t') return pos;
+        }
+        return -1;
+    }
+
+    /** Returns the offset of the newline terminating the previous line, or {@code -1} when absent. */
+    private static long lastNewlineOffset(FileChannel ch, long contentEnd) throws IOException {
+        ByteBuffer one = ByteBuffer.allocate(1);
+        for (long pos = contentEnd - 1; pos >= 0; pos--) {
+            one.clear();
+            ch.position(pos).read(one);
+            if (one.get(0) == '\n') return pos;
+        }
+        return -1;
+    }
+
+    /** Re-parses the last line under the lock; a successful parse means a peer completed the write. */
+    private static boolean lineIsComplete(FileChannel ch, long start, long end) throws IOException {
+        int length = Math.toIntExact(end - start);
+        if (length <= 0) return false;
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        ch.position(start);
+        while (buf.hasRemaining() && ch.read(buf) >= 0) {
+            // FileChannel.read may perform short reads; keep filling.
+        }
+        String line = new String(buf.array(), 0, buf.position(), StandardCharsets.UTF_8).strip();
+        if (line.isEmpty()) return false;
+        try {
+            SessionEntry.fromJson(line);
+            return true;
+        } catch (JiException e) {
+            return false;
         }
     }
 
@@ -321,10 +357,16 @@ public final class JsonlSessionStore implements SessionStore {
 
     private <R> R withLock(String sessionId, String action, IoOp<R> op) {
         validateIdentifier(sessionId, "sessionId");
-        ReentrantLock lock = lockStripes[(sessionId.hashCode() & Integer.MAX_VALUE) % LOCK_STRIPES];
+        Path file = directory.resolve(sessionId + ".jsonl");
+        ReentrantLock lock = LOCK_STRIPES_ARRAY[(file.toString().hashCode() & Integer.MAX_VALUE) % LOCK_STRIPES];
         lock.lock();
         try {
-            return op.run(directory.resolve(sessionId + ".jsonl"));
+            return op.run(file);
+        } catch (OverlappingFileLockException e) {
+            throw new JiException(
+                    JiException.Code.SESSION,
+                    "Session file " + file + " is already locked by another holder inside this JVM",
+                    e);
         } catch (IOException e) {
             throw new JiException(JiException.Code.SESSION, "Cannot " + action + " session " + sessionId, e);
         } finally {

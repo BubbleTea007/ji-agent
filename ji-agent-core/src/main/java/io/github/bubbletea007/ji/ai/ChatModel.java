@@ -169,6 +169,7 @@ public interface ChatModel {
             public Message.Assistant chat(
                     Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
                 Consumer<AssistantEvent> sink = onEvent == null ? e -> {} : onEvent;
+                CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
                 JiException lastError = null;
                 for (int i = 0; i < immutableChain.size(); i++) {
                     ChatModel target = immutableChain.get(i);
@@ -177,7 +178,7 @@ public interface ChatModel {
                             ? request
                             : new Request(target.info(), request.prompt(), request.options(), request.sessionId());
                     try {
-                        return target.chat(targetReq, cancellation, ev -> {
+                        return target.chat(targetReq, cancel, ev -> {
                             emitted.set(true);
                             sink.accept(ev);
                         });

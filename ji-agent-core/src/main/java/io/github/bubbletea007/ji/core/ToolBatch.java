@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -151,13 +152,18 @@ record ToolBatch(
             CompletableFuture<Entry> future = new CompletableFuture<>();
             Preflight preflight = new Preflight(sink, future);
             if (preflights.putIfAbsent(call.id(), preflight) != null) return;
-            executor.execute(() -> {
-                try {
-                    future.complete(workerBatch.executeTimed(call, workerBatch.declaredTools, parentId, sink, 0));
-                } catch (Throwable t) {
-                    future.completeExceptionally(t);
-                }
-            });
+            try {
+                executor.execute(() -> {
+                    try {
+                        future.complete(workerBatch.executeTimed(call, workerBatch.declaredTools, parentId, sink, 0));
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                });
+            } catch (RejectedExecutionException rejected) {
+                // Eager dispatch is an optimization only: drop the preflight and let the main batch run it.
+                preflights.remove(call.id(), preflight);
+            }
         }
 
         Preflight take(String toolCallId) {
@@ -338,14 +344,26 @@ record ToolBatch(
                 preflight.sink().attach(serialEmit);
             }
             int idx = i;
-            submitted++;
-            completion.submit(() -> {
-                Entry e = preflight != null
-                        ? preflight.await(c, cancel)
-                        : executeTimed(c, declaredTools, parentId, serialEmit, 0);
-                if (e.terminalError() != null) cancel.cancel();
-                return new IndexedEntry(idx, c, e);
-            });
+            try {
+                completion.submit(() -> {
+                    Entry e = preflight != null
+                            ? preflight.await(c, cancel)
+                            : executeTimed(c, declaredTools, parentId, serialEmit, 0);
+                    if (e.terminalError() != null) cancel.cancel();
+                    return new IndexedEntry(idx, c, e);
+                });
+                submitted++;
+            } catch (RejectedExecutionException rejected) {
+                Entry e;
+                if (preflight != null) {
+                    e = preflight.await(c, cancel);
+                    if (e.terminalError() != null) cancel.cancel();
+                } else {
+                    e = skippedEntry(c, "Executor rejected tool task", 0, null);
+                }
+                serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
+                ordered[idx] = e;
+            }
         }
         for (int done = 0; done < submitted; done++) {
             try {

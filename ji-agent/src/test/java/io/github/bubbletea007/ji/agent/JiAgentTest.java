@@ -1,8 +1,12 @@
 package io.github.bubbletea007.ji.agent;
 
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -10,6 +14,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
@@ -335,5 +344,89 @@ class JiAgentTest {
                         List.of(Content.text(text)), info.provider(), info.id(), Usage.ZERO, StopReason.STOP, null);
             }
         };
+    }
+
+    private static SessionEntry.Custom entry(String id, String parentId) {
+        return new SessionEntry.Custom(id, parentId, Instant.now(), "test", Map.of("k", "v"));
+    }
+
+    @Test
+    void storeTailHealingKeepsCompleteEntryWrittenByAnotherProcess() throws Exception {
+        JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("heal-complete"));
+        store.append("s1", entry("e1", null));
+        store.append("s1", entry("e2", "e1"));
+        Path file = store.directory().resolve("s1.jsonl");
+
+        byte[] before = Files.readAllBytes(file);
+        store.truncateTrailingCorruptLine(file);
+
+        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    }
+
+    @Test
+    void storeTailHealingRemovesOnlyIncompleteTail() throws Exception {
+        JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("heal-partial"));
+        store.append("s1", entry("e1", null));
+        Path file = store.directory().resolve("s1.jsonl");
+        Files.write(
+                file, "{\"type\":\"custom\",\"id\":\"e2\"".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+
+        assertThat(store.load("s1")).extracting(SessionEntry::id).containsExactly("e1");
+        assertThat(Files.readString(file)).doesNotContain("\"e2\"");
+    }
+
+    @Test
+    void storeTailHealingClearsWhitespaceOnlyFile() throws Exception {
+        JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("heal-blank"));
+        Files.createDirectories(store.directory());
+        Path file = store.directory().resolve("s1.jsonl");
+        Files.writeString(file, " \n\t\n");
+
+        store.truncateTrailingCorruptLine(file);
+
+        assertThat(Files.size(file)).isZero();
+    }
+
+    @Test
+    void storeReportsInProcessLockConflictAsSessionError() throws Exception {
+        JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("lock-conflict"));
+        store.append("s1", entry("e1", null));
+        Path file = store.directory().resolve("s1.jsonl");
+
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                FileLock ignored = channel.lock()) {
+            assertThatThrownBy(() -> store.append("s1", entry("e2", "e1")))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
+        }
+    }
+
+    @Test
+    void derivedStoreInstancesShareInProcessLocks() throws Exception {
+        Path dir = workspace.resolve("shared-stripes");
+        JsonlSessionStore first = new JsonlSessionStore(dir);
+        JsonlSessionStore second = first.withFsync(true);
+        int perThread = 40;
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<?> writerA = pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < perThread; i++) first.append("s1", entry("a" + i, null));
+                return null;
+            });
+            Future<?> writerB = pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < perThread; i++) second.append("s1", entry("b" + i, null));
+                return null;
+            });
+            start.countDown();
+            writerA.get(30, TimeUnit.SECONDS);
+            writerB.get(30, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(first.load("s1")).hasSize(perThread * 2);
     }
 }

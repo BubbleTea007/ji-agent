@@ -1,11 +1,20 @@
 package io.github.bubbletea007.ji.ai;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,6 +22,7 @@ import org.junit.jupiter.api.Test;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.sun.net.httpserver.HttpServer;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.containing;
@@ -796,5 +806,150 @@ class ProvidersTest {
         assertThatThrownBy(() -> BoundedRegex.find(
                         BoundedRegex.compile(backrefEvil), adversarial, java.time.Duration.ofMillis(10), null))
                 .isInstanceOf(BoundedRegex.RegexTimeoutException.class);
+    }
+
+    private record StalledServer(HttpServer server, ExecutorService executor) implements AutoCloseable {
+        String baseUrl() {
+            return "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
+
+    private static StalledServer stalledErrorServer(
+            int status, String partialBody, CountDownLatch entered, CountDownLatch release) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(executor);
+        server.createContext("/v1/chat/completions", exchange -> {
+            try {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(status, 1024);
+                exchange.getResponseBody().write(partialBody.getBytes(StandardCharsets.UTF_8));
+                exchange.getResponseBody().flush();
+                entered.countDown();
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        return new StalledServer(server, executor);
+    }
+
+    @Test
+    void nonSuccessErrorBodyIsBoundedByTheStreamWatchdog() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        StalledServer stalled = stalledErrorServer(500, "{\"error\":{\"message\":\"stalled\"}", entered, release);
+        try {
+            ChatModel model = Models.compatible("local", stalled.baseUrl(), "m")
+                    .apiKey("k")
+                    .timeouts(Timeouts.of(Duration.ofSeconds(2), Duration.ofMillis(200), null))
+                    .build();
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> model.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TIMEOUT));
+            assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(5));
+        } finally {
+            release.countDown();
+            stalled.close();
+        }
+    }
+
+    @Test
+    void totalBudgetCoversNonSuccessErrorBodyRead() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        StalledServer stalled = stalledErrorServer(429, "{\"error\":", entered, release);
+        try {
+            ChatModel model = Models.compatible("local", stalled.baseUrl(), "m")
+                    .apiKey("k")
+                    .timeouts(Timeouts.of(null, null, Duration.ofMillis(300)))
+                    .build();
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> model.complete(Prompt.of("hi")))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TIMEOUT));
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(5));
+        } finally {
+            release.countDown();
+            stalled.close();
+        }
+    }
+
+    @Test
+    void cancellationAbortsDuringNonSuccessErrorBodyRead() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        StalledServer stalled = stalledErrorServer(503, "{\"error\":", entered, release);
+        try {
+            ChatModel model = Models.compatible("local", stalled.baseUrl(), "m")
+                    .apiKey("k")
+                    .timeouts(Timeouts.of(Duration.ofSeconds(5), Duration.ofSeconds(5), null))
+                    .build();
+            CancellationToken token = new CancellationToken();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread worker = Thread.ofVirtual().start(() -> {
+                try {
+                    model.chat(Prompt.of("hi"), ChatOptions.defaults(), token, null);
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            });
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            token.cancel();
+            worker.join(Duration.ofSeconds(5));
+            assertThat(worker.isAlive()).isFalse();
+            assertThat(failure.get())
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
+        } finally {
+            release.countDown();
+            stalled.close();
+        }
+    }
+
+    @Test
+    void fallbackNormalizesNullCancellationToken() {
+        AtomicReference<CancellationToken> received = new AtomicReference<>();
+        ChatModel failing = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("p1", "m1");
+            }
+
+            @Override
+            public Message.Assistant chat(Request r, CancellationToken c, Consumer<AssistantEvent> e) {
+                throw new JiException(JiException.Code.PROVIDER, "fail");
+            }
+        };
+        ChatModel backup = new ChatModel() {
+            @Override
+            public ModelInfo info() {
+                return ModelInfo.of("p2", "m2");
+            }
+
+            @Override
+            public Message.Assistant chat(Request r, CancellationToken c, Consumer<AssistantEvent> e) {
+                received.set(c);
+                return Message.Assistant.of("ok");
+            }
+        };
+        assertThat(failing.withFallback(backup)
+                        .chat(Prompt.of("hi"), ChatOptions.defaults(), null, null)
+                        .text())
+                .isEqualTo("ok");
+        assertThat(received.get()).isNotNull();
+        assertThat(received.get().isCancelled()).isFalse();
     }
 }

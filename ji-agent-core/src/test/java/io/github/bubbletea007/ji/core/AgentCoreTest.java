@@ -10,6 +10,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -878,5 +880,92 @@ class AgentCoreTest {
         child.close();
         assertThat(child.isCancelled()).isFalse();
         assertThat(timeoutFired.get()).isZero();
+    }
+
+    @Test
+    void rejectedParallelToolSubmissionDegradesToToolErrorWithoutHanging() {
+        FauxChatModel model = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("c1", "first", Map.of()), Content.toolCall("c2", "second", Map.of())),
+                        "faux",
+                        "faux-model",
+                        new Usage(1, 1, 0, 0, 0, 2),
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("done");
+        AgentTool<Map<String, Object>> first = AgentTool.ofMap(
+                "first", "First", io.github.bubbletea007.ji.ai.Schema.emptyObject(), (a, c) -> ToolResult.text("one"));
+        AgentTool<Map<String, Object>> second = AgentTool.ofMap(
+                "second",
+                "Second",
+                io.github.bubbletea007.ji.ai.Schema.emptyObject(),
+                (a, c) -> ToolResult.text("two"));
+        AtomicInteger submissions = new AtomicInteger();
+        Executor rejecting = task -> {
+            if (submissions.getAndIncrement() == 0) {
+                Agent.DEFAULT_EXECUTOR.execute(task);
+            } else {
+                throw new RejectedExecutionException("saturated");
+            }
+        };
+        List<AgentEvent> events = new CopyOnWriteArrayList<>();
+
+        AgentResponse response = Agent.builder(model)
+                .tools(first, second)
+                .executor(rejecting)
+                .onEvent(events::add)
+                .build()
+                .run("go");
+
+        assertThat(response.text()).isEqualTo("done");
+        List<String> started = events.stream()
+                .filter(AgentEvent.ToolExecutionStart.class::isInstance)
+                .map(e -> ((AgentEvent.ToolExecutionStart) e).toolCall().id())
+                .toList();
+        List<String> ended = events.stream()
+                .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                .map(e -> ((AgentEvent.ToolExecutionEnd) e).toolCall().id())
+                .toList();
+        assertThat(started).hasSize(2);
+        assertThat(ended).containsExactlyInAnyOrderElementsOf(started);
+    }
+
+    @Test
+    void rejectedEagerDispatchFallsBackToTheRegularToolBatch() {
+        FauxChatModel model = new FauxChatModel()
+                .enqueueToolCall("c1", "read_remote", Map.of())
+                .enqueueText("done");
+        AtomicInteger invocations = new AtomicInteger();
+        AgentTool<Map<String, Object>> tool = AgentTool.ofMap(
+                        "read_remote", "Read", io.github.bubbletea007.ji.ai.Schema.emptyObject(), (a, c) -> {
+                            invocations.incrementAndGet();
+                            return ToolResult.text("ok");
+                        })
+                .readOnly();
+        AtomicInteger submissions = new AtomicInteger();
+        Executor rejectingFirst = task -> {
+            if (submissions.getAndIncrement() == 0) {
+                throw new RejectedExecutionException("eager rejected");
+            }
+            Agent.DEFAULT_EXECUTOR.execute(task);
+        };
+        List<AgentEvent> events = new CopyOnWriteArrayList<>();
+
+        AgentResponse response = Agent.builder(model)
+                .tool(tool)
+                .executor(rejectingFirst)
+                .onEvent(events::add)
+                .build()
+                .run("go");
+
+        assertThat(response.text()).isEqualTo("done");
+        assertThat(invocations.get()).isEqualTo(1);
+        List<ToolResult> results = events.stream()
+                .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                .map(e -> ((AgentEvent.ToolExecutionEnd) e).result())
+                .toList();
+        assertThat(results).hasSize(1);
+        assertThat(results.getFirst().isError()).isFalse();
+        assertThat(results.getFirst().text()).isEqualTo("ok");
     }
 }

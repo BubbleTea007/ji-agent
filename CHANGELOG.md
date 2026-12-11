@@ -40,6 +40,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Windows path & test portability**: Normalized relative paths emitted by `StandardTools` (`find`, `grep`) and `WorkspaceResources` to forward slashes (`/`) across platforms, and made the `JiAgentTest` bash timeout test cross-platform.
 - **Session test accessor alignment**: Updated `JiSessionTest` to use `AgentSession.agent()`.
+- **Non-2xx error-body bounds**: The stream watchdog and cancellation subscription are now installed immediately after response headers, before status classification, so a stalled 4xx/5xx body is bounded by `idle`/`total` timeouts and aborts on cancellation; mid-body disconnects still preserve the original `AUTH`/`PROVIDER` status classification, and an exception thrown by a `responseObserver` no longer leaks the response stream.
+- **JSONL tail self-healing race**: Truncation re-parses the last line under the exclusive `FileLock` and skips truncation when a concurrent writer completed it, preventing loss of a complete entry; empty/whitespace-only files truncate safely.
+- **Session-store lock scope**: `JsonlSessionStore` stripe locks are now static and keyed by the normalized session file path, so `withFsync(...)` derivatives and multiple store instances in one JVM serialize consistently; in-process `OverlappingFileLockException` conflicts surface as `JiException(SESSION)` on writes while read-side self-healing stays best-effort.
+- **Executor rejection resilience**: Parallel tool submission and eager dispatch now degrade gracefully on `RejectedExecutionException` (paired tool events, no unbounded `completion.take()` wait, and eager fallback to the regular batch) instead of hanging or aborting the stream.
+- **Fallback cancellation normalization**: `ChatModel.withFallback(...)` normalizes a `null` `CancellationToken` to `CancellationToken.none()`, matching `withRetry(...)`.
 
 ### Security
 - `Workspace.of(Path)` defaults to path-confined `ToolsMode.READ_ONLY`; destructive write/edit tools and non-OS-sandboxed `bash` require explicit opt-in (`Workspace.allTools(Path)` or `ji.workspace.tools: all`).
