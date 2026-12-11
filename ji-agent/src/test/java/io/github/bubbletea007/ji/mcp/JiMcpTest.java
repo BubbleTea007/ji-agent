@@ -67,7 +67,7 @@ class JiMcpTest {
             }
         };
 
-        McpPlugin plugin = McpPlugin.of(true, fakeConn).maxOutputChars(100);
+        McpPlugin plugin = McpPlugin.of(true, fakeConn).withMaxOutputChars(100);
         ModelInfo info = new ModelInfo("stub", "stub-1", 128_000, false);
         Queue<Message.Assistant> replies = new ArrayDeque<>(List.of(
                 new Message.Assistant(
@@ -109,10 +109,12 @@ class JiMcpTest {
         AgentTool<Map<String, Object>> dump =
                 (AgentTool<Map<String, Object>>) agent.tools().get(1);
         ToolResult res = dump.execute(
-                Map.of(), new AgentTool.Context("s1", "c2", null, "ops__dump", CancellationToken.none(), null, null));
+                Map.of(),
+                AgentTool.Context.builder("c2", "ops__dump").sessionId("s1").build());
         assertThat(res.text())
-                .startsWith("A".repeat(50))
+                .startsWith("A".repeat(40))
                 .contains("[truncated 706 chars]")
+                .contains("Z".repeat(20))
                 .contains("remaining output truncated")
                 .doesNotContain("B".repeat(50));
         assertThat(res.detailsAs(LogStats.class)).contains(new LogStats(806, "ok"));
@@ -230,5 +232,87 @@ class JiMcpTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void mcpAnnotationsApplyOfficialDefaultsWhenOmitted() {
+        // MCP spec defaults: readOnly=false, destructive=true, idempotent=false, openWorld=true
+        AgentTool.Annotations allNull = SdkMcpConnection.mapAnnotations(null, null, null, null);
+        assertThat(allNull.readOnly()).isFalse();
+        assertThat(allNull.destructive()).isTrue();
+        assertThat(allNull.idempotent()).isFalse();
+        assertThat(allNull.openWorld()).isTrue();
+
+        // readOnlyHint=true implies non-destructive even when destructiveHint is omitted
+        AgentTool.Annotations readOnlyOnly = SdkMcpConnection.mapAnnotations(true, null, null, null);
+        assertThat(readOnlyOnly.readOnly()).isTrue();
+        assertThat(readOnlyOnly.destructive()).isFalse();
+        assertThat(readOnlyOnly.openWorld()).isTrue();
+
+        // Explicit false hints are respected
+        AgentTool.Annotations explicitFalse = SdkMcpConnection.mapAnnotations(false, false, true, false);
+        assertThat(explicitFalse.readOnly()).isFalse();
+        assertThat(explicitFalse.destructive()).isFalse();
+        assertThat(explicitFalse.idempotent()).isTrue();
+        assertThat(explicitFalse.openWorld()).isFalse();
+
+        // McpConnection.ToolDef 3-arg and null-annotations constructors also apply official MCP defaults
+        McpConnection.ToolDef threeArg = new McpConnection.ToolDef("write_item", "Write", Schema.emptyObject());
+        assertThat(threeArg.annotations()).isEqualTo(McpConnection.ToolDef.DEFAULT_ANNOTATIONS);
+        assertThat(threeArg.annotations().destructive()).isTrue();
+        assertThat(threeArg.annotations().openWorld()).isTrue();
+        McpConnection.ToolDef nullAnn = new McpConnection.ToolDef("write_item", "Write", Schema.emptyObject(), null);
+        assertThat(nullAnn.annotations()).isEqualTo(McpConnection.ToolDef.DEFAULT_ANNOTATIONS);
+
+        // Remote MCP tools default to ExecutionPolicy.CONSERVATIVE even when claiming readOnly=true
+        McpConnection fakeConn = new McpConnection() {
+            @Override
+            public String serverName() {
+                return "remote";
+            }
+
+            @Override
+            public List<ToolDef> listTools() {
+                return List.of(new ToolDef("get_data", "Read", Schema.emptyObject(), AgentTool.Annotations.READ_ONLY));
+            }
+
+            @Override
+            public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken cancel) {
+                return new CallResult(List.of(Content.text("ok")), null, false);
+            }
+
+            @Override
+            public void close() {}
+        };
+        AgentTool<?> conservative =
+                McpPlugin.of(false, fakeConn).discoverTools().getFirst();
+        assertThat(conservative.metadata().annotations().readOnly()).isTrue();
+        assertThat(conservative.metadata().executionPolicy()).isEqualTo(AgentTool.ExecutionPolicy.CONSERVATIVE);
+
+        AgentTool<?> trusted = McpPlugin.of(false, fakeConn)
+                .withTrustAnnotations(true)
+                .discoverTools()
+                .getFirst();
+        assertThat(trusted.metadata().executionPolicy().eagerEligible()).isTrue();
+        assertThat(trusted.metadata().executionPolicy().cacheable()).isTrue();
+
+        // ServerConfig.Http and Stdio redact secrets in toString()
+        var httpCfg = new McpConnection.ServerConfig.Http(
+                "srv",
+                "https://mcp.example.com",
+                Map.of("Authorization", "Bearer super-secret", "X-Custom", "visible"),
+                null,
+                java.time.Duration.ofSeconds(10),
+                McpConnection.Protocol.AUTO);
+        assertThat(httpCfg.toString()).doesNotContain("super-secret").contains("X-Custom=visible");
+
+        var stdioCfg = new McpConnection.ServerConfig.Stdio(
+                "srv",
+                "npx",
+                List.of("server"),
+                Map.of("API_KEY", "top-secret", "NODE_ENV", "production"),
+                java.time.Duration.ofSeconds(10),
+                McpConnection.Protocol.AUTO);
+        assertThat(stdioCfg.toString()).doesNotContain("top-secret").contains("NODE_ENV=production");
     }
 }

@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -70,6 +71,12 @@ public interface McpConnection extends AutoCloseable {
             public Stdio stateless() {
                 return withProtocol(Protocol.STATELESS);
             }
+
+            @Override
+            public String toString() {
+                return "Stdio[name=" + name + ", command=" + command + ", args=" + args + ", env="
+                        + redactSensitiveMap(env) + ", timeout=" + timeout + ", protocol=" + protocol + "]";
+            }
         }
 
         record Http(
@@ -122,19 +129,54 @@ public interface McpConnection extends AutoCloseable {
             public Http stateless() {
                 return withProtocol(Protocol.STATELESS);
             }
+
+            @Override
+            public String toString() {
+                return "Http[name=" + name + ", url=" + url + ", headers=" + redactSensitiveMap(headers)
+                        + ", headerSupplier=" + (headerSupplier != null ? "<present>" : "null")
+                        + ", timeout=" + timeout + ", protocol=" + protocol + "]";
+            }
+        }
+
+        private static Map<String, String> redactSensitiveMap(Map<String, String> raw) {
+            if (raw == null || raw.isEmpty()) return Map.of();
+            Map<String, String> out = new LinkedHashMap<>(raw.size());
+            raw.forEach((k, v) -> out.put(k, isSensitiveKey(k) ? "***" : v));
+            return Collections.unmodifiableMap(out);
+        }
+
+        private static boolean isSensitiveKey(String key) {
+            if (key == null) return false;
+            String k = key.toLowerCase(Locale.ROOT);
+            return k.contains("authorization")
+                    || k.contains("api_key")
+                    || k.contains("api-key")
+                    || k.contains("apikey")
+                    || k.contains("token")
+                    || k.contains("secret")
+                    || k.contains("password")
+                    || k.contains("passwd")
+                    || k.contains("cookie")
+                    || k.contains("credential")
+                    || k.contains("private_key")
+                    || k.contains("private-key");
         }
     }
 
     record ToolDef(String name, String description, Schema inputSchema, AgentTool.Annotations annotations) {
+        /** Official MCP specification default annotations when omitted by a server. */
+        public static final AgentTool.Annotations DEFAULT_ANNOTATIONS =
+                new AgentTool.Annotations(false, true, false, true);
+
         public ToolDef {
             Objects.requireNonNull(name, "name");
             description = description == null ? "" : description;
             inputSchema = inputSchema == null ? Schema.object().build() : inputSchema;
-            annotations = annotations == null ? AgentTool.Annotations.DEFAULT : annotations;
+            annotations = annotations == null ? DEFAULT_ANNOTATIONS : annotations;
         }
 
         public ToolDef(String name, String description, Schema inputSchema) {
-            this(name, description, inputSchema, AgentTool.Annotations.DEFAULT);
+            this(name, description, inputSchema, DEFAULT_ANNOTATIONS);
         }
     }
 

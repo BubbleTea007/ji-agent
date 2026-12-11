@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -35,7 +37,10 @@ import io.github.bubbletea007.ji.core.AgentTool;
 final class SdkMcpConnection {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final McpJsonMapper JSON = new JacksonMcpJsonMapper(MAPPER);
-    private static final String CLIENT_VERSION = OptionalVersion.resolve();
+    private static final String CLIENT_VERSION = resolveVersion();
+
+    private static final AgentTool.Annotations MCP_DEFAULT_ANNOTATIONS =
+            new AgentTool.Annotations(false, true, false, true);
 
     private SdkMcpConnection() {}
 
@@ -71,7 +76,39 @@ final class SdkMcpConnection {
             throw new JiException(
                     JiException.Code.TOOL, "Failed to initialize MCP server '" + config.name() + "'", error);
         }
-        return new SessionAdapter(config, client);
+        return new Adapter(
+                config.name(),
+                cursor -> {
+                    McpSchema.ListToolsResult r = cursor == null ? client.listTools() : client.listTools(cursor);
+                    if (r == null) return null;
+                    List<McpConnection.ToolDef> defs = r.tools() == null
+                            ? List.of()
+                            : r.tools().stream()
+                                    .map(t -> new McpConnection.ToolDef(
+                                            t.name(),
+                                            t.description(),
+                                            Schema.fromMap(t.inputSchema()),
+                                            t.annotations() == null
+                                                    ? MCP_DEFAULT_ANNOTATIONS
+                                                    : mapAnnotations(
+                                                            t.annotations().readOnlyHint(),
+                                                            t.annotations().destructiveHint(),
+                                                            t.annotations().idempotentHint(),
+                                                            t.annotations().openWorldHint())))
+                                    .toList();
+                    return new Page(defs, r.nextCursor());
+                },
+                (toolName, args) -> {
+                    McpSchema.CallToolResult raw = client.callTool(McpSchema.CallToolRequest.builder(toolName)
+                            .arguments(args)
+                            .build());
+                    if (raw == null) return new McpConnection.CallResult(List.of(), null, false);
+                    return new McpConnection.CallResult(
+                            mapLegacyContent(raw.content()),
+                            toStructuredMap(raw.structuredContent()),
+                            Boolean.TRUE.equals(raw.isError()));
+                },
+                client::closeGracefully);
     }
 
     private static McpConnection connectStateless(McpConnection.ServerConfig config) {
@@ -92,177 +129,145 @@ final class SdkMcpConnection {
             throw new JiException(
                     JiException.Code.TOOL, "Failed to discover stateless MCP server '" + config.name() + "'", error);
         }
-        return new StatelessAdapter(config, client, transport instanceof AutoCloseable c ? c : null);
-    }
-
-    private static final class SessionAdapter implements McpConnection {
-        private final ServerConfig config;
-        private final McpSyncClient client;
-
-        private SessionAdapter(ServerConfig config, McpSyncClient client) {
-            this.config = config;
-            this.client = client;
-        }
-
-        @Override
-        public String serverName() {
-            return config.name();
-        }
-
-        @Override
-        public List<ToolDef> listTools() {
-            try {
-                List<ToolDef> defs = new ArrayList<>();
-                String cursor = null;
-                do {
-                    McpSchema.ListToolsResult result = cursor == null ? client.listTools() : client.listTools(cursor);
-                    if (result == null) break;
-                    if (result.tools() != null) {
-                        for (McpSchema.Tool tool : result.tools()) {
-                            defs.add(new ToolDef(
-                                    tool.name(),
-                                    tool.description(),
-                                    Schema.fromMap(tool.inputSchema()),
-                                    mapLegacyAnnotations(tool.annotations())));
-                        }
-                    }
-                    cursor = result.nextCursor();
-                } while (cursor != null && !cursor.isBlank());
-                return List.copyOf(defs);
-            } catch (RuntimeException error) {
-                throw new JiException(
-                        JiException.Code.TOOL, "Failed to list tools from MCP server '" + config.name() + "'", error);
-            }
-        }
-
-        @Override
-        public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal) {
-            if (signal != null) signal.throwIfCancelled();
-            McpSchema.CallToolResult raw;
-            try {
-                raw = client.callTool(McpSchema.CallToolRequest.builder(toolName)
-                        .arguments(arguments == null ? Map.of() : arguments)
-                        .build());
-            } catch (RuntimeException error) {
-                throw new JiException(
-                        JiException.Code.TOOL,
-                        "MCP tool '" + toolName + "' on '" + config.name() + "' failed: " + error.getMessage(),
-                        error);
-            }
-            if (signal != null) signal.throwIfCancelled();
-            if (raw == null) return new CallResult(List.of(), null, false);
-            List<Content> blocks = new ArrayList<>();
-            if (raw.content() != null) {
-                for (McpSchema.Content item : raw.content()) {
-                    if (item instanceof McpSchema.TextContent text) {
-                        blocks.add(new Content.Text(text.text()));
-                    } else if (item instanceof McpSchema.ImageContent img) {
-                        blocks.add(new Content.Image(img.data(), img.mimeType()));
-                    } else if (item instanceof McpSchema.EmbeddedResource er
-                            && er.resource() instanceof McpSchema.TextResourceContents trc) {
-                        blocks.add(new Content.Text(trc.text()));
-                    } else if (item != null) {
-                        blocks.add(new Content.Text(item.toString()));
-                    }
-                }
-            }
-            Map<String, Object> structured = toStructuredMap(raw.structuredContent());
-            return new CallResult(blocks, structured, Boolean.TRUE.equals(raw.isError()));
-        }
-
-        @Override
-        public void close() {
-            closeQuietly(client::closeGracefully);
-        }
-    }
-
-    private static final class StatelessAdapter implements McpConnection {
-        private final ServerConfig config;
-        private final io.modelcontextprotocol.modern.client.McpSyncClient client;
-        private final AutoCloseable closeableTransport;
-
-        private StatelessAdapter(
-                ServerConfig config,
-                io.modelcontextprotocol.modern.client.McpSyncClient client,
-                AutoCloseable closeableTransport) {
-            this.config = config;
-            this.client = client;
-            this.closeableTransport = closeableTransport;
-        }
-
-        @Override
-        public String serverName() {
-            return config.name();
-        }
-
-        @Override
-        public List<ToolDef> listTools() {
-            try {
-                List<ToolDef> defs = new ArrayList<>();
-                String cursor = null;
-                do {
+        return new Adapter(
+                config.name(),
+                cursor -> {
                     var spec = client.tools();
                     if (cursor != null) spec = spec.cursor(cursor);
-                    io.modelcontextprotocol.modern.McpSchema.ListToolsResult result = spec.list();
-                    if (result == null) break;
-                    if (result.tools() != null) {
-                        for (io.modelcontextprotocol.modern.McpSchema.Tool tool : result.tools()) {
-                            defs.add(new ToolDef(
-                                    tool.name(),
-                                    tool.description(),
-                                    Schema.fromMap(tool.inputSchema()),
-                                    mapModernAnnotations(tool.annotations())));
-                        }
-                    }
-                    cursor = result.nextCursor();
+                    var r = spec.list();
+                    if (r == null) return null;
+                    List<McpConnection.ToolDef> defs = r.tools() == null
+                            ? List.of()
+                            : r.tools().stream()
+                                    .map(t -> new McpConnection.ToolDef(
+                                            t.name(),
+                                            t.description(),
+                                            Schema.fromMap(t.inputSchema()),
+                                            t.annotations() == null
+                                                    ? MCP_DEFAULT_ANNOTATIONS
+                                                    : mapAnnotations(
+                                                            t.annotations().readOnlyHint(),
+                                                            t.annotations().destructiveHint(),
+                                                            t.annotations().idempotentHint(),
+                                                            t.annotations().openWorldHint())))
+                                    .toList();
+                    return new Page(defs, r.nextCursor());
+                },
+                (toolName, args) -> {
+                    var raw = client.tool(toolName).arguments(args).call();
+                    if (raw == null) return new McpConnection.CallResult(List.of(), null, false);
+                    return new McpConnection.CallResult(
+                            mapModernContent(raw.content()),
+                            toStructuredMap(raw.structuredContent()),
+                            Boolean.TRUE.equals(raw.isError()));
+                },
+                transport instanceof AutoCloseable c ? c::close : () -> {});
+    }
+
+    private record Page(List<McpConnection.ToolDef> tools, String nextCursor) {}
+
+    @FunctionalInterface
+    private interface ToolCaller {
+        McpConnection.CallResult call(String toolName, Map<String, Object> args);
+    }
+
+    @FunctionalInterface
+    private interface QuietClose {
+        void run() throws Exception;
+    }
+
+    private static final class Adapter implements McpConnection {
+        private final String serverName;
+        private final Function<String, Page> pageFetcher;
+        private final ToolCaller caller;
+        private final QuietClose closer;
+
+        Adapter(String serverName, Function<String, Page> pageFetcher, ToolCaller caller, QuietClose closer) {
+            this.serverName = serverName;
+            this.pageFetcher = pageFetcher;
+            this.caller = caller;
+            this.closer = closer;
+        }
+
+        @Override
+        public String serverName() {
+            return serverName;
+        }
+
+        @Override
+        public List<ToolDef> listTools() {
+            try {
+                List<ToolDef> defs = new ArrayList<>();
+                String cursor = null;
+                do {
+                    Page page = pageFetcher.apply(cursor);
+                    if (page == null) break;
+                    defs.addAll(page.tools());
+                    cursor = page.nextCursor();
                 } while (cursor != null && !cursor.isBlank());
                 return List.copyOf(defs);
             } catch (RuntimeException error) {
                 throw new JiException(
-                        JiException.Code.TOOL, "Failed to list tools from MCP server '" + config.name() + "'", error);
+                        JiException.Code.TOOL, "Failed to list tools from MCP server '" + serverName + "'", error);
             }
         }
 
         @Override
         public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal) {
             if (signal != null) signal.throwIfCancelled();
-            io.modelcontextprotocol.modern.McpSchema.CallToolResult raw;
-            try {
-                raw = client.tool(toolName)
-                        .arguments(arguments == null ? Map.of() : arguments)
-                        .call();
-            } catch (RuntimeException error) {
-                throw new JiException(
-                        JiException.Code.TOOL,
-                        "MCP tool '" + toolName + "' on '" + config.name() + "' failed: " + error.getMessage(),
-                        error);
-            }
+            CallResult result = runCall(
+                    serverName, toolName, () -> caller.call(toolName, arguments == null ? Map.of() : arguments));
             if (signal != null) signal.throwIfCancelled();
-            if (raw == null) return new CallResult(List.of(), null, false);
-            List<Content> blocks = new ArrayList<>();
-            if (raw.content() != null) {
-                for (io.modelcontextprotocol.modern.McpSchema.Content item : raw.content()) {
-                    if (item instanceof io.modelcontextprotocol.modern.McpSchema.TextContent text) {
-                        blocks.add(new Content.Text(text.text()));
-                    } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.ImageContent img) {
-                        blocks.add(new Content.Image(img.data(), img.mimeType()));
-                    } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.EmbeddedResource er
-                            && er.resource()
-                                    instanceof io.modelcontextprotocol.modern.McpSchema.TextResourceContents trc) {
-                        blocks.add(new Content.Text(trc.text()));
-                    } else if (item != null) {
-                        blocks.add(new Content.Text(item.toString()));
-                    }
-                }
-            }
-            Map<String, Object> structured = toStructuredMap(raw.structuredContent());
-            return new CallResult(blocks, structured, Boolean.TRUE.equals(raw.isError()));
+            return result;
         }
 
         @Override
         public void close() {
-            if (closeableTransport != null) closeQuietly(closeableTransport::close);
+            closeQuietly(closer);
         }
+    }
+
+    private static McpConnection.CallResult runCall(
+            String serverName, String toolName, Supplier<McpConnection.CallResult> action) {
+        try {
+            return action.get();
+        } catch (RuntimeException error) {
+            throw new JiException(
+                    JiException.Code.TOOL,
+                    "MCP tool '" + toolName + "' on '" + serverName + "' failed: " + error.getMessage(),
+                    error);
+        }
+    }
+
+    private static List<Content> mapLegacyContent(List<McpSchema.Content> raw) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        List<Content> blocks = new ArrayList<>(raw.size());
+        for (McpSchema.Content item : raw) {
+            if (item instanceof McpSchema.TextContent t) blocks.add(new Content.Text(t.text()));
+            else if (item instanceof McpSchema.ImageContent img)
+                blocks.add(new Content.Image(img.data(), img.mimeType()));
+            else if (item instanceof McpSchema.EmbeddedResource er
+                    && er.resource() instanceof McpSchema.TextResourceContents trc)
+                blocks.add(new Content.Text(trc.text()));
+            else if (item != null) blocks.add(new Content.Text(item.toString()));
+        }
+        return blocks;
+    }
+
+    private static List<Content> mapModernContent(List<io.modelcontextprotocol.modern.McpSchema.Content> raw) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        List<Content> blocks = new ArrayList<>(raw.size());
+        for (io.modelcontextprotocol.modern.McpSchema.Content item : raw) {
+            if (item instanceof io.modelcontextprotocol.modern.McpSchema.TextContent t)
+                blocks.add(new Content.Text(t.text()));
+            else if (item instanceof io.modelcontextprotocol.modern.McpSchema.ImageContent img)
+                blocks.add(new Content.Image(img.data(), img.mimeType()));
+            else if (item instanceof io.modelcontextprotocol.modern.McpSchema.EmbeddedResource er
+                    && er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.TextResourceContents trc)
+                blocks.add(new Content.Text(trc.text()));
+            else if (item != null) blocks.add(new Content.Text(item.toString()));
+        }
+        return blocks;
     }
 
     private static Map<String, Object> toStructuredMap(Object value) {
@@ -270,23 +275,18 @@ final class SdkMcpConnection {
         return value instanceof Map<?, ?> ? JsonCodec.toMap(value) : Map.of("value", value);
     }
 
-    private static AgentTool.Annotations mapLegacyAnnotations(McpSchema.ToolAnnotations a) {
-        if (a == null) return AgentTool.Annotations.DEFAULT;
-        return new AgentTool.Annotations(
-                Boolean.TRUE.equals(a.readOnlyHint()),
-                Boolean.TRUE.equals(a.destructiveHint()),
-                Boolean.TRUE.equals(a.idempotentHint()),
-                Boolean.TRUE.equals(a.openWorldHint()));
-    }
-
-    private static AgentTool.Annotations mapModernAnnotations(
-            io.modelcontextprotocol.modern.McpSchema.ToolAnnotations a) {
-        if (a == null) return AgentTool.Annotations.DEFAULT;
-        return new AgentTool.Annotations(
-                Boolean.TRUE.equals(a.readOnlyHint()),
-                Boolean.TRUE.equals(a.destructiveHint()),
-                Boolean.TRUE.equals(a.idempotentHint()),
-                Boolean.TRUE.equals(a.openWorldHint()));
+    /**
+     * Maps MCP {@code ToolAnnotations} applying official MCP specification defaults when hints are
+     * omitted ({@code readOnlyHint=false}, {@code destructiveHint=true} unless read-only,
+     * {@code idempotentHint=false}, {@code openWorldHint=true}).
+     */
+    static AgentTool.Annotations mapAnnotations(
+            Boolean readOnly, Boolean destructive, Boolean idempotent, Boolean openWorld) {
+        boolean ro = Boolean.TRUE.equals(readOnly);
+        boolean dest = !ro && !Boolean.FALSE.equals(destructive);
+        boolean idem = Boolean.TRUE.equals(idempotent);
+        boolean open = !Boolean.FALSE.equals(openWorld);
+        return new AgentTool.Annotations(ro, dest, idem, open);
     }
 
     private static ServerParameters buildServerParameters(McpConnection.ServerConfig.Stdio stdio) {
@@ -341,11 +341,6 @@ final class SdkMcpConnection {
         };
     }
 
-    @FunctionalInterface
-    private interface QuietClose {
-        void run() throws Exception;
-    }
-
     private static void closeQuietly(QuietClose action) {
         try {
             action.run();
@@ -353,11 +348,9 @@ final class SdkMcpConnection {
         }
     }
 
-    private static final class OptionalVersion {
-        static String resolve() {
-            Package pkg = SdkMcpConnection.class.getPackage();
-            String v = pkg != null ? pkg.getImplementationVersion() : null;
-            return (v != null && !v.isBlank()) ? v : "dev";
-        }
+    private static String resolveVersion() {
+        Package pkg = SdkMcpConnection.class.getPackage();
+        String v = pkg != null ? pkg.getImplementationVersion() : null;
+        return (v != null && !v.isBlank()) ? v : "dev";
     }
 }

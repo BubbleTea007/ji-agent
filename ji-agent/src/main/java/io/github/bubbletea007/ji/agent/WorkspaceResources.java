@@ -38,12 +38,12 @@ public final class WorkspaceResources implements AgentPlugin {
         this.skills = List.copyOf(skills);
     }
 
-    /** Discovers {@code AGENTS.md}/{@code CLAUDE.md} and skills ({@code .pi/skills}, {@code .agents/skills}). */
+    /** Discovers {@code AGENTS.md}/{@code CLAUDE.md} and skills ({@code .ji/skills}, {@code .agents/skills}). */
     public static WorkspaceResources discover(Path workspace) {
         Path root =
                 Objects.requireNonNull(workspace, "workspace").toAbsolutePath().normalize();
         List<ContextFile> contexts = discoverContextFiles(root);
-        List<Skill> skills = discoverSkills(List.of(root.resolve(".pi/skills"), root.resolve(".agents/skills")));
+        List<Skill> skills = discoverSkills(root, List.of(root.resolve(".ji/skills"), root.resolve(".agents/skills")));
         return new WorkspaceResources(root, contexts, skills);
     }
 
@@ -66,7 +66,7 @@ public final class WorkspaceResources implements AgentPlugin {
             if (!sb.isEmpty()) sb.append("\n\n");
             Path display = cf.path().startsWith(workspace) ? workspace.relativize(cf.path()) : cf.path();
             sb.append("# Project Context (")
-                    .append(display)
+                    .append(display.toString().replace('\\', '/'))
                     .append(")\n")
                     .append(cf.content().trim());
         }
@@ -76,7 +76,9 @@ public final class WorkspaceResources implements AgentPlugin {
             for (Skill s : skills) {
                 sb.append("- **").append(s.name()).append("**");
                 if (!s.description().isBlank()) sb.append(": ").append(s.description());
-                sb.append(" (`").append(workspace.relativize(s.file())).append("`)\n");
+                sb.append(" (`")
+                        .append(workspace.relativize(s.file()).toString().replace('\\', '/'))
+                        .append("`)\n");
             }
         }
         return sb.toString().trim();
@@ -88,11 +90,11 @@ public final class WorkspaceResources implements AgentPlugin {
     }
 
     private static List<ContextFile> discoverContextFiles(Path workspace) {
-        Path root = realOrNormalized(workspace);
+        Path root = WorkspaceFs.realOrNormalized(workspace);
         List<ContextFile> out = new ArrayList<>();
         for (String candidate : List.of("AGENTS.md", "CLAUDE.md")) {
             Path file = workspace.resolve(candidate);
-            if (isConfinedRegularFile(root, file)) {
+            if (WorkspaceFs.isConfinedRegularFile(root, file, true)) {
                 try {
                     if (Files.size(file) > MAX_RESOURCE_BYTES) continue;
                     String text = Files.readString(file, StandardCharsets.UTF_8);
@@ -104,13 +106,15 @@ public final class WorkspaceResources implements AgentPlugin {
         return out;
     }
 
-    private static List<Skill> discoverSkills(List<Path> roots) {
+    private static List<Skill> discoverSkills(Path workspace, List<Path> roots) {
+        Path realRoot = WorkspaceFs.realOrNormalized(workspace);
         Map<String, Skill> byName = new LinkedHashMap<>();
         for (Path dir : roots) {
             if (!Files.isDirectory(dir)) continue;
-            Path realDir = realOrNormalized(dir);
+            Path realDir = WorkspaceFs.realOrNormalized(dir);
+            if (!realDir.startsWith(realRoot)) continue;
             try (Stream<Path> walk = Files.walk(dir, 3)) {
-                List<Path> skillFiles = walk.filter(p -> isConfinedRegularFile(realDir, p))
+                List<Path> skillFiles = walk.filter(p -> WorkspaceFs.isConfinedRegularFile(realRoot, p, true))
                         .filter(p -> p.getFileName().toString().equals("SKILL.md"))
                         .sorted(Comparator.comparing(Path::toString))
                         .toList();
@@ -122,24 +126,6 @@ public final class WorkspaceResources implements AgentPlugin {
             }
         }
         return List.copyOf(byName.values());
-    }
-
-    private static boolean isConfinedRegularFile(Path realRoot, Path file) {
-        if (!Files.isRegularFile(file)) return false;
-        try {
-            return file.toRealPath().startsWith(realRoot);
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    private static Path realOrNormalized(Path p) {
-        Path abs = p.toAbsolutePath().normalize();
-        try {
-            return Files.exists(abs) ? abs.toRealPath() : abs;
-        } catch (IOException e) {
-            return abs;
-        }
     }
 
     private static Skill parseSkill(Path file) {

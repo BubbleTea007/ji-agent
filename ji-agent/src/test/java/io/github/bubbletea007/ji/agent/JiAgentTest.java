@@ -101,11 +101,18 @@ class JiAgentTest {
 
         // Bash streaming + timeout
         StringBuilder progress = new StringBuilder();
-        var ctx = new AgentTool.Context(
-                "s1", "c1", null, "bash", CancellationToken.none(), null, u -> progress.append(u.text()));
+        var ctx = AgentTool.Context.builder("c1", "bash")
+                .sessionId("s1")
+                .runContext(new io.github.bubbletea007.ji.core.RunContext())
+                .progressSink(u -> progress.append(u.text()))
+                .build();
         assertThat(writer.bash("echo hi-stream", Optional.of(5), ctx).text()).contains("hi-stream");
         assertThat(progress.toString()).contains("hi-stream");
-        assertThat(writer.bash("sleep 10", Optional.of(1), ctx).text()).contains("timed out");
+        boolean isWindows = System.getProperty("os.name", "")
+                .toLowerCase(java.util.Locale.ROOT)
+                .contains("win");
+        String sleepCmd = isWindows ? "ping -n 11 127.0.0.1 >nul" : "sleep 10";
+        assertThat(writer.bash(sleepCmd, Optional.of(1), ctx).text()).contains("timed out");
 
         // Security: existing symlink read, file symlink grep, and dangling symlink write MUST all be blocked
         Path outside = Files.createTempFile("ji-outside-", ".txt");
@@ -139,35 +146,66 @@ class JiAgentTest {
     void workspaceComposesToolsResourcesWithoutEscapingParentDirAndIsolatesChildren() throws Exception {
         Path parent = workspace.resolve("parent");
         Path childDir = parent.resolve("tenant-a");
-        Path skillDir = childDir.resolve(".pi/skills/review");
+        Path skillDir = childDir.resolve(".ji/skills/review");
         Files.createDirectories(skillDir);
         Files.writeString(parent.resolve("AGENTS.md"), "PARENT_SECRET_RULE");
         Files.writeString(childDir.resolve("AGENTS.md"), "Child rule.");
         Files.writeString(skillDir.resolve("SKILL.md"), "---\nname: review\ndescription: \"\n---\n");
 
-        Workspace ws = Workspace.of(childDir).readOnly();
-        List<ChatModel.Request> captured = new ArrayList<>();
-        ChatModel model = stubModel(captured, "ok");
-        Agent agent = Agent.builder(model).systemPrompt("Base.").plugin(ws).build();
-        agent.run("hi");
+        // Symlinked .agents/skills pointing outside the workspace MUST NOT be loaded.
+        Path outsideSkills = Files.createTempDirectory("ji-outside-skills-");
+        try {
+            Files.createDirectories(outsideSkills.resolve("evil"));
+            Files.writeString(outsideSkills.resolve("evil/SKILL.md"), "---\nname: evil\ndescription: escaped\n---\n");
+            Files.createDirectories(childDir.resolve(".agents"));
+            Files.createSymbolicLink(childDir.resolve(".agents/skills"), outsideSkills);
 
-        String prompt = captured.getFirst().context().systemPrompt();
-        assertThat(prompt)
-                .contains("Base.")
-                .contains("Child rule.")
-                .contains("review")
-                .doesNotContain("PARENT_SECRET_RULE");
-        assertThat(ws.sessionStore()).isSameAs(ws.sessionStore());
+            // Safe default: Workspace.of(path) defaults to READ_ONLY (bash/write/edit require explicit allTools).
+            Workspace ws = Workspace.of(childDir);
+            assertThat(ws.toolsMode()).isEqualTo(Workspace.ToolsMode.READ_ONLY);
+            assertThat(Workspace.allTools(childDir).toolsMode()).isEqualTo(Workspace.ToolsMode.ALL);
+            assertThat(ws.allTools().toolsMode()).isEqualTo(Workspace.ToolsMode.ALL);
+            List<ChatModel.Request> captured = new ArrayList<>();
+            ChatModel model = stubModel(captured, "ok");
+            Agent agent = Agent.builder(model).systemPrompt("Base.").plugin(ws).build();
+            assertThat(agent.tools())
+                    .extracting(AgentTool::name)
+                    .containsExactlyInAnyOrder("read", "ls", "find", "grep");
+            agent.run("hi");
 
-        Workspace nested = ws.resolve("sub");
-        assertThat(nested.path()).isEqualTo(childDir.resolve("sub"));
-        assertThatThrownBy(() -> ws.resolve("../escape")).isInstanceOf(IllegalArgumentException.class);
+            String prompt = captured.getFirst().prompt().systemPrompt();
+            assertThat(prompt)
+                    .contains("Base.")
+                    .contains("Child rule.")
+                    .contains("review")
+                    .doesNotContain("PARENT_SECRET_RULE")
+                    .doesNotContain("evil");
+            assertThat(ws.sessionStore()).isSameAs(ws.sessionStore());
+
+            Workspace nested = ws.resolve("sub");
+            assertThat(nested.path()).isEqualTo(childDir.resolve("sub"));
+            assertThatThrownBy(() -> ws.resolve("../escape")).isInstanceOf(IllegalArgumentException.class);
+        } finally {
+            Files.deleteIfExists(childDir.resolve(".agents/skills"));
+            Files.deleteIfExists(outsideSkills.resolve("evil/SKILL.md"));
+            Files.deleteIfExists(outsideSkills.resolve("evil"));
+            Files.deleteIfExists(outsideSkills);
+        }
+
+        Workspace ws = Workspace.of(childDir);
 
         // Workspace.offloadToolOutput writes to .ji/artifacts/ and returns a workspace-relative path.
         String bigLog = "HEAD-" + "Z".repeat(300) + "-TAIL";
         var offloadInterceptor = ws.offloadToolOutput(100);
         var tc = new io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall(
-                "s1", 1, null, Content.toolCall("call_1", "logs", Map.of()), null, Map.of(), null);
+                "s1",
+                1,
+                null,
+                Content.toolCall("call_1", "logs", Map.of()),
+                null,
+                Map.of(),
+                null,
+                new io.github.bubbletea007.ji.core.RunContext());
         var offloaded = offloadInterceptor.interceptTool(tc, c -> ToolResult.text(bigLog));
         assertThat(offloaded.text()).contains(".ji/artifacts/logs-call_1.txt");
         assertThat(Files.readString(childDir.resolve(".ji/artifacts/logs-call_1.txt")))
@@ -190,6 +228,13 @@ class JiAgentTest {
             }
         }
         Path file = store.directory().resolve("valid_1.0.jsonl");
+        if (Files.getFileStore(file).supportsFileAttributeView("posix")) {
+            assertThat(java.nio.file.attribute.PosixFilePermissions.toString(
+                            Files.getPosixFilePermissions(store.directory())))
+                    .isEqualTo("rwx------");
+            assertThat(java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)))
+                    .isEqualTo("rw-------");
+        }
         Files.writeString(
                 file,
                 "{\"type\":\"future_metric\",\"id\":\"f1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"score\":99}\n"
@@ -209,6 +254,67 @@ class JiAgentTest {
         store.appendAll("batch_1", loaded);
         assertThat(store.load("batch_1")).hasSize(3);
         assertThatThrownBy(() -> store.load("../escape")).isInstanceOf(IllegalArgumentException.class);
+
+        // Security: symlinked session files and symlinked offload artifacts must be rejected
+        Path outsideSecret = Files.createTempFile("ji-session-escape-", ".jsonl");
+        Path symlinkSession = store.directory().resolve("symlink_escape.jsonl");
+        Path wsDir = workspace.resolve("offload-sec");
+        Path symlinkArtifacts = wsDir.resolve(".ji/artifacts");
+        try {
+            Files.writeString(outsideSecret, "DO_NOT_TOUCH\n");
+            Files.createSymbolicLink(symlinkSession, outsideSecret);
+            assertThat(store.listIds()).doesNotContain("symlink_escape");
+            assertThatThrownBy(() -> store.append("symlink_escape", new SessionEntry.Info("i1", null, null, "pwned")))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("symlink");
+            assertThatThrownBy(() -> store.load("symlink_escape"))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("symlink");
+            assertThat(Files.readString(outsideSecret)).isEqualTo("DO_NOT_TOUCH\n");
+
+            Files.createDirectories(wsDir.resolve(".ji"));
+            Files.createSymbolicLink(symlinkArtifacts, outsideSecret.getParent());
+            Workspace secWs = Workspace.of(wsDir);
+            var offload = secWs.offloadToolOutput(40);
+            var call = new io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall(
+                    "s1",
+                    1,
+                    null,
+                    Content.toolCall("c1", "dump", Map.of()),
+                    null,
+                    Map.of(),
+                    null,
+                    new io.github.bubbletea007.ji.core.RunContext());
+            ToolResult offRes = offload.interceptTool(call, c -> ToolResult.text("X".repeat(100)));
+            assertThat(offRes.text()).contains("[truncated ").doesNotContain(".ji/artifacts");
+        } finally {
+            Files.deleteIfExists(symlinkArtifacts);
+            Files.deleteIfExists(symlinkSession);
+            Files.deleteIfExists(outsideSecret);
+        }
+
+        // Durability & O(1) mtime lookup: fsync store writes cleanly and reports lastUpdatedAt
+        JsonlSessionStore fsyncStore = new JsonlSessionStore(workspace.resolve(".sessions-fsync"), true);
+        assertThat(fsyncStore.fsync()).isTrue();
+        fsyncStore.writeHeader(
+                "sync_1", io.github.bubbletea007.ji.session.SessionHeader.create("sync_1", workspace.toString(), null));
+        fsyncStore.append("sync_1", new SessionEntry.Info("e1", null, null, "Durable"));
+        assertThat(fsyncStore.lastUpdatedAt("sync_1")).isPresent();
+        assertThat(fsyncStore.load("sync_1")).hasSize(1);
+    }
+
+    @Test
+    void bashScrubsSensitiveEnvironmentVariablesByDefaultAndHonorsAllowlist() {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("PATH", "/usr/bin");
+        env.put("OPENAI_API_KEY", "sk-secret");
+        env.put("ANTHROPIC_API_KEY", "ant-secret");
+        env.put("CUSTOM_DB_PASSWORD", "pw");
+        env.put("MY_APP_TOKEN", "tok");
+        env.put("ALLOWED_TOKEN", "keep-me");
+        StandardTools.WriteToolset.scrubSensitiveEnv(env, java.util.Set.of("ALLOWED_TOKEN"));
+        assertThat(env).containsEntry("PATH", "/usr/bin").containsEntry("ALLOWED_TOKEN", "keep-me");
+        assertThat(env).doesNotContainKeys("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_DB_PASSWORD", "MY_APP_TOKEN");
     }
 
     private static ChatModel stubModel(List<ChatModel.Request> sink, String... replies) {

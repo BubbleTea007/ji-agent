@@ -2,13 +2,23 @@ package io.github.bubbletea007.ji.agent;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -18,21 +28,23 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import io.github.bubbletea007.ji.ai.JiException;
-import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.session.SessionEntry;
 import io.github.bubbletea007.ji.session.SessionHeader;
 import io.github.bubbletea007.ji.session.SessionStore;
 
 /**
  * Append-only JSONL file-backed {@link SessionStore} storing a v1 {@link SessionHeader} on line 1
- * followed by {@link SessionEntry} tree nodes, with streaming single-pass reads, atomic batched
- * appends, fixed-stripe locking, strict session-ID validation, and self-healing crash-tail recovery.
+ * followed by {@link SessionEntry} tree nodes, with streaming single-pass reads, batched appends,
+ * per-JVM stripe locking combined with cross-process {@link FileChannel#lock()} mutual exclusion,
+ * optional {@code fsync}, strict session-ID validation, symlink rejection, O(1) mtime lookups, and
+ * self-healing recovery of truncated trailing lines after a process crash.
  */
 public final class JsonlSessionStore implements SessionStore {
     private static final int LOCK_STRIPES = 64;
     private static final Pattern VALID_ID = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?");
 
     private final Path directory;
+    private final boolean fsync;
     private final ReentrantLock[] lockStripes = createStripes();
 
     private static ReentrantLock[] createStripes() {
@@ -42,12 +54,25 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     public JsonlSessionStore(Path directory) {
+        this(directory, false);
+    }
+
+    public JsonlSessionStore(Path directory, boolean fsync) {
         this.directory =
                 Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
+        this.fsync = fsync;
     }
 
     public Path directory() {
         return directory;
+    }
+
+    public boolean fsync() {
+        return fsync;
+    }
+
+    public JsonlSessionStore withFsync(boolean value) {
+        return new JsonlSessionStore(directory, value);
     }
 
     static String validateIdentifier(String value, String kind) {
@@ -66,12 +91,14 @@ public final class JsonlSessionStore implements SessionStore {
     @Override
     public Optional<SessionHeader> loadHeader(String sessionId) {
         return withLock(sessionId, "read header", file -> {
-            if (!Files.isRegularFile(file)) return Optional.empty();
-            try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            ensureNoSymlink(file);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
+            try (var reader = new BufferedReader(new InputStreamReader(
+                    Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
                 String line = nextNonBlank(reader);
                 if (line == null) return Optional.empty();
                 try {
-                    return Optional.of(JsonCodec.read(line, SessionHeader.class));
+                    return Optional.of(SessionHeader.fromJson(line));
                 } catch (JiException e) {
                     return Optional.empty();
                 }
@@ -83,8 +110,9 @@ public final class JsonlSessionStore implements SessionStore {
     public void writeHeader(String sessionId, SessionHeader header) {
         Objects.requireNonNull(header, "header");
         withLock(sessionId, "write header", file -> {
-            if (Files.isRegularFile(file) && Files.size(file) > 0) return null;
-            appendRaw(file, JsonCodec.write(header) + "\n");
+            ensureNoSymlink(file);
+            if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > 0) return null;
+            appendRaw(file, header.toJson() + "\n");
             return null;
         });
     }
@@ -92,16 +120,18 @@ public final class JsonlSessionStore implements SessionStore {
     @Override
     public List<SessionEntry> load(String sessionId) {
         return withLock(sessionId, "read", file -> {
-            if (!Files.isRegularFile(file)) return List.of();
+            ensureNoSymlink(file);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return List.of();
             List<SessionEntry> result = new ArrayList<>();
             boolean truncatedTail = false;
-            try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            try (var reader = new BufferedReader(new InputStreamReader(
+                    Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
                 String current = nextNonBlank(reader);
                 boolean first = true;
                 while (current != null) {
                     String next = nextNonBlank(reader);
                     try {
-                        SessionEntry entry = JsonCodec.read(current, SessionEntry.class);
+                        SessionEntry entry = SessionEntry.fromJson(current);
                         if (!(first
                                 && entry instanceof SessionEntry.Unknown u
                                 && SessionHeader.TYPE.equals(u.rawType()))) {
@@ -127,7 +157,7 @@ public final class JsonlSessionStore implements SessionStore {
     public void append(String sessionId, SessionEntry entry) {
         Objects.requireNonNull(entry, "entry");
         withLock(sessionId, "append", file -> {
-            appendRaw(file, JsonCodec.write(entry) + "\n");
+            appendRaw(file, entry.toJson() + "\n");
             return null;
         });
     }
@@ -138,8 +168,7 @@ public final class JsonlSessionStore implements SessionStore {
         if (entries.isEmpty()) return;
         StringBuilder batch = new StringBuilder();
         for (SessionEntry entry : entries) {
-            batch.append(JsonCodec.write(Objects.requireNonNull(entry, "entry")))
-                    .append('\n');
+            batch.append(Objects.requireNonNull(entry, "entry").toJson()).append('\n');
         }
         withLock(sessionId, "append", file -> {
             appendRaw(file, batch.toString());
@@ -156,10 +185,22 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     @Override
+    public Optional<Instant> lastUpdatedAt(String sessionId) {
+        return withLock(sessionId, "read updatedAt", file -> {
+            ensureNoSymlink(file);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
+            return Optional.of(
+                    Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant());
+        });
+    }
+
+    @Override
     public Set<String> listIds() {
-        if (!Files.isDirectory(directory)) return Set.of();
+        if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return Set.of();
+        }
         try (Stream<Path> files = Files.list(directory)) {
-            return Set.copyOf(files.filter(Files::isRegularFile)
+            return Set.copyOf(files.filter(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
                     .map(p -> p.getFileName().toString())
                     .filter(n -> n.endsWith(".jsonl"))
                     .map(n -> n.substring(0, n.length() - 6))
@@ -170,20 +211,72 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
+    private static final Set<PosixFilePermission> OWNER_DIR_PERMS = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> OWNER_FILE_PERMS = PosixFilePermissions.fromString("rw-------");
+
+    private void ensureNoSymlink(Path file) throws IOException {
+        if (Files.isSymbolicLink(directory)) {
+            throw new JiException(JiException.Code.SESSION, "Refusing to use symlink session directory: " + directory);
+        }
+        if (Files.isSymbolicLink(file)) {
+            throw new JiException(JiException.Code.SESSION, "Refusing to follow symlink session file: " + file);
+        }
+        if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS) && Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            Path realDir = directory.toRealPath();
+            Path realFile = file.toRealPath();
+            if (!realFile.startsWith(realDir)) {
+                throw new JiException(JiException.Code.SESSION, "Session file escapes store directory: " + file);
+            }
+        }
+    }
+
     private void appendRaw(Path file, String payload) throws IOException {
-        Files.createDirectories(directory);
-        Files.writeString(
-                file,
-                payload,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.APPEND);
+        ensureNoSymlink(file);
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(OWNER_DIR_PERMS));
+            } catch (UnsupportedOperationException e) {
+                Files.createDirectories(directory);
+            }
+        }
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createFile(file, PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMS));
+            } catch (FileAlreadyExistsException | UnsupportedOperationException ignored) {
+            }
+        }
+        ensureNoSymlink(file);
+        byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+        try (FileChannel ch = openChannelNoFollow(
+                        file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                FileLock ignored = ch.lock()) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) ch.write(buf);
+            if (fsync) ch.force(false);
+        }
+    }
+
+    private static FileChannel openChannelNoFollow(Path file, OpenOption... options) throws IOException {
+        Set<OpenOption> opts = new LinkedHashSet<>(Arrays.asList(options));
+        opts.add(LinkOption.NOFOLLOW_LINKS);
+        try {
+            return FileChannel.open(file, opts);
+        } catch (UnsupportedOperationException e) {
+            if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                throw new IOException("Filesystem refused NOFOLLOW_LINKS on POSIX platform: " + file, e);
+            }
+            if (Files.isSymbolicLink(file)) {
+                throw new IOException("Refusing to follow symbolic link: " + file);
+            }
+            opts.remove(LinkOption.NOFOLLOW_LINKS);
+            return FileChannel.open(file, opts);
+        }
     }
 
     /** Truncates the incomplete trailing non-blank line so subsequent appends never concatenate onto garbage. */
-    private static void truncateTrailingCorruptLine(Path file) {
-        try (SeekableByteChannel ch = Files.newByteChannel(file, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+    private void truncateTrailingCorruptLine(Path file) {
+        try (FileChannel ch = openChannelNoFollow(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                FileLock ignored = ch.lock()) {
             long size = ch.size();
             if (size <= 0) return;
             ByteBuffer one = ByteBuffer.allocate(1);
@@ -202,11 +295,13 @@ public final class JsonlSessionStore implements SessionStore {
                 ch.position(pos).read(one);
                 if (one.get(0) == '\n') {
                     ch.truncate(pos + 1);
+                    if (fsync) ch.force(false);
                     return;
                 }
                 pos--;
             }
             ch.truncate(0);
+            if (fsync) ch.force(false);
         } catch (IOException ignored) {
         }
     }
