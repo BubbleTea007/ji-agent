@@ -360,6 +360,36 @@ class JiMcpTest {
             releaseSlow.countDown();
             McpConnection.CallResult fast = connection.callTool("fast", Map.of(), CancellationToken.none());
             assertThat(((Content.Text) fast.content().getFirst()).text()).isEqualTo("ok:fast");
+
+            // Cancel-vs-complete race: only an exact result or ABORTED is legal, never TOOL or a leaked interrupt.
+            for (int i = 0; i < 10; i++) {
+                CancellationToken raceToken = new CancellationToken();
+                AtomicReference<McpConnection.CallResult> racedResult = new AtomicReference<>();
+                AtomicReference<Throwable> racedFailure = new AtomicReference<>();
+                AtomicBoolean racedInterrupt = new AtomicBoolean();
+                Thread racedCall = Thread.ofVirtual().start(() -> {
+                    try {
+                        racedResult.set(connection.callTool("fast", Map.of(), raceToken));
+                    } catch (Throwable error) {
+                        racedInterrupt.set(Thread.currentThread().isInterrupted());
+                        racedFailure.set(error);
+                    }
+                });
+                if ((i & 1) == 0) Thread.sleep(1);
+                raceToken.cancel();
+                racedCall.join(2_000);
+                assertThat(racedCall.isAlive()).isFalse();
+                assertThat(racedInterrupt.get()).isFalse();
+                if (racedFailure.get() != null) {
+                    assertThat(racedFailure.get())
+                            .isInstanceOfSatisfying(
+                                    JiException.class,
+                                    error -> assertThat(error.code()).isEqualTo(JiException.Code.ABORTED));
+                } else {
+                    assertThat(((Content.Text) racedResult.get().content().getFirst()).text())
+                            .isEqualTo("ok:fast");
+                }
+            }
         } finally {
             releaseSlow.countDown();
             server.stop(0);
@@ -374,6 +404,13 @@ class JiMcpTest {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/mcp", ex -> {
+            String httpMethod = ex.getRequestMethod();
+            if (!"POST".equalsIgnoreCase(httpMethod)) {
+                int status = "DELETE".equalsIgnoreCase(httpMethod) ? 200 : 405;
+                ex.sendResponseHeaders(status, -1);
+                ex.close();
+                return;
+            }
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             @SuppressWarnings("unchecked")
             Map<String, Object> req = JsonCodec.read(body, Map.class);

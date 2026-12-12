@@ -389,8 +389,8 @@ public final class Agent implements AgentRunner {
         }
 
         /**
-         * Injects the {@link Executor} used for {@link AgentStream#completeAsync()}, parallel and
-         * parallel tool execution, and parallel input guards (defaults to virtual-thread per task).
+         * Injects the {@link Executor} used for {@link AgentStream#completeAsync()}, parallel tool
+         * execution, and parallel input guards (defaults to virtual-thread per task).
          * Supplying a context-propagating {@code TaskExecutor} preserves MDC, SecurityContext, and
          * tracing context across worker threads.
          */

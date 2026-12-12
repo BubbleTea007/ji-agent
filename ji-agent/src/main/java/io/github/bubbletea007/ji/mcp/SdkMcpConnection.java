@@ -266,7 +266,7 @@ final class SdkMcpConnection {
                 if (failure instanceof JiException je) throw je;
                 throw new JiException(
                         JiException.Code.TOOL,
-                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed",
+                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + failure.getMessage(),
                         failure);
             }
             return result;
@@ -282,10 +282,12 @@ final class SdkMcpConnection {
             String serverName, String toolName, Supplier<McpConnection.CallResult> action) {
         try {
             return action.get();
+        } catch (JiException e) {
+            throw e;
         } catch (RuntimeException error) {
             throw new JiException(
                     JiException.Code.TOOL,
-                    "MCP tool '" + toolName + "' on '" + serverName + "' failed: " + error.getMessage(),
+                    "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + error.getMessage(),
                     error);
         }
     }

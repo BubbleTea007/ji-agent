@@ -500,14 +500,18 @@ class AgentCoreTest {
     void structuredOutputCancellationOverloadsHonorCancelledTokens() {
         CancellationToken cancelled = new CancellationToken();
         cancelled.cancel();
-        assertThatThrownBy(() ->
-                        new FauxChatModel().complete(Prompt.of("go"), ChatOptions.defaults(), cancelled, Empty.class))
+        FauxChatModel classModel = new FauxChatModel();
+        assertThatThrownBy(() -> classModel.complete(Prompt.of("go"), ChatOptions.defaults(), cancelled, Empty.class))
                 .isInstanceOfSatisfying(
                         JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
-        assertThatThrownBy(() -> new FauxChatModel()
-                        .complete(Prompt.of("go"), ChatOptions.defaults(), cancelled, TypeToken.of(Empty.class)))
+        assertThat(classModel.requests()).isEmpty();
+
+        FauxChatModel tokenModel = new FauxChatModel();
+        assertThatThrownBy(() -> tokenModel.complete(
+                        Prompt.of("go"), ChatOptions.defaults(), cancelled, TypeToken.of(Empty.class)))
                 .isInstanceOfSatisfying(
                         JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
+        assertThat(tokenModel.requests()).isEmpty();
     }
 
     @Test

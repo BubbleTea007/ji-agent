@@ -745,6 +745,14 @@ class ProvidersTest {
                             .build())
                     .isInstanceOfSatisfying(
                             JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+            assertThatThrownBy(() -> Models.openai("gpt-5-mini")
+                            .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                            .httpClient(HttpClient.newBuilder()
+                                    .followRedirects(HttpClient.Redirect.ALWAYS)
+                                    .build())
+                            .build())
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
         } finally {
             server.stop(0);
         }

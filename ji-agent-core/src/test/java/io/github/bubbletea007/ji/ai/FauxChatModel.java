@@ -75,9 +75,9 @@ public final class FauxChatModel implements ChatModel {
         Prompt prompt = request.prompt();
         ChatOptions opts = request.options();
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
+        cancel.throwIfCancelled();
         requests.add(new ChatModel.Request(info, prompt, opts, request.sessionId()));
         Consumer<AssistantEvent> emit = onEvent == null ? e -> {} : onEvent;
-        cancel.throwIfCancelled();
         BiFunction<Prompt, ChatOptions, Message.Assistant> fn = queue.poll();
         if (fn == null) fn = fallback;
         if (fn == null) throw new IllegalStateException("FauxChatModel has no scripted response");

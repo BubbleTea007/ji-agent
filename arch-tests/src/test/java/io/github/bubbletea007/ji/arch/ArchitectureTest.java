@@ -91,6 +91,7 @@ class ArchitectureTest {
                 root = root.getParent();
                 if (root == null) throw new AssertionError("Cannot derive classpath root from " + source);
             }
+            root = root.toAbsolutePath().normalize();
             Path moduleDir = root;
             if ("classes".equals(String.valueOf(root.getFileName()))) {
                 moduleDir = root.getParent() == null ? root : root.getParent().getParent();
