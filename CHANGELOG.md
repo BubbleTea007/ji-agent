@@ -27,7 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Unified Java fluent API naming**:
   - Mutable builders (`Agent.Builder`, `ChatOptions.Builder`, `AgentTool.Context.Builder`, `SessionManager.Builder`, provider model builders) and single-run handle `AgentStream` use concise noun-style fluent methods (`options(...)`, `tools(...)`, `interceptor(...)`, `cancellation(...)`) without `with*` prefixes.
   - Immutable value objects (`Workspace`, `McpPlugin`, `AgentTool`, `AgentInterceptor.*Call`, `SessionState`) retain `with*` copy-mutators following standard Java `java.time` conventions.
-- **Encapsulated multi-argument constructors**: Multi-argument constructors on `Agent`, `AgentTool.Context`, `AgentInterceptor.TurnOutcome`, `AgentInterceptor.{RunCall,TurnCall,ModelCall,ToolCall}`, `SessionInterceptor.{CompactCall,NavigateCall,ForkCall,ResetCall}`, `ChatOptions`, and `AgentResponse` are package-private; the runtime constructs call objects and external code consumes accessors/`withXxx` (`AgentInterceptor.ToolCall.of(...)` is provided only for synthetic/test tool calls). Public types use `builder()` / static factories (`ChatOptions.builder()`, `AgentTool.Context.builder(...)`, `Agent.builder(...)`).
+- **Encapsulated multi-argument constructors**: Multi-argument constructors on `Agent`, `AgentTool.Context`, `AgentInterceptor.TurnOutcome`, `AgentInterceptor.{RunCall,TurnCall,ModelCall,ToolCall}`, `SessionInterceptor.{CompactCall,NavigateCall,ForkCall,ResetCall}`, and `ChatOptions` are package-private; the runtime constructs call objects and external code consumes accessors/`withXxx` (`AgentInterceptor.ToolCall.of(...)` is provided only for synthetic/test tool calls). `AgentResponse` and `AgentResponse.Metrics` are records with public canonical constructors. Public types use `builder()` / static factories (`ChatOptions.builder()`, `AgentTool.Context.builder(...)`, `Agent.builder(...)`).
 - **Explicit provider namespace & canonical stop reasons**:
   - `Models.compatible(provider, baseUrl, model)` requires an explicit non-blank logical `provider` (avoiding silent `ModelRegistry` key collisions across multiple compatible vendors), and `ModelRegistry.register(...)` fails fast on duplicate keys for distinct model instances.
   - `StopReason` uses consistent lowercase snake_case JSON values (`"tool_use"`) and distinguishes content `REFUSAL` (`"refusal"`) from transport/runtime `ERROR`.
@@ -86,7 +86,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 2. **Encapsulated multi-arg constructors** (replaced by builders/factories for binary compatibility):
    - `new ChatOptions(...)` → `ChatOptions.builder()...build()` or `ChatOptions.defaults()`
    - `new AgentTool.Context(...)` → `AgentTool.Context.builder(toolCallId, toolName)...build()` or `AgentTool.Context.of(toolCallId, toolName)`
-   - `AgentResponse` / `AgentResponse.Metrics` / `AgentInterceptor.TurnOutcome` are produced by the runtime (package-private constructors).
+   - `AgentInterceptor.TurnOutcome` is produced by the runtime (package-private constructor). `AgentResponse` / `AgentResponse.Metrics` are records with public canonical constructors.
 3. **Workspace skills directory**:
    - Move project-local skills from `.pi/skills/` to `.ji/skills/`.
 4. **Core interceptors & tool search**:
