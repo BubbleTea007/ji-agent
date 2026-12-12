@@ -878,8 +878,9 @@ class AgentCoreTest {
             session.abort();
             session.waitForIdle();
 
-            assertThat(running.isCompletedExceptionally() || running.isCancelled())
-                    .isTrue();
+            assertThatThrownBy(() -> running.get(2, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(JiException.class);
             assertThat(session.isRunning()).isFalse();
             assertThat(session.hasQueuedMessages()).isTrue();
             session.clearAllQueues();
