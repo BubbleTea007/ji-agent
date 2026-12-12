@@ -16,7 +16,9 @@ import org.aopalliance.intercept.MethodInterceptor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.BeanCreationException;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.diagnostics.FailureAnalysis;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
@@ -397,6 +399,59 @@ class JiAutoConfigurationTest {
                             .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
                             .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
                 });
+    }
+
+    @Test
+    void mcpTransportConfigurationErrorsUseActionableFailureAnalysis() {
+        JiConfigurationException httpError;
+        try {
+            JiMcpAutoConfiguration.toServerConfig(
+                    "bad",
+                    new JiProperties.McpServerProps(
+                            JiProperties.McpTransport.HTTP,
+                            null,
+                            List.of(),
+                            Map.of(),
+                            null,
+                            Map.of(),
+                            null,
+                            JiProperties.McpProtocol.AUTO));
+            throw new AssertionError("Expected missing URL failure");
+        } catch (JiConfigurationException e) {
+            httpError = e;
+        }
+        FailureAnalysis httpAnalysis =
+                new JiFailureAnalyzer().analyze(new BeanCreationException("mcp config", httpError));
+        assertThat(httpAnalysis).isNotNull();
+        assertThat(httpAnalysis.getDescription())
+                .contains("ji.mcp.servers.bad.url")
+                .contains("HTTP transport");
+        assertThat(httpAnalysis.getAction()).contains("ji.mcp.servers.bad.url");
+
+        JiConfigurationException stdioError;
+        try {
+            JiMcpAutoConfiguration.toServerConfig(
+                    "bad2",
+                    new JiProperties.McpServerProps(
+                            JiProperties.McpTransport.STDIO,
+                            null,
+                            List.of(),
+                            Map.of(),
+                            null,
+                            Map.of(),
+                            null,
+                            JiProperties.McpProtocol.AUTO));
+            throw new AssertionError("Expected missing command failure");
+        } catch (JiConfigurationException e) {
+            stdioError = e;
+        }
+        FailureAnalysis stdioAnalysis =
+                new JiFailureAnalyzer().analyze(new BeanCreationException("mcp config", stdioError));
+        assertThat(stdioAnalysis).isNotNull();
+        assertThat(stdioAnalysis.getDescription())
+                .contains("ji.mcp.servers.bad2.command")
+                .contains("STDIO transport");
+        assertThat(stdioAnalysis.getAction()).contains("ji.mcp.servers.bad2.command");
     }
 
     @Test

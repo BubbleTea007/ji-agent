@@ -139,7 +139,17 @@ ChatModel deepseek = Models.compatible("deepseek", "https://api.deepseek.com/v1"
         .build();
 ```
 
-`Models.Builder` 同时支持 `.apiKeySupplier(Supplier<String>)`（动态密钥）、`.httpProxy("http://host:port")`、`.defaultMaxTokens(...)`、`.contextWindow(...)`、`.extraBody(key, value)`（所有厂商通用的模型级顶层 JSON 扩展参数，优先级低于单次请求 `ChatOptions.Builder.extraBody(...)`）与 `.interceptor(HttpInterceptor)`。
+`Models.Builder` 同时支持 `.apiKeySupplier(Supplier<String>)`（动态密钥）、`.httpProxy("http://host:port")`、`.httpClient(HttpClient)`（调用方托管的 TLS/mTLS、自定义执行器或代理）、`.defaultMaxTokens(...)`、`.contextWindow(...)`、`.extraBody(key, value)`（所有厂商通用的模型级顶层 JSON 扩展参数，优先级低于单次请求 `ChatOptions.Builder.extraBody(...)`）与 `.interceptor(HttpInterceptor)`。自定义 `HttpClient` 与 `httpProxy(...)` 互斥，必须使用 `HttpClient.Redirect.NEVER`，且 `ji-agent` 永不关闭它：
+
+```java
+HttpClient mtls = HttpClient.newBuilder()
+        .sslContext(mtlsContext)
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build();
+ChatModel enterprise = Models.compatible("corp", "https://gateway.example.com/v1", "my-model")
+        .httpClient(mtls)
+        .build();
+```
 
 ### 3.2 `HttpInterceptor` 传输层拦截
 
@@ -460,6 +470,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
                     // 监听 Started / StateChanged / Compacted / CompactFailed /
                     // TreeNavigated / Forked / Renamed / Reset / Closed
                 })
+                .onError(err -> log.warn("session listener failed", err)) // 显式 handler 会替代 agent.errorHandler()
                 .build();
         AgentSession session = sessions.open("session-1")) {
 
@@ -486,6 +497,8 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
 ```
+
+Session 监听器异常默认路由到 `Agent.errorHandler()`；显式调用 `SessionManager.Builder.onError(...)` 会替代该 fallback，并按注册顺序组合多个显式 handler。
 
 ### 7.3 自动与手动无损上下文压缩（`Compactor`）
 

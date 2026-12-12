@@ -39,9 +39,6 @@ final class SdkMcpConnection {
     private static final McpJsonMapper JSON = new JacksonMcpJsonMapper(MAPPER);
     private static final String CLIENT_VERSION = resolveVersion();
 
-    private static final AgentTool.Annotations MCP_DEFAULT_ANNOTATIONS =
-            new AgentTool.Annotations(false, true, false, true);
-
     private SdkMcpConnection() {}
 
     static McpConnection connect(McpConnection.ServerConfig config) {
@@ -89,7 +86,7 @@ final class SdkMcpConnection {
                                             t.description(),
                                             Schema.fromMap(t.inputSchema()),
                                             t.annotations() == null
-                                                    ? MCP_DEFAULT_ANNOTATIONS
+                                                    ? AgentTool.Annotations.UNTRUSTED
                                                     : mapAnnotations(
                                                             t.annotations().readOnlyHint(),
                                                             t.annotations().destructiveHint(),
@@ -144,7 +141,7 @@ final class SdkMcpConnection {
                                             t.description(),
                                             Schema.fromMap(t.inputSchema()),
                                             t.annotations() == null
-                                                    ? MCP_DEFAULT_ANNOTATIONS
+                                                    ? AgentTool.Annotations.UNTRUSTED
                                                     : mapAnnotations(
                                                             t.annotations().readOnlyHint(),
                                                             t.annotations().destructiveHint(),
@@ -174,6 +171,12 @@ final class SdkMcpConnection {
     @FunctionalInterface
     private interface QuietClose {
         void run() throws Exception;
+    }
+
+    private enum CallState {
+        RUNNING,
+        CANCELLED,
+        COMPLETED
     }
 
     private static final class Adapter implements McpConnection {
@@ -214,10 +217,58 @@ final class SdkMcpConnection {
 
         @Override
         public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal) {
-            if (signal != null) signal.throwIfCancelled();
-            CallResult result = runCall(
-                    serverName, toolName, () -> caller.call(toolName, arguments == null ? Map.of() : arguments));
-            if (signal != null) signal.throwIfCancelled();
+            if (signal == null || signal == CancellationToken.none()) {
+                return runCall(
+                        serverName, toolName, () -> caller.call(toolName, arguments == null ? Map.of() : arguments));
+            }
+            signal.throwIfCancelled();
+
+            Thread callerThread = Thread.currentThread();
+            Object lock = new Object();
+            CallState[] state = {CallState.RUNNING};
+            CancellationToken.Subscription subscription = null;
+            CallResult result = null;
+            RuntimeException failure = null;
+            boolean cancelledByUs = false;
+
+            try {
+                subscription = signal.onCancel(() -> {
+                    synchronized (lock) {
+                        if (state[0] == CallState.RUNNING) {
+                            state[0] = CallState.CANCELLED;
+                            callerThread.interrupt();
+                        }
+                    }
+                });
+                // Re-check after registration: onCancel runs immediately for an already-cancelled token.
+                if (!signal.isCancelled()) {
+                    result = caller.call(toolName, arguments == null ? Map.of() : arguments);
+                }
+            } catch (RuntimeException error) {
+                failure = error;
+            } finally {
+                synchronized (lock) {
+                    cancelledByUs = state[0] == CallState.CANCELLED;
+                    if (state[0] == CallState.RUNNING) state[0] = CallState.COMPLETED;
+                }
+                if (subscription != null) subscription.close();
+                if (cancelledByUs) Thread.interrupted();
+            }
+
+            if (cancelledByUs || signal.isCancelled()) {
+                if (failure instanceof JiException je && je.code() == JiException.Code.ABORTED) throw je;
+                throw new JiException(
+                        JiException.Code.ABORTED,
+                        "MCP tool '" + toolName + "' on server '" + serverName + "' was cancelled",
+                        failure);
+            }
+            if (failure != null) {
+                if (failure instanceof JiException je) throw je;
+                throw new JiException(
+                        JiException.Code.TOOL,
+                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed",
+                        failure);
+            }
             return result;
         }
 

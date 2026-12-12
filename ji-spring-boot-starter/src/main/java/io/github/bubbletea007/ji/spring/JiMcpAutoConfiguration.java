@@ -47,12 +47,21 @@ public class JiMcpAutoConfiguration {
         }
         if (transport == JiProperties.McpTransport.HTTP) {
             if (s.url() == null || s.url().isBlank()) {
-                throw new IllegalArgumentException("ji.mcp.servers." + name + ".url is required for HTTP transport");
+                throw new JiConfigurationException(
+                        "MCP server '" + name + "' uses HTTP transport but 'ji.mcp.servers." + name
+                                + ".url' is missing.",
+                        "Set 'ji.mcp.servers." + name
+                                + ".url' to the MCP server endpoint URL, or set transport=STDIO with a command.");
             }
             return new McpConnection.ServerConfig.Http(name, s.url(), s.headers(), null, s.timeout(), protocol);
         }
         if (s.command() == null || s.command().isBlank()) {
-            throw new IllegalArgumentException("ji.mcp.servers." + name + ".command is required for STDIO transport");
+            throw new JiConfigurationException(
+                    "MCP server '" + name + "' uses STDIO transport but 'ji.mcp.servers." + name
+                            + ".command' is missing.",
+                    "Set 'ji.mcp.servers." + name
+                            + ".command' to the executable path, or set 'ji.mcp.servers." + name
+                            + ".url' for HTTP transport.");
         }
         return new McpConnection.ServerConfig.Stdio(name, s.command(), s.args(), s.env(), s.timeout(), protocol);
     }

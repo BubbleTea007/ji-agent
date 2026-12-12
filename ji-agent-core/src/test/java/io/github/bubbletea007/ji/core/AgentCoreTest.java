@@ -33,12 +33,14 @@ import org.junit.jupiter.api.Test;
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Description;
 import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.TypeToken;
@@ -492,6 +494,20 @@ class AgentCoreTest {
                 .build();
         assertThat(autoAgent.run("go").text()).isEqualTo("done");
         assertThat(maxActive).hasValue(1);
+    }
+
+    @Test
+    void structuredOutputCancellationOverloadsHonorCancelledTokens() {
+        CancellationToken cancelled = new CancellationToken();
+        cancelled.cancel();
+        assertThatThrownBy(() ->
+                        new FauxChatModel().complete(Prompt.of("go"), ChatOptions.defaults(), cancelled, Empty.class))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
+        assertThatThrownBy(() -> new FauxChatModel()
+                        .complete(Prompt.of("go"), ChatOptions.defaults(), cancelled, TypeToken.of(Empty.class)))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
     }
 
     @Test

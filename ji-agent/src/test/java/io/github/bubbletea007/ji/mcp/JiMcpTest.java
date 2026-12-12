@@ -6,7 +6,12 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
@@ -17,6 +22,7 @@ import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
@@ -29,6 +35,7 @@ import io.github.bubbletea007.ji.core.Approval;
 import io.github.bubbletea007.ji.core.ToolResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JiMcpTest {
 
@@ -231,6 +238,254 @@ class JiMcpTest {
                 assertThat(((Content.Text) res.content().getFirst()).text()).isEqualTo("pong:fallback:null");
             }
         } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void statelessCallCancellationAbortsPromptlyAndSharedConnectionStaysUsable() throws Exception {
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        AtomicInteger toolCalls = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/mcp", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            String respJson;
+            if ("server/discover".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "protocolVersions", List.of("2026-07-28"),
+                                "serverInfo", Map.of("name", "mock-cancel", "version", "1.0.0"),
+                                "capabilities", Map.of("tools", Map.of()))));
+            } else if ("tools/list".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "tools",
+                                List.of(
+                                        Map.of(
+                                                "name",
+                                                "slow",
+                                                "description",
+                                                "Slow tool",
+                                                "inputSchema",
+                                                Map.of("type", "object", "properties", Map.of())),
+                                        Map.of(
+                                                "name",
+                                                "fast",
+                                                "description",
+                                                "Fast tool",
+                                                "inputSchema",
+                                                Map.of("type", "object", "properties", Map.of()))))));
+            } else if ("tools/call".equals(method)) {
+                toolCalls.incrementAndGet();
+                @SuppressWarnings("unchecked")
+                Map<String, Object> params = (Map<String, Object>) req.get("params");
+                String name = String.valueOf(params.get("name"));
+                if ("slow".equals(name)) {
+                    slowEntered.countDown();
+                    try {
+                        releaseSlow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of("content", List.of(Map.of("type", "text", "text", "ok:" + name)), "isError", false)));
+            } else {
+                respJson = JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            }
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.getResponseHeaders().set("MCP-Protocol-Version", "2026-07-28");
+            try {
+                ex.sendResponseHeaders(200, bytes.length);
+                try (var os = ex.getResponseBody()) {
+                    os.write(bytes);
+                }
+            } catch (java.io.IOException ignored) {
+                // Client may close the exchange after cancellation.
+            }
+        });
+        server.start();
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        try (McpConnection connection = McpConnection.connect(
+                McpConnection.ServerConfig.Http.of("cancel", url).stateless())) {
+            CancellationToken preCancelled = new CancellationToken();
+            preCancelled.cancel();
+            assertThatThrownBy(() -> connection.callTool("fast", Map.of(), preCancelled))
+                    .isInstanceOfSatisfying(
+                            JiException.class, error -> assertThat(error.code()).isEqualTo(JiException.Code.ABORTED));
+            assertThat(toolCalls).hasValue(0);
+
+            CancellationToken token = new CancellationToken();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            AtomicBoolean interrupted = new AtomicBoolean();
+            Thread call = Thread.ofVirtual().start(() -> {
+                try {
+                    connection.callTool("slow", Map.of(), token);
+                } catch (Throwable error) {
+                    interrupted.set(Thread.currentThread().isInterrupted());
+                    failure.set(error);
+                }
+            });
+            assertThat(slowEntered.await(3, TimeUnit.SECONDS)).isTrue();
+            token.cancel();
+            call.join(3_000);
+            assertThat(call.isAlive()).isFalse();
+            assertThat(failure.get())
+                    .isInstanceOfSatisfying(
+                            JiException.class, error -> assertThat(error.code()).isEqualTo(JiException.Code.ABORTED));
+            assertThat(interrupted.get()).isFalse();
+
+            releaseSlow.countDown();
+            McpConnection.CallResult fast = connection.callTool("fast", Map.of(), CancellationToken.none());
+            assertThat(((Content.Text) fast.content().getFirst()).text()).isEqualTo("ok:fast");
+        } finally {
+            releaseSlow.countDown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sessionCallCancellationKeepsSharedConnectionUsable() throws Exception {
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        AtomicInteger initializeHits = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/mcp", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            if ("notifications/initialized".equals(method)) {
+                ex.sendResponseHeaders(202, -1);
+                ex.close();
+                return;
+            }
+            String respJson;
+            int status = 200;
+            if ("initialize".equals(method)) {
+                initializeHits.incrementAndGet();
+                ex.getResponseHeaders().set("Mcp-Session-Id", "session-test");
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "protocolVersion", "2025-06-18",
+                                "capabilities", Map.of("tools", Map.of()),
+                                "serverInfo", Map.of("name", "mock-session", "version", "1.0.0"))));
+            } else if ("tools/list".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "tools",
+                                List.of(
+                                        Map.of(
+                                                "name",
+                                                "slow",
+                                                "description",
+                                                "Slow tool",
+                                                "inputSchema",
+                                                Map.of("type", "object", "properties", Map.of())),
+                                        Map.of(
+                                                "name",
+                                                "fast",
+                                                "description",
+                                                "Fast tool",
+                                                "inputSchema",
+                                                Map.of("type", "object", "properties", Map.of()))))));
+            } else if ("tools/call".equals(method)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> params = (Map<String, Object>) req.get("params");
+                String name = String.valueOf(params.get("name"));
+                if ("slow".equals(name)) {
+                    slowEntered.countDown();
+                    try {
+                        releaseSlow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of("content", List.of(Map.of("type", "text", "text", "ok:" + name)), "isError", false)));
+            } else {
+                respJson = JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            }
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            try {
+                ex.sendResponseHeaders(status, bytes.length);
+                try (var os = ex.getResponseBody()) {
+                    os.write(bytes);
+                }
+            } catch (java.io.IOException ignored) {
+                // Client may close the exchange after cancellation.
+            }
+        });
+        server.start();
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        try (McpConnection connection = McpConnection.connect(McpConnection.ServerConfig.Http.of("session-cancel", url)
+                .withProtocol(McpConnection.Protocol.SESSION))) {
+            assertThat(initializeHits).hasValue(1);
+            CancellationToken token = new CancellationToken();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            AtomicBoolean interrupted = new AtomicBoolean();
+            Thread call = Thread.ofVirtual().start(() -> {
+                try {
+                    connection.callTool("slow", Map.of(), token);
+                } catch (Throwable error) {
+                    interrupted.set(Thread.currentThread().isInterrupted());
+                    failure.set(error);
+                }
+            });
+            assertThat(slowEntered.await(3, TimeUnit.SECONDS)).isTrue();
+            token.cancel();
+            call.join(3_000);
+            assertThat(call.isAlive()).isFalse();
+            assertThat(failure.get())
+                    .isInstanceOfSatisfying(
+                            JiException.class, error -> assertThat(error.code()).isEqualTo(JiException.Code.ABORTED));
+            assertThat(interrupted.get()).isFalse();
+
+            releaseSlow.countDown();
+            McpConnection.CallResult fast = connection.callTool("fast", Map.of(), CancellationToken.none());
+            assertThat(((Content.Text) fast.content().getFirst()).text()).isEqualTo("ok:fast");
+        } finally {
+            releaseSlow.countDown();
             server.stop(0);
         }
     }

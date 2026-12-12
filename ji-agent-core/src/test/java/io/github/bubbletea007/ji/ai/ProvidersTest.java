@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -691,6 +692,59 @@ class ProvidersTest {
             Message.Assistant reply = model.complete(Prompt.of("hi"));
             assertThat(attempts.get()).isEqualTo(2);
             assertThat(reply.text()).isEqualTo("你好世界");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void customHttpClientIsUsedAndRejectsProxyOrRedirectUnsafeConfigurations() throws Exception {
+        AtomicInteger executorTasks = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            String body = "data: {\"choices\":[{\"delta\":{\"content\":\"custom-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    + "data: [DONE]\n\n";
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        try {
+            HttpClient custom = HttpClient.newBuilder()
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .executor(command -> {
+                        executorTasks.incrementAndGet();
+                        command.run();
+                    })
+                    .build();
+            ChatModel model = Models.openai("gpt-5-mini")
+                    .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                    .baseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1")
+                    .apiKey("test-key")
+                    .httpClient(custom)
+                    .build();
+            assertThat(model.complete(Prompt.of("hi")).text()).isEqualTo("custom-ok");
+            assertThat(executorTasks.get()).isGreaterThan(0);
+
+            assertThatThrownBy(() -> Models.openai("gpt-5-mini")
+                            .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                            .httpClient(custom)
+                            .httpProxy("http://127.0.0.1:9")
+                            .build())
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+            assertThatThrownBy(() -> Models.openai("gpt-5-mini")
+                            .apiMode(Models.ApiMode.CHAT_COMPLETIONS)
+                            .httpClient(HttpClient.newBuilder()
+                                    .followRedirects(HttpClient.Redirect.NORMAL)
+                                    .build())
+                            .build())
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
         } finally {
             server.stop(0);
         }

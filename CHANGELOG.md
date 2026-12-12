@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Concurrent `AgentSession` `steer`/`followUp`/`abort` recovery and clean queue drain verification (`AgentCoreTest`).
 - **CI & build quality gates**:
   - GitHub Actions CI (`ci.yml`) matrix running `./mvnw -B -ntp clean verify` on Ubuntu (JDK 21 & 25) and Windows (JDK 21).
-  - Enforced Javadoc lint (`<doclint>all,-missing</doclint>`) in release profiles, Spotless formatting, ArchUnit architectural & reflection-boundary checks, and JaCoCo line coverage check (`>= 65%`) in `ji-agent-core`.
+  - Enforced Javadoc lint (`<doclint>all,-missing</doclint>`) in release profiles, Spotless formatting, ArchUnit architectural/reflection-boundary/split-package checks, and JaCoCo line coverage check (`>= 65%`) in `ji-agent-core`.
 - **Production Operations guide**: Added OpenTelemetry/Micrometer `AgentInterceptor` bridging recipe and Multi-Tenant & Security Checklist to both English and Chinese integration guides (`docs/integration-guide.md`, `docs/integration-guide.zh-CN.md`).
 
 ### Changed
@@ -42,9 +42,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `ji-spring-boot-starter` treats `ji-agent` as optional: pure services can use core `ChatModel`/`Agent`/`SessionManager` without pulling workspace/shell tools, while configuring `ji.workspace.path` or `ji.session.dir` without `ji-agent` fails fast at startup with an actionable message. Declarative `ji.mcp.servers.*` fails fast if **either** `io.modelcontextprotocol.sdk:mcp` or `ji-agent` is missing, naming both.
   - New `ji.agent.executor-mode` (`auto` | `spring` | `virtual`): `auto` uses Boot's `applicationTaskExecutor` only when `spring.threads.virtual.enabled=true`; `spring` accepts `applicationTaskExecutor`, then a unique/`@Primary` Executor, and fails with candidate names on ambiguity; `virtual` always uses the core virtual-thread executor.
   - `AgentEvent.MessageUpdate` now carries only the `AssistantEvent` delta; full streaming snapshots remain available lazily via `session.runtimeState().streamingMessage()`.
+  - MCP `callTool` now observes `CancellationToken`: a blocked SESSION/STATELESS call is interrupted, cancelled promptly with `JiException(Code.ABORTED)`, and leaves the shared connection reusable; the caller thread's interrupt flag is cleared only when this call installed it.
+  - `ChatModel.complete(...)` adds structured-output overloads that accept a `CancellationToken` before `Class<T>`/`TypeToken<T>`.
+  - `SessionManager.Builder.onError(Consumer<Throwable>)` routes fault-isolated session-listener failures; without an explicit handler it falls back to `Agent.errorHandler()`, and explicit handlers replace (and compose with each other) that fallback.
+  - `Models.Builder.httpClient(HttpClient)` supports caller-managed enterprise TLS/mTLS, custom executors, and proxies. It is mutually exclusive with `httpProxy(...)`, and custom clients must use `HttpClient.Redirect.NEVER` to prevent credential leakage across redirects.
   - `AgentTool.executionMode()` nullable tri-state was replaced by non-null `AgentTool.ToolConcurrency` (`AUTO`, `PARALLEL`, `SEQUENTIAL`); `@Tool` exposes the same `concurrency` attribute.
   - `Compactor` moved to `ji.core` next to `Compaction`; `SessionEntry.Compaction` remains in `ji.session`.
-  - Spring Boot auto-configuration split into `JiModelsAutoConfiguration`, `JiWorkspaceAutoConfiguration`, `JiMcpAutoConfiguration`, and `JiAutoConfiguration` (ordered so model/workspace/MCP beans are registered before core `@ConditionalOnBean` checks); `ModelsRegistrar` now uses Spring 7 `BeanRegistrar`, and `JiConfigurationException` + `JiFailureAnalyzer` render both missing optional dependencies and invalid model/executor configurations with `FailureAnalysis` description/action.
+  - Spring Boot auto-configuration split into `JiModelsAutoConfiguration`, `JiWorkspaceAutoConfiguration`, `JiMcpAutoConfiguration`, and `JiAutoConfiguration` (ordered so model/workspace/MCP beans are registered before core `@ConditionalOnBean` checks); `ModelsRegistrar` now uses Spring 7 `BeanRegistrar`, and `JiConfigurationException` + `JiFailureAnalyzer` render missing optional dependencies plus invalid model, executor, and MCP transport configurations with `FailureAnalysis` description/action.
   - `JsonlSessionStore` adds cross-process `FileChannel.lock()` mutual exclusion, opt-in `fsync`, and O(1) mtime-backed `lastUpdatedAt` (used by ACP `session/list`).
 
 ### Fixed

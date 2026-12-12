@@ -31,6 +31,38 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JiSessionTest {
 
     @Test
+    void sessionListenerErrorsRouteToAgentFallbackOrExplicitHandlers() {
+        List<Throwable> agentErrors = new ArrayList<>();
+        Agent agent =
+                Agent.builder(new FauxChatModel()).onError(agentErrors::add).build();
+        SessionEvent.Listener faulty = event -> {
+            throw new RuntimeException("session listener boom");
+        };
+
+        try (SessionManager manager = SessionManager.builder(agent, SessionStore.inMemory())
+                .onEvent(faulty)
+                .build()) {
+            manager.open("fallback").close();
+        }
+        assertThat(agentErrors).isNotEmpty().allMatch(RuntimeException.class::isInstance);
+
+        List<String> routed = new ArrayList<>();
+        agentErrors.clear();
+        try (SessionManager manager = SessionManager.builder(agent, SessionStore.inMemory())
+                .onEvent(faulty)
+                .onError(error -> {
+                    routed.add("first");
+                    throw new RuntimeException("diagnostic boom");
+                })
+                .onError(error -> routed.add("second"))
+                .build()) {
+            manager.open("explicit").close();
+        }
+        assertThat(routed).contains("first", "second");
+        assertThat(agentErrors).isEmpty();
+    }
+
+    @Test
     void appendOnlyTreeStateRestorationBranchingLabelsForkAndSessionInterceptors() {
         FauxChatModel modelA = new FauxChatModel(ModelInfo.of("test", "model-a")).enqueueText("A1");
         FauxChatModel modelB = new FauxChatModel(ModelInfo.of("test", "model-b"))

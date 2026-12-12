@@ -71,15 +71,24 @@ public interface ChatModel {
     }
 
     default <T> T complete(Prompt prompt, ChatOptions options, Class<T> outputType) {
-        return complete(prompt, options, TypeToken.of(outputType));
+        return complete(prompt, options, CancellationToken.none(), TypeToken.of(outputType));
     }
 
     default <T> T complete(Prompt prompt, ChatOptions options, TypeToken<T> outputType) {
+        return complete(prompt, options, CancellationToken.none(), outputType);
+    }
+
+    default <T> T complete(Prompt prompt, ChatOptions options, CancellationToken cancellation, Class<T> outputType) {
+        return complete(prompt, options, cancellation, TypeToken.of(outputType));
+    }
+
+    default <T> T complete(
+            Prompt prompt, ChatOptions options, CancellationToken cancellation, TypeToken<T> outputType) {
         Objects.requireNonNull(prompt, "prompt");
         Objects.requireNonNull(outputType, "outputType");
         ChatOptions withFormat = (options == null ? ChatOptions.defaults() : options)
                 .toBuilder().responseFormat(outputType.jsonSchema()).build();
-        Message.Assistant reply = complete(prompt, withFormat);
+        Message.Assistant reply = complete(prompt, withFormat, cancellation);
         if (reply.isRefusal()) {
             throw new JiException(
                     JiException.Code.GUARDRAIL,

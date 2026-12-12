@@ -81,15 +81,19 @@ public final class SessionManager implements AutoCloseable {
             SessionStore store,
             List<SessionInterceptor> interceptors,
             List<SessionEvent.Listener> eventListeners,
+            Consumer<Throwable> errorHandler,
             ModelRegistry modelRegistry,
             Map<String, Agent> handoffAgents,
             String cwd) {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.store = Objects.requireNonNull(store, "store");
         this.interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
+        Consumer<Throwable> effectiveOnError = errorHandler != null ? errorHandler : agent.errorHandler();
         SessionEvent.Listener combined = SessionEvent.Listener.NONE;
         if (eventListeners != null) {
-            for (SessionEvent.Listener listener : eventListeners) combined = combined.andThen(listener);
+            for (SessionEvent.Listener listener : eventListeners) {
+                combined = combined.andThen(SessionEvent.Listener.safe(listener, effectiveOnError));
+            }
         }
         this.eventListener = combined;
         this.modelRegistry = modelRegistry;
@@ -98,7 +102,7 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public static SessionManager of(Agent agent, SessionStore store) {
-        return new SessionManager(agent, store, List.of(), List.of(), null, Map.of(), null);
+        return new SessionManager(agent, store, List.of(), List.of(), agent.errorHandler(), null, Map.of(), null);
     }
 
     public static Builder builder(Agent agent, SessionStore store) {
@@ -520,6 +524,7 @@ public final class SessionManager implements AutoCloseable {
         private final List<SessionInterceptor> interceptors = new ArrayList<>();
         private final List<SessionEvent.Listener> eventListeners = new ArrayList<>();
         private final Map<String, Agent> handoffAgents = new LinkedHashMap<>();
+        private Consumer<Throwable> errorHandler;
         private ModelRegistry modelRegistry;
         private String cwd;
 
@@ -548,6 +553,26 @@ public final class SessionManager implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Registers a diagnostic handler for fault-isolated session event listeners. When no
+         * explicit handler is configured, {@link Agent#errorHandler()} is used as the fallback;
+         * explicit handlers replace that fallback and are composed in registration order.
+         */
+        public Builder onError(Consumer<Throwable> handler) {
+            Objects.requireNonNull(handler, "handler");
+            Consumer<Throwable> previous = this.errorHandler;
+            this.errorHandler = previous == null
+                    ? handler
+                    : err -> {
+                        try {
+                            previous.accept(err);
+                        } catch (RuntimeException ignored) {
+                        }
+                        handler.accept(err);
+                    };
+            return this;
+        }
+
         public Builder modelRegistry(ModelRegistry registry) {
             this.modelRegistry = registry;
             return this;
@@ -573,7 +598,8 @@ public final class SessionManager implements AutoCloseable {
         }
 
         public SessionManager build() {
-            return new SessionManager(agent, store, interceptors, eventListeners, modelRegistry, handoffAgents, cwd);
+            return new SessionManager(
+                    agent, store, interceptors, eventListeners, errorHandler, modelRegistry, handoffAgents, cwd);
         }
     }
 }

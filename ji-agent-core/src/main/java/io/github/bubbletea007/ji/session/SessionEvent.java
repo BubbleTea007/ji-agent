@@ -49,14 +49,24 @@ public sealed interface SessionEvent
         }
 
         static Listener safe(Consumer<? super SessionEvent> listener) {
+            return safe(listener, null);
+        }
+
+        static Listener safe(Consumer<? super SessionEvent> listener, Consumer<Throwable> onError) {
             if (listener == null || listener == NONE) return NONE;
-            if (listener instanceof SafeSessionListener safe) return safe;
+            if (listener instanceof SafeSessionListener safe && onError == null) return safe;
             return (SafeSessionListener) event -> {
                 if (event == null) return;
                 try {
                     listener.accept(event);
-                } catch (RuntimeException ignored) {
-                    // Observers must never alter session operations.
+                } catch (RuntimeException err) {
+                    if (onError != null) {
+                        try {
+                            onError.accept(err);
+                        } catch (RuntimeException ignored) {
+                            // Observers and diagnostic handlers must never alter session operations.
+                        }
+                    }
                 }
             };
         }

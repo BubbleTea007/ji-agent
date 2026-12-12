@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -104,6 +105,7 @@ public final class Models {
         private Timeouts timeouts = Timeouts.defaults();
         private int maxSseFrameBytes = HttpChatModel.DEFAULT_MAX_SSE_FRAME_BYTES;
         private String httpProxy;
+        private HttpClient httpClient;
         private Integer defaultMaxTokens;
         private int contextWindow;
         private boolean reasoning;
@@ -189,6 +191,16 @@ public final class Models {
             return this;
         }
 
+        /**
+         * Uses a caller-managed {@link HttpClient}; {@code ji-agent} never closes it. Mutually
+         * exclusive with {@link #httpProxy(String)}. The client must use
+         * {@link HttpClient.Redirect#NEVER} to prevent credentials from leaking across redirects.
+         */
+        public Builder httpClient(HttpClient value) {
+            httpClient = value;
+            return this;
+        }
+
         public Builder defaultMaxTokens(int value) {
             defaultMaxTokens = value > 0 ? value : null;
             return this;
@@ -228,6 +240,19 @@ public final class Models {
             if (modelInfo == null && (model == null || model.isBlank())) {
                 throw new IllegalArgumentException(wire.defaultProvider + " model id is required");
             }
+            if (httpClient != null) {
+                if (httpProxy != null && !httpProxy.isBlank()) {
+                    throw new JiException(
+                            JiException.Code.INVALID_CONFIG,
+                            "Cannot configure both httpClient and httpProxy; configure proxy on the custom HttpClient instead.");
+                }
+                if (httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
+                    throw new JiException(
+                            JiException.Code.INVALID_CONFIG,
+                            "Custom HttpClient must use Redirect.NEVER to prevent leaking API credentials across HTTP redirects (found: "
+                                    + httpClient.followRedirects() + ").");
+                }
+            }
             String p = (provider == null || provider.isBlank()) ? wire.defaultProvider : provider;
             ModelInfo info = modelInfo != null ? modelInfo : new ModelInfo(p, model, contextWindow, reasoning);
             String url = (baseUrl == null || baseUrl.isBlank()) ? wire.defaultBaseUrl : baseUrl;
@@ -240,6 +265,7 @@ public final class Models {
                     timeouts,
                     maxSseFrameBytes,
                     httpProxy,
+                    httpClient,
                     defaultMaxTokens,
                     keySup,
                     interceptors,

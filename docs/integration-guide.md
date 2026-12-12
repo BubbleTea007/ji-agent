@@ -139,7 +139,17 @@ ChatModel deepseek = Models.compatible("deepseek", "https://api.deepseek.com/v1"
         .build();
 ```
 
-`Models.Builder` also supports `.apiKeySupplier(Supplier<String>)`, `.httpProxy("http://host:port")`, `.defaultMaxTokens(...)`, `.contextWindow(...)`, `.extraBody(key, value)` (model-level top-level JSON fields merged beneath per-request `ChatOptions.Builder.extraBody(...)`), and `.interceptor(HttpInterceptor)`.
+`Models.Builder` also supports `.apiKeySupplier(Supplier<String>)`, `.httpProxy("http://host:port")`, `.httpClient(HttpClient)` (caller-managed enterprise TLS/mTLS, custom executor or proxy), `.defaultMaxTokens(...)`, `.contextWindow(...)`, `.extraBody(key, value)` (model-level top-level JSON fields merged beneath per-request `ChatOptions.Builder.extraBody(...)`), and `.interceptor(HttpInterceptor)`. A custom `HttpClient` is mutually exclusive with `httpProxy(...)`, must use `HttpClient.Redirect.NEVER`, and is never closed by `ji-agent`:
+
+```java
+HttpClient mtls = HttpClient.newBuilder()
+        .sslContext(mtlsContext)
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build();
+ChatModel enterprise = Models.compatible("corp", "https://gateway.example.com/v1", "my-model")
+        .httpClient(mtls)
+        .build();
+```
 
 ### 3.2 Transport Interception via `HttpInterceptor`
 
@@ -460,6 +470,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
                     // Started / StateChanged / Compacted / CompactFailed /
                     // TreeNavigated / Forked / Renamed / Reset / Closed
                 })
+                .onError(err -> log.warn("session listener failed", err)) // explicit handlers replace agent.errorHandler()
                 .build();
         AgentSession session = sessions.open("session-1")) {
 
@@ -486,6 +497,8 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     List<SessionManager.TreeNode> tree = sessions.tree("session-1");
 }
 ```
+
+Session listener failures are fault-isolated: by default they are routed to `Agent.errorHandler()`; calling `SessionManager.Builder.onError(...)` replaces that fallback and composes multiple explicit handlers in registration order.
 
 ### 7.3 Automatic & Manual Compaction (`Compactor`)
 

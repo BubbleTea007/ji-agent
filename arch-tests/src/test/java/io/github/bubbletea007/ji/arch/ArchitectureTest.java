@@ -1,7 +1,11 @@
 package io.github.bubbletea007.ji.arch;
 
+import java.net.URI;
+import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -26,6 +30,8 @@ import com.tngtech.archunit.lang.SimpleConditionEvent;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Enforces single-dependency core purity, strict cycle-free layering, zero dependency leakage
@@ -39,6 +45,69 @@ class ArchitectureTest {
         classes = new ClassFileImporter()
                 .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
                 .importPackages("io.github.bubbletea007.ji");
+    }
+
+    @Test
+    void noSplitPackagesAcrossPublishedModules() {
+        Map<String, Set<String>> packageToRoots = new LinkedHashMap<>();
+        Set<String> modules = new HashSet<>();
+        for (JavaClass clazz : classes) {
+            String packageName = clazz.getPackageName();
+            if (!packageName.startsWith("io.github.bubbletea007.ji")) continue;
+            URI source = clazz.getSource()
+                    .map(s -> s.getUri())
+                    .orElseThrow(() -> new AssertionError("Missing source URI for " + clazz.getName()));
+            SourceRoot root = sourceRoot(source, packageName);
+            packageToRoots
+                    .computeIfAbsent(packageName, ignored -> new HashSet<>())
+                    .add(root.key());
+            modules.add(root.module());
+        }
+        packageToRoots.forEach((packageName, roots) ->
+                assertEquals(1, roots.size(), () -> "Split package '" + packageName + "' is provided by " + roots));
+        assertEquals(
+                Set.of("ji-agent-core", "ji-agent", "ji-acp", "ji-eval", "ji-spring-boot-starter"),
+                modules,
+                "Expected exactly the five published module roots, found: " + modules);
+        assertTrue(packageToRoots.size() > 0, "No project packages were scanned");
+    }
+
+    private record SourceRoot(String key, String module) {}
+
+    private static SourceRoot sourceRoot(URI source, String packageName) {
+        String scheme = source.getScheme();
+        if ("jar".equalsIgnoreCase(scheme)) {
+            String specific = source.getSchemeSpecificPart();
+            int separator = specific.indexOf("!/");
+            String jarPart = separator >= 0 ? specific.substring(0, separator) : specific;
+            Path jar = Path.of(URI.create(jarPart)).toAbsolutePath().normalize();
+            return new SourceRoot(jar.toString(), moduleName(jar.getFileName().toString()));
+        }
+        if ("file".equalsIgnoreCase(scheme)) {
+            Path classFile = Path.of(source);
+            int packageDepth = packageName.isBlank() ? 0 : packageName.split("\\.").length;
+            Path root = classFile;
+            for (int i = 0; i < packageDepth + 1; i++) {
+                root = root.getParent();
+                if (root == null) throw new AssertionError("Cannot derive classpath root from " + source);
+            }
+            Path moduleDir = root;
+            if ("classes".equals(String.valueOf(root.getFileName()))) {
+                moduleDir = root.getParent() == null ? root : root.getParent().getParent();
+            } else if (moduleDir.getParent() != null) {
+                moduleDir = moduleDir.getParent();
+            }
+            String moduleName = moduleDir == null
+                    ? root.toString()
+                    : moduleDir.getFileName().toString();
+            return new SourceRoot(root.toString(), moduleName);
+        }
+        throw new AssertionError("Unsupported class source URI: " + source);
+    }
+
+    private static String moduleName(String fileName) {
+        String name = fileName.endsWith(".jar") ? fileName.substring(0, fileName.length() - 4) : fileName;
+        return name.replaceFirst("-\\d.*$", "");
     }
 
     @Test

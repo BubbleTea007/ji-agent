@@ -82,6 +82,7 @@ final class HttpChatModel implements ChatModel {
             Timeouts timeouts,
             int maxSseFrameBytes,
             String httpProxy,
+            HttpClient httpClient,
             Integer defaultMaxTokens,
             Supplier<String> apiKeySupplier,
             List<HttpInterceptor> interceptors,
@@ -95,6 +96,12 @@ final class HttpChatModel implements ChatModel {
             maxSseFrameBytes = maxSseFrameBytes >= 1024 ? maxSseFrameBytes : DEFAULT_MAX_SSE_FRAME_BYTES;
             interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
             extraBody = JsonCodec.immutableMap(extraBody);
+            if (httpClient != null && httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "Custom HttpClient must use Redirect.NEVER to prevent credential leakage (found: "
+                                + httpClient.followRedirects() + ").");
+            }
         }
     }
 
@@ -175,7 +182,7 @@ final class HttpChatModel implements ChatModel {
         CancellationToken cancel = call.cancellation();
         AssistantStream stream = new AssistantStream(config.info().id(), emit);
         HttpResponse<InputStream> resp =
-                sendOnce(clientFor(config.httpProxy()), rb.build(), timeouts, hasTotal, totalDeadlineNanos, cancel);
+                sendOnce(clientFor(config), rb.build(), timeouts, hasTotal, totalDeadlineNanos, cancel);
 
         long idleNanos = timeouts.idle() != null ? timeouts.idle().toNanos() : 0L;
         StreamWatchdog watchdog = (idleNanos > 0 || hasTotal)
@@ -627,7 +634,9 @@ final class HttpChatModel implements ChatModel {
         }
     }
 
-    private static HttpClient clientFor(String proxy) {
+    private static HttpClient clientFor(Config config) {
+        if (config.httpClient() != null) return config.httpClient();
+        String proxy = config.httpProxy();
         if (proxy == null || proxy.isBlank()) return SHARED;
         String key = proxy.trim();
         HttpClient evicted = null;
