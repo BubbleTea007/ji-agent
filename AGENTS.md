@@ -10,7 +10,7 @@
 - **核心原则**：能力完备的前提下追求短小精悍、边界清晰、零三方泄漏；**不为了省行数破坏封装，也不为了假想需求过度抽象（YAGNI）**。
 - **固定基线**：
   - Java 21（`maven.compiler.release=21`）、虚拟线程友好
-  - Jackson 3（`tools.jackson.*`，严禁引入 Jackson 2 `com.fasterxml.jackson.*`）
+  - Jackson 3（`tools.jackson.*`）。禁止在源码或公开 API 中直接使用 Jackson 2 类型；Jackson 3 传递引入的 `com.fasterxml.jackson.core:jackson-annotations:2.x` 是官方既定坐标，不属于违规
   - Spring Boot 4.2+（仅限 `ji-spring-boot-starter`）
   - 官方 MCP Java SDK 2.2+（仅限 `ji-agent` 的 `SdkMcpConnection` 内部适配）
   - Spotless + Palantir Java Format（4 空格缩进、120 列）
