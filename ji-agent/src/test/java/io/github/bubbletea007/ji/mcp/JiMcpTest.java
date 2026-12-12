@@ -371,8 +371,9 @@ class JiMcpTest {
                     try {
                         racedResult.set(connection.callTool("fast", Map.of(), raceToken));
                     } catch (Throwable error) {
-                        racedInterrupt.set(Thread.currentThread().isInterrupted());
                         racedFailure.set(error);
+                    } finally {
+                        racedInterrupt.set(Thread.currentThread().isInterrupted());
                     }
                 });
                 if ((i & 1) == 0) Thread.sleep(1);
