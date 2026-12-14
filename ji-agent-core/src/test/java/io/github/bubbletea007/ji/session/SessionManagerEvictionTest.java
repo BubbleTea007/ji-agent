@@ -2,6 +2,8 @@ package io.github.bubbletea007.ji.session;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +37,28 @@ class SessionManagerEvictionTest {
             assertThat(second).isNotSameAs(first);
             assertThat(second.messages()).isNotEmpty();
             second.close();
+        }
+    }
+
+    @Test
+    void evictedListenerCanReenterTheManagerWithoutDeadlock() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m")).enqueueText("hi");
+        Agent agent = Agent.of(model, "sys");
+        AtomicReference<SessionManager> managerRef = new AtomicReference<>();
+        AtomicInteger reentries = new AtomicInteger();
+        SessionManager manager = SessionManager.builder(agent, SessionStore.inMemory())
+                .onEvent(event -> {
+                    if (event instanceof SessionEvent.Evicted evicted) {
+                        reentries.incrementAndGet();
+                        managerRef.get().totalUsage(evicted.session().id());
+                    }
+                })
+                .build();
+        managerRef.set(manager);
+        try (manager) {
+            manager.open("evict-reentry");
+            assertThat(manager.evictIfIdle("evict-reentry")).isTrue();
+            assertThat(reentries).hasValue(1);
         }
     }
 }

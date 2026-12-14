@@ -88,9 +88,12 @@ final class SessionTree {
 
     Optional<SessionState.Snapshot> restoredStateSnapshot() {
         if (entries.isEmpty() || leafId == null) return Optional.empty();
-        List<SessionEntry> path = pathToRoot(leafId);
-        for (int i = path.size() - 1; i >= 0; i--) {
-            SessionEntry e = path.get(i);
+        return restoredStateSnapshot(pathToRoot(leafId));
+    }
+
+    static Optional<SessionState.Snapshot> restoredStateSnapshot(List<SessionEntry> branch) {
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry e = branch.get(i);
             if (e instanceof SessionEntry.State se) return Optional.of(se.state());
             if (e instanceof SessionEntry.Compaction ce && ce.state() != null) return Optional.of(ce.state());
         }

@@ -558,9 +558,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     /**
-     * Read-only recovery plan derived from the session tree and the latest checkpoint. Returns
-     * empty only for a cleanly finished session. A normal non-checkpointed run after COMPLETED is
-     * intentionally not reported as pending and may be continued with {@code run()/resume()}.
+     * Returns empty for a cleanly finished session or an intentionally non-checkpointed
+     * continuation after COMPLETED. Such a continuation is not reported as pending and may be
+     * continued with {@code run()/resume()}.
      */
     public Optional<PendingExecution> pendingExecution() {
         ensureOpen();
@@ -587,9 +587,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 PendingPhase.INTERRUPTED,
                 null,
                 view.leafId(),
-                recoveredTurn(view.messagesAfterCheckpoint()),
+                view.recoveredTurn(),
                 view.recoveredHandoffs(),
-                Map.of(),
+                view.recoveredUsage(),
                 pendingToolCalls(unpaired),
                 Map.of()));
     }
@@ -612,8 +612,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
         Map<String, Approval.Decision> merged = new LinkedHashMap<>(checkpoint.approvalDecisions());
         merged.putAll(input.decisions());
-        SessionCheckpoint claimed =
-                checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED).withDecisions(merged);
+        SessionCheckpoint claimed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view)
+                .withDecisions(merged);
         List<Message.ToolResult> newResults = new ArrayList<>();
         for (Message.ToolResult result : input.toolResults()) {
             if (!containsToolResult(result.toolCallId())) newResults.add(result);
@@ -691,12 +691,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 ? new SessionCheckpoint(
                         UUID.randomUUID().toString(),
                         SessionCheckpoint.Phase.CLAIMED,
-                        recoveredTurn(view.messagesAfterCheckpoint()),
+                        view.recoveredTurn(),
                         view.recoveredHandoffs(),
-                        Map.of(),
+                        view.recoveredUsage(),
                         Map.of(),
                         Map.of())
-                : checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED);
+                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view);
         String claimedLeafId;
         try {
             claimedLeafId = history.appendCheckpoint(view.leafId(), active, List.of(), pendingState)
@@ -745,15 +745,25 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             SessionCheckpoint checkpoint,
             SessionCheckpoint.View view,
             List<Content.ToolCall> unpaired) {
+        SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
         return new PendingExecution(
                 phase,
                 checkpoint.logicalRunId(),
                 view.leafId(),
-                checkpoint.turn(),
-                checkpoint.handoffs(),
-                checkpoint.runUsageByKey(),
+                recovered.turn(),
+                recovered.handoffs(),
+                recovered.runUsageByKey(),
                 pendingToolCalls(unpaired),
                 checkpoint.approvalDecisions());
+    }
+
+    private static SessionCheckpoint withRecoveredProgress(
+            SessionCheckpoint checkpoint, SessionCheckpoint.Phase phase, SessionCheckpoint.View view) {
+        int turn = Math.max(checkpoint.turn(), view.recoveredTurn());
+        int handoffs = Math.max(checkpoint.handoffs(), view.recoveredHandoffs());
+        Map<UsageKey, Usage> usage =
+                view.recoveredUsage().isEmpty() ? checkpoint.runUsageByKey() : view.recoveredUsage();
+        return checkpoint.withPhase(phase).withProgress(turn, handoffs, usage);
     }
 
     private static List<PendingToolCall> pendingToolCalls(List<Content.ToolCall> calls) {
@@ -777,16 +787,6 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             }
         }
         return List.of();
-    }
-
-    private static int recoveredTurn(List<Message> messages) {
-        int turn = 0;
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            Message message = messages.get(i);
-            if (message instanceof Message.User) break;
-            if (message instanceof Message.Assistant) turn++;
-        }
-        return turn;
     }
 
     private static boolean lastMessageIsFinalAssistant(List<Message> messages) {
@@ -824,12 +824,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 ? new SessionCheckpoint(
                         UUID.randomUUID().toString(),
                         SessionCheckpoint.Phase.COMPLETED,
-                        recoveredTurn(current.messagesAfterCheckpoint()),
+                        current.recoveredTurn(),
                         current.recoveredHandoffs(),
-                        Map.of(),
+                        current.recoveredUsage(),
                         Map.of(),
                         Map.of())
-                : checkpoint.withPhase(SessionCheckpoint.Phase.COMPLETED);
+                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, current);
         try {
             history.appendCheckpoint(current.leafId(), completed, List.of(), pendingState)
                     .orElseThrow(() ->

@@ -14,6 +14,7 @@ import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.Compaction;
 import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
+import io.github.bubbletea007.ji.core.UsageKey;
 
 /**
  * Package-private persistence and concurrency coordinator wrapping a pure {@link SessionTree}
@@ -304,6 +305,21 @@ final class SessionLog implements AgentSession.History {
             SessionEntry.Custom pendingHandoff = pendingHandoffLocked(branch);
             boolean handoffPending = pendingHandoff != null;
             String pendingHandoffTarget = handoffPending ? handoffTarget(pendingHandoff) : null;
+            int recoveredTurn;
+            Map<UsageKey, Usage> recoveredUsage = new LinkedHashMap<>();
+            if (payload != null && payload.phase() != SessionCheckpoint.Phase.COMPLETED) {
+                recoveredUsage.putAll(payload.runUsageByKey());
+                recoveredTurn =
+                        payload.turn() + accumulateProgress(branch, latestIndex + 1, branch.size(), recoveredUsage);
+            } else if (payload == null) {
+                int latestUser = latestUserIndex(branch, 0, branch.size());
+                int start = latestUser < 0 ? 0 : latestUser + 1;
+                recoveredTurn = accumulateProgress(branch, start, branch.size(), recoveredUsage);
+            } else {
+                int latestUser = latestUserIndex(branch, latestIndex + 1, branch.size());
+                int start = latestUser < 0 ? branch.size() : latestUser + 1;
+                recoveredTurn = accumulateProgress(branch, start, branch.size(), recoveredUsage);
+            }
             return new SessionCheckpoint.View(
                     tree.leafId(),
                     payload,
@@ -311,10 +327,56 @@ final class SessionLog implements AgentSession.History {
                     handoffs,
                     terminatedAfterAssistant(branch),
                     handoffPending,
-                    pendingHandoffTarget);
+                    pendingHandoffTarget,
+                    recoveredTurn,
+                    recoveredUsage);
         } finally {
             lock.unlock();
         }
+    }
+
+    private static int latestUserIndex(List<SessionEntry> branch, int from, int to) {
+        for (int i = to - 1; i >= from; i--) {
+            if (branch.get(i) instanceof SessionEntry.Message message && message.message() instanceof Message.User) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int accumulateProgress(List<SessionEntry> branch, int from, int to, Map<UsageKey, Usage> usage) {
+        int turn = 0;
+        for (int i = from; i < to; i++) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.Message message) {
+                if (message.message() instanceof Message.Assistant assistant) {
+                    turn++;
+                    addUsage(usage, "model", assistant.provider(), assistant.model(), assistant.usage());
+                }
+            } else if (entry instanceof SessionEntry.Compaction compaction) {
+                addUsage(
+                        usage,
+                        "compaction",
+                        detailString(compaction, "provider"),
+                        detailString(compaction, "modelId"),
+                        compaction.usage());
+            } else if (entry instanceof SessionEntry.UsageRecord record) {
+                addUsage(usage, record.source(), record.provider(), record.modelId(), record.usage());
+            }
+        }
+        return turn;
+    }
+
+    private static void addUsage(
+            Map<UsageKey, Usage> usage, String source, String provider, String modelId, Usage value) {
+        if (value == null || value.totalTokens() <= 0) return;
+        usage.merge(new UsageKey(source, provider, modelId), value, Usage::plus);
+    }
+
+    private static String detailString(SessionEntry.Compaction compaction, String key) {
+        if (compaction.details() == null) return "";
+        Object value = compaction.details().get(key);
+        return value instanceof String string ? string : "";
     }
 
     @Override

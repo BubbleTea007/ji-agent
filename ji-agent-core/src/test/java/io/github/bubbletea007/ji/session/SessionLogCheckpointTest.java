@@ -14,6 +14,7 @@ import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
+import io.github.bubbletea007.ji.core.UsageKey;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -183,6 +184,166 @@ class SessionLogCheckpointTest {
 
         log.append(Message.user("next"));
         assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
+    }
+
+    @Test
+    void checkpointViewRecoversRawProgressAcrossACompactionSummaryUser() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("first", 10)));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Compaction(
+                id,
+                parent,
+                ts,
+                "summary",
+                null,
+                0,
+                usage(2),
+                JsonCodec.obj("provider", "test", "modelId", "m"),
+                null,
+                false));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("second", 3)));
+
+        SessionCheckpoint.View view = log.checkpointView();
+
+        assertThat(view.recoveredTurn()).isEqualTo(2);
+        assertThat(view.recoveredUsage().get(new UsageKey("model", "test", "m")).totalTokens())
+                .isEqualTo(13);
+        assertThat(view.recoveredUsage()
+                        .get(new UsageKey("compaction", "test", "m"))
+                        .totalTokens())
+                .isEqualTo(2);
+    }
+
+    @Test
+    void checkpointViewUsesCheckpointBaseAndKeepsUsageRemovedByCompaction() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("first", 5)));
+        SessionCheckpoint claimed = new SessionCheckpoint(
+                "run-1",
+                SessionCheckpoint.Phase.CLAIMED,
+                1,
+                0,
+                Map.of(new UsageKey("model", "test", "m"), usage(5)),
+                Map.of(),
+                Map.of());
+        assertThat(log.appendCheckpoint(log.leafId(), claimed)).isPresent();
+
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("removed", 4)));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Compaction(
+                id,
+                parent,
+                ts,
+                "summary",
+                null,
+                0,
+                usage(2),
+                JsonCodec.obj("provider", "test", "modelId", "m"),
+                null,
+                false));
+        log.appendEntry(
+                (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, "tool:read", "test", "m", usage(3)));
+
+        SessionCheckpoint.View view = log.checkpointView();
+
+        assertThat(view.checkpoint()).isEqualTo(claimed);
+        assertThat(view.messagesAfterCheckpoint()).noneMatch(Message.Assistant.class::isInstance);
+        assertThat(view.recoveredTurn()).isEqualTo(2);
+        assertThat(view.recoveredUsage())
+                .containsEntry(new UsageKey("model", "test", "m"), usage(9))
+                .containsEntry(new UsageKey("compaction", "test", "m"), usage(2))
+                .containsEntry(new UsageKey("tool:read", "test", "m"), usage(3));
+    }
+
+    @Test
+    void completedCheckpointRawProgressStartsAtTheNextRealUser() {
+        SessionLog log = log();
+        log.append(Message.user("old"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("old", 10)));
+        SessionCheckpoint completed = new SessionCheckpoint(
+                "run-old",
+                SessionCheckpoint.Phase.COMPLETED,
+                1,
+                0,
+                Map.of(new UsageKey("model", "test", "m"), usage(10)),
+                Map.of(),
+                Map.of());
+        assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
+
+        log.append(Message.user("next"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("next", 4)));
+        log.appendEntry(
+                (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, "external", "test", "m", usage(3)));
+
+        SessionCheckpoint.View view = log.checkpointView();
+
+        assertThat(view.checkpoint()).isEqualTo(completed);
+        assertThat(view.recoveredTurn()).isEqualTo(1);
+        assertThat(view.recoveredUsage())
+                .containsEntry(new UsageKey("model", "test", "m"), usage(4))
+                .containsEntry(new UsageKey("external", "test", "m"), usage(3))
+                .doesNotContainKey(new UsageKey("compaction", "test", "m"));
+    }
+
+    @Test
+    void branchSummaryUsageIsExcludedFromRecoveredUsage() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.BranchSummary(
+                id, parent, ts, null, "branch summary", usage(7), JsonCodec.obj("provider", "test"), false));
+
+        SessionCheckpoint.View view = log.checkpointView();
+
+        assertThat(view.recoveredUsage()).isEmpty();
+        assertThat(log.totalUsage().totalTokens()).isEqualTo(7);
+    }
+
+    @Test
+    void convenienceViewDerivesTurnAndModelUsageFromVisibleMessages() {
+        Message.Assistant assistant = assistantWithUsage("visible", 6);
+        SessionCheckpoint claimed = new SessionCheckpoint(
+                "run-1",
+                SessionCheckpoint.Phase.CLAIMED,
+                2,
+                0,
+                Map.of(new UsageKey("model", "test", "m"), usage(5)),
+                Map.of(),
+                Map.of());
+
+        SessionCheckpoint.View withoutCheckpoint =
+                new SessionCheckpoint.View("leaf", null, List.of(Message.user("start"), assistant), 0, false, false);
+        SessionCheckpoint.View withCheckpoint =
+                new SessionCheckpoint.View("leaf", claimed, List.of(assistant), 0, false, false);
+
+        assertThat(withoutCheckpoint.recoveredTurn()).isEqualTo(1);
+        assertThat(withoutCheckpoint.recoveredUsage()).containsEntry(new UsageKey("model", "test", "m"), usage(6));
+        assertThat(withCheckpoint.recoveredTurn()).isEqualTo(3);
+        assertThat(withCheckpoint.recoveredUsage()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
+    }
+
+    @Test
+    void convenienceViewTruncatesAtTheNearestProjectedUserMessage() {
+        Message.Assistant before = assistantWithUsage("before", 1);
+        Message.Assistant after = assistantWithUsage("after", 2);
+        List<Message> projected =
+                List.of(Message.user("start"), before, Message.user("[Conversation summary]\n..." + "summary"), after);
+
+        SessionCheckpoint.View view = new SessionCheckpoint.View("leaf", null, projected, 0, false, false);
+
+        assertThat(view.recoveredTurn()).isEqualTo(1);
+        assertThat(view.recoveredUsage().values())
+                .extracting(Usage::totalTokens)
+                .containsExactly(2L);
+    }
+
+    private static Message.Assistant assistantWithUsage(String text, long totalTokens) {
+        return new Message.Assistant(
+                List.of(Content.text(text)), "test", "m", usage(totalTokens), StopReason.STOP, null);
+    }
+
+    private static Usage usage(long totalTokens) {
+        return new Usage(0, 0, 0, 0, 0, totalTokens);
     }
 
     private static SessionLog log() {

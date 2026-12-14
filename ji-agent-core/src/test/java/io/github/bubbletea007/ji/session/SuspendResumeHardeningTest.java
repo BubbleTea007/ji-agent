@@ -2,6 +2,12 @@ package io.github.bubbletea007.ji.session;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -24,7 +30,9 @@ import io.github.bubbletea007.ji.core.AgentSession.ResumeInput;
 import io.github.bubbletea007.ji.core.AgentStream;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Approval;
+import io.github.bubbletea007.ji.core.Compaction;
 import io.github.bubbletea007.ji.core.Handoff;
+import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
 import io.github.bubbletea007.ji.core.ToolResult;
 
@@ -309,6 +317,192 @@ class SuspendResumeHardeningTest {
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("Unknown pending handoff target");
         }
+    }
+
+    @Test
+    void externalAppendUsageIsRejectedWhileSessionIsRunning() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        Semaphore release = new Semaphore(0);
+        AgentTool<?> blocking =
+                AgentTool.ofMap("block", "Block until released", Schema.object().build(), (args, ctx) -> {
+                    started.countDown();
+                    release.acquireUninterruptibly();
+                    return ToolResult.text("done");
+                });
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "block", Map.of())
+                .enqueueText("done");
+        Agent agent = Agent.builder(model).tool(blocking).build();
+
+        try (SessionManager manager =
+                        SessionManager.builder(agent, SessionStore.inMemory()).build();
+                ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            AgentSession session = manager.open("running-usage");
+            Future<AgentResponse> future = executor.submit(() -> session.run("go"));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() ->
+                            manager.appendUsage("running-usage", "external", "test", "m", new Usage(1, 1, 0, 0, 0, 2)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("running");
+
+            release.release();
+            assertThat(future.get(10, TimeUnit.SECONDS).text()).isEqualTo("done");
+        } finally {
+            release.release();
+        }
+    }
+
+    @Test
+    void navigateToRootIgnoresAnUnknownPendingHandoffOnTheOldBranch() {
+        Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("navigate-root-pending");
+            manager.appendCustom("navigate-root-pending", "ji.handoff", Map.of("count", 1, "target", "missing"));
+
+            assertThat(manager.navigate(session, null)).isTrue();
+            assertThat(manager.entries("navigate-root-pending")).anyMatch(SessionEntry.BranchSummary.class::isInstance);
+            assertThat(session.agent()).isSameAs(agent);
+        }
+    }
+
+    @Test
+    void navigateToRootIgnoresAnUnknownPersistedHandoffOnTheOldBranch() {
+        Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("navigate-root-state");
+            session.setState(SessionState.fromAgent(agent).withActiveAgent("missing"));
+
+            assertThat(manager.navigate(session, null)).isTrue();
+            assertThat(session.agent()).isSameAs(agent);
+            assertThat(session.state().activeAgent()).isNull();
+        }
+    }
+
+    @Test
+    void suspendedExternalUsageAndCompactionAreRetainedBySubmitActions() {
+        AgentTool<?> external = AgentTool.ofMap(
+                "external",
+                "External work",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.suspended("waiting", Map.of("token", "x")));
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "external", Map.of())
+                .enqueueText("done");
+        Agent agent = Agent.builder(model).tool(external).build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("external-interval");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            manager.appendUsage("external-interval", "external", "test", "m", usage(4));
+            manager.compact(
+                    session,
+                    new Compaction(
+                            "external summary",
+                            0,
+                            0,
+                            usage(3),
+                            io.github.bubbletea007.ji.ai.JsonCodec.obj("provider", "test", "modelId", "m")));
+
+            session.submitActions(ResumeInput.empty());
+
+            AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
+            assertThat(pending.phase()).isEqualTo(PendingPhase.CLAIMED);
+            assertThat(pending.runUsageByKey())
+                    .containsEntry(new io.github.bubbletea007.ji.core.UsageKey("external", "test", "m"), usage(4))
+                    .containsEntry(new io.github.bubbletea007.ji.core.UsageKey("compaction", "test", "m"), usage(3));
+
+            SessionCheckpoint claimed = latestCheckpoint(manager, "external-interval");
+            assertThat(claimed.phase()).isEqualTo(SessionCheckpoint.Phase.CLAIMED);
+            assertThat(claimed.runUsageByKey()).containsAllEntriesOf(pending.runUsageByKey());
+        }
+    }
+
+    @Test
+    void idleExternalUsageIsNotCountedByTheNextRun() {
+        Usage nextUsage = usage(5);
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueText("first")
+                .enqueue(new Message.Assistant(
+                        List.of(Content.text("next")), "test", "m", nextUsage, StopReason.STOP, null));
+        Agent agent = Agent.of(model, "sys");
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("idle-interval");
+            assertThat(session.run("first").text()).isEqualTo("first");
+
+            manager.appendUsage("idle-interval", "external", "test", "m", usage(4));
+            manager.compact(
+                    session,
+                    new Compaction(
+                            "idle summary",
+                            0,
+                            0,
+                            usage(3),
+                            io.github.bubbletea007.ji.ai.JsonCodec.obj("provider", "test", "modelId", "m")));
+
+            AgentResponse response = session.run("next");
+
+            assertThat(response.text()).isEqualTo("next");
+            assertThat(response.usage()).isEqualTo(nextUsage);
+            assertThat(manager.totalUsage("idle-interval").totalTokens()).isGreaterThanOrEqualTo(12);
+        }
+    }
+
+    @Test
+    void parallelSuspensionsKeepPerToolCallMetadataPrefixes() {
+        AgentTool<?> first = AgentTool.ofMap(
+                "first",
+                "First",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.suspended("waiting", Map.of("k", "v1")));
+        AgentTool<?> second = AgentTool.ofMap(
+                "second",
+                "Second",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.suspended("waiting", Map.of("k", "v2")));
+        Message.Assistant calls = new Message.Assistant(
+                List.of(Content.toolCall("c1", "first", Map.of()), Content.toolCall("c2", "second", Map.of())),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m")).enqueue(calls);
+        Agent agent = Agent.builder(model)
+                .tool(first)
+                .tool(second)
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("parallel-suspend");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            SessionCheckpoint checkpoint = latestCheckpoint(manager, "parallel-suspend");
+            assertThat(checkpoint.metadata())
+                    .containsEntry("c1.k", "v1")
+                    .containsEntry("c2.k", "v2")
+                    .hasSize(2);
+        }
+    }
+
+    private static SessionCheckpoint latestCheckpoint(SessionManager manager, String sessionId) {
+        List<SessionEntry> entries = manager.entries(sessionId);
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (entries.get(i) instanceof SessionEntry.Checkpoint checkpoint) return checkpoint.checkpoint();
+        }
+        throw new AssertionError("No checkpoint");
+    }
+
+    private static Usage usage(long totalTokens) {
+        return new Usage(0, 0, 0, 0, 0, totalTokens);
     }
 
     private static AgentTool<?> readTool() {

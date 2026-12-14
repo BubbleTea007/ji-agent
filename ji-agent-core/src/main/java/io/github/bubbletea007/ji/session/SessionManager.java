@@ -209,7 +209,7 @@ public final class SessionManager implements AutoCloseable {
                 if (path.isEmpty()) {
                     throw new IllegalArgumentException("Entry not found: " + call.fromEntryId());
                 }
-                resolveState(path, SessionState.fromAgent(agent));
+                resolveTarget(path, SessionState.fromAgent(agent));
                 List<SessionEntry> toWrite = new ArrayList<>(path);
                 Set<String> pathIds = new HashSet<>();
                 Set<String> alreadyLabeled = new HashSet<>();
@@ -270,7 +270,9 @@ public final class SessionManager implements AutoCloseable {
                 if (call.targetEntryId() != null && !log.contains(call.targetEntryId())) {
                     throw new IllegalArgumentException("Entry not found: " + call.targetEntryId());
                 }
-                resolveState(log.branch(call.targetEntryId()), SessionState.fromAgent(agent));
+                List<SessionEntry> targetBranch =
+                        call.targetEntryId() == null ? List.of() : log.branch(call.targetEntryId());
+                ResolvedTarget target = resolveTarget(targetBranch, SessionState.fromAgent(agent));
                 leaves = log.navigate(
                         call.targetEntryId(), call.summary(), call.usage(), call.details(), fromInterceptor);
                 if (call.label() != null) {
@@ -278,8 +280,8 @@ public final class SessionManager implements AutoCloseable {
                             (id, parent, ts) -> new SessionEntry.Label(id, parent, ts, leaves[1], call.label()));
                 }
                 previousState = session.state();
-                branchState = resolveState(log, SessionState.fromAgent(agent));
-                Agent targetAgent = resolveAgentStrict(branchState.activeAgent(), "restored");
+                branchState = target.state();
+                Agent targetAgent = target.agent();
                 if (!branchState.equals(previousState) || targetAgent != session.agent()) {
                     session.restoreState(branchState, targetAgent);
                 }
@@ -337,12 +339,27 @@ public final class SessionManager implements AutoCloseable {
         });
     }
 
+    /**
+     * Appends external usage to the session tree. External usage is supported only while the
+     * session is not running (including idle {@code SUSPENDED} / {@code CLAIMED} sessions, where it
+     * joins the active logical-run interval). Usage produced while a run is active must be reported
+     * through a {@code ToolResult} or a {@code UsageSink} so the run's budget and checkpoint see it.
+     *
+     * <p>This running-state check is a best-effort fence; conditional appends and the continuation
+     * stream's leaf check remain the authoritative concurrency guards.
+     *
+     * @throws IllegalStateException when the active session is running
+     */
     public String appendUsage(String sessionId, String source, String provider, String modelId, Usage usage) {
         Objects.requireNonNull(usage, "usage");
-        return withLog(
-                sessionId,
-                log -> log.appendEntry((id, parent, ts) ->
-                        new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage)));
+        return withLog(sessionId, log -> {
+            ActiveSession hit = active.get(sessionId);
+            if (hit != null && hit.session().isRunning()) {
+                throw new IllegalStateException("Cannot append external usage while session is running");
+            }
+            return log.appendEntry(
+                    (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage));
+        });
     }
 
     public Usage totalUsage(String sessionId) {
@@ -510,6 +527,8 @@ public final class SessionManager implements AutoCloseable {
     private record Activated(
             AgentSession session, SessionState defaultState, SessionState restored, SessionEvent.StartReason reason) {}
 
+    private record ResolvedTarget(SessionState state, Agent agent) {}
+
     private Activated activate(
             String id,
             SessionHeader pendingHeader,
@@ -519,8 +538,9 @@ public final class SessionManager implements AutoCloseable {
         SessionState defaultState = SessionState.fromAgent(agent);
         AtomicReference<ActiveSession> holder = new AtomicReference<>();
         SessionLog log = newLog(id, pendingHeader, entries, holder);
-        SessionState restored = resolveState(log, defaultState);
-        Agent restoredAgent = resolveAgentStrict(restored.activeAgent(), "restored");
+        ResolvedTarget target = resolveTarget(log.branch(null), defaultState);
+        SessionState restored = target.state();
+        Agent restoredAgent = target.agent();
         AgentSession session = agent.newSession(id, log, restored);
         if (restoredAgent != agent) session.restoreState(restored, restoredAgent);
         List<AgentSession.Subscription> subs = new ArrayList<>(2);
@@ -582,18 +602,18 @@ public final class SessionManager implements AutoCloseable {
                         + "; register it via SessionManager.Builder.handoffAgent(...)");
     }
 
-    private SessionState resolveState(SessionLog log, SessionState fallback) {
-        return resolveState(log.branch(null), fallback);
-    }
-
-    private SessionState resolveState(List<SessionEntry> branch, SessionState fallback) {
+    private ResolvedTarget resolveTarget(List<SessionEntry> branch, SessionState fallback) {
         String pendingHandoff = SessionLog.pendingHandoffTarget(branch);
         if (pendingHandoff != null) {
             Agent targetAgent = resolveAgentStrict(pendingHandoff, "pending");
-            return SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : pendingHandoff);
+            SessionState state =
+                    SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : pendingHandoff);
+            return new ResolvedTarget(state, targetAgent);
         }
-        Optional<SessionState.Snapshot> snapOpt = new SessionTree(branch).restoredStateSnapshot();
-        if (snapOpt.isEmpty()) return fallback;
+        Optional<SessionState.Snapshot> snapOpt = SessionTree.restoredStateSnapshot(branch);
+        if (snapOpt.isEmpty()) {
+            return new ResolvedTarget(fallback, resolveAgentStrict(fallback.activeAgent(), "restored"));
+        }
         SessionState.Snapshot snap = snapOpt.get();
         Agent resolvedAgent = resolveAgentStrict(snap.activeAgent(), "persisted");
         SessionState agentDefaults = resolvedAgent != agent ? SessionState.fromAgent(resolvedAgent) : fallback;
@@ -604,7 +624,8 @@ public final class SessionManager implements AutoCloseable {
         ThinkingLevel level = snap.thinkingLevel() != null ? snap.thinkingLevel() : agentDefaults.thinkingLevel();
         String prompt = snap.systemPrompt() != null ? snap.systemPrompt() : agentDefaults.systemPrompt();
         String activeAgent = resolvedAgent == agent ? null : snap.activeAgent();
-        return new SessionState(model, level, prompt, snap.activeTools(), activeAgent);
+        return new ResolvedTarget(
+                new SessionState(model, level, prompt, snap.activeTools(), activeAgent), resolvedAgent);
     }
 
     private SessionLog newLog(

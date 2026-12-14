@@ -265,6 +265,9 @@ final class Run {
             SessionCheckpoint resumeFrom = config.resumeFrom();
             int turn = resumeFrom != null ? resumeFrom.turn() : 0;
             int handoffs = resumeFrom != null ? resumeFrom.handoffs() : 0;
+            if (resumeFrom != null && handoffs > maxHandoffs) {
+                throw new JiException(JiException.Code.BUDGET_EXCEEDED, "Exceeded maxHandoffs (" + maxHandoffs + ")");
+            }
             boolean resumeConsumed = false;
             boolean suspendedRun = false;
 
