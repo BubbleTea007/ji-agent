@@ -265,17 +265,8 @@ final class SessionLog implements AgentSession.History {
     String pendingHandoffTarget() {
         lock.lock();
         try {
-            List<SessionEntry> branch = tree.branch(null);
-            for (int i = branch.size() - 1; i >= 0; i--) {
-                SessionEntry entry = branch.get(i);
-                if (entry instanceof SessionEntry.State) return null;
-                if (entry instanceof SessionEntry.Compaction compaction && compaction.state() != null) return null;
-                if (entry instanceof SessionEntry.Custom custom && "ji.handoff".equals(custom.customType())) {
-                    Object target = custom.data().get("target");
-                    return target instanceof String s && !s.isBlank() ? s : null;
-                }
-            }
-            return null;
+            SessionEntry.Custom pending = pendingHandoffLocked(tree.branch(null));
+            return pending == null ? null : handoffTarget(pending);
         } finally {
             lock.unlock();
         }
@@ -308,26 +299,30 @@ final class SessionLog implements AgentSession.History {
             }
             SessionCheckpoint payload = latest == null ? null : latest.checkpoint();
             int handoffs = payload != null && payload.phase() != SessionCheckpoint.Phase.COMPLETED
-                    ? payload.handoffs()
+                    ? Math.max(payload.handoffs(), recoveredHandoffs(branch))
                     : recoveredHandoffs(branch);
-            boolean pendingHandoff = !branch.isEmpty()
-                    && branch.getLast() instanceof SessionEntry.Custom custom
-                    && "ji.handoff".equals(custom.customType());
+            SessionEntry.Custom pendingHandoff = pendingHandoffLocked(branch);
+            boolean handoffPending = pendingHandoff != null;
+            String pendingHandoffTarget = handoffPending ? handoffTarget(pendingHandoff) : null;
             return new SessionCheckpoint.View(
-                    tree.leafId(), payload, messagesAfter, handoffs, terminatedAfterAssistant(branch), pendingHandoff);
+                    tree.leafId(),
+                    payload,
+                    messagesAfter,
+                    handoffs,
+                    terminatedAfterAssistant(branch),
+                    handoffPending,
+                    pendingHandoffTarget);
         } finally {
             lock.unlock();
         }
     }
 
     @Override
-    public boolean appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
-        return appendCheckpoint(expectedLeafId, checkpoint, List.of());
-    }
-
-    @Override
-    public boolean appendCheckpoint(
-            String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
+    public Optional<String> appendCheckpoint(
+            String expectedLeafId,
+            SessionCheckpoint checkpoint,
+            List<Message.ToolResult> toolResults,
+            SessionState.Snapshot stateSnapshot) {
         Objects.requireNonNull(checkpoint, "checkpoint");
         lock.lock();
         try {
@@ -337,6 +332,12 @@ final class SessionLog implements AgentSession.History {
             }
             List<SessionEntry> entries = new ArrayList<>();
             String parent = expectedLeafId;
+            if (stateSnapshot != null) {
+                SessionEntry.State stateEntry =
+                        new SessionEntry.State(tree.newEntryId(), parent, Instant.now(), stateSnapshot);
+                entries.add(stateEntry);
+                parent = stateEntry.id();
+            }
             SessionEntry.Checkpoint checkpointEntry =
                     new SessionEntry.Checkpoint(tree.newEntryId(), parent, Instant.now(), checkpoint);
             entries.add(checkpointEntry);
@@ -356,11 +357,35 @@ final class SessionLog implements AgentSession.History {
                 throw new JiException(
                         JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
             }
-            if (appended) entries.forEach(tree::put);
-            return appended;
+            if (!appended) return Optional.empty();
+            entries.forEach(tree::put);
+            return Optional.of(entries.getLast().id());
         } finally {
             lock.unlock();
         }
+    }
+
+    static String pendingHandoffTarget(List<SessionEntry> branch) {
+        SessionEntry.Custom pending = pendingHandoffLocked(branch);
+        return pending == null ? null : handoffTarget(pending);
+    }
+
+    static SessionEntry.Custom pendingHandoffLocked(List<SessionEntry> branch) {
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.State) return null;
+            if (entry instanceof SessionEntry.Compaction compaction && compaction.state() != null) return null;
+            if (entry instanceof SessionEntry.Checkpoint) return null;
+            if (entry instanceof SessionEntry.Custom custom && "ji.handoff".equals(custom.customType())) {
+                return custom;
+            }
+        }
+        return null;
+    }
+
+    private static String handoffTarget(SessionEntry.Custom handoff) {
+        Object target = handoff.data().get("target");
+        return target instanceof String s && !s.isBlank() ? s : null;
     }
 
     private static int recoveredHandoffs(List<SessionEntry> branch) {
@@ -392,6 +417,9 @@ final class SessionLog implements AgentSession.History {
         for (int i = branch.size() - 1; i >= 0; i--) {
             SessionEntry entry = branch.get(i);
             if (entry instanceof SessionEntry.Message message && message.message() instanceof Message.Assistant) {
+                return false;
+            }
+            if (entry instanceof SessionEntry.Message message && message.message() instanceof Message.User) {
                 return false;
             }
             if (entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType())) {

@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -158,30 +159,43 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
          * it, and the tree-derived handoff/termination facts. The default is a checkpoint-less view.
          */
         default SessionCheckpoint.View checkpointView() {
-            return new SessionCheckpoint.View(null, null, snapshot(), 0, false, false);
+            return new SessionCheckpoint.View(null, null, snapshot(), 0, false, false, null);
         }
 
         /**
          * Atomically appends a checkpoint only when {@code expectedLeafId} is still the current leaf.
          *
-         * @return {@code true} when appended, {@code false} when the expected leaf is stale
+         * @return the id of the last appended entry when written, or {@link Optional#empty()} when
+         *     the expected leaf is stale
          * @throws UnsupportedOperationException when checkpointing is not supported
          */
-        default boolean appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
-            throw new UnsupportedOperationException("History does not support checkpoints");
+        default Optional<String> appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
+            return appendCheckpoint(expectedLeafId, checkpoint, List.of(), null);
         }
 
         /**
          * Atomically appends a checkpoint and externally completed tool results in one conditional
-         * batch. The default falls back to two steps; conditional-capable histories should override.
+         * batch. Conditional-capable histories should override the state-aware overload.
          */
-        default boolean appendCheckpoint(
+        default Optional<String> appendCheckpoint(
                 String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
-            if (!appendCheckpoint(expectedLeafId, checkpoint)) return false;
-            if (toolResults != null) {
-                for (Message.ToolResult result : toolResults) append(result);
-            }
-            return true;
+            return appendCheckpoint(expectedLeafId, checkpoint, toolResults, null);
+        }
+
+        /**
+         * Atomically appends an optional state snapshot, the checkpoint, and externally completed
+         * tool results in one conditional batch.
+         *
+         * @return the id of the last appended entry when written, or {@link Optional#empty()} when
+         *     the expected leaf is stale
+         * @throws UnsupportedOperationException when checkpointing is not supported
+         */
+        default Optional<String> appendCheckpoint(
+                String expectedLeafId,
+                SessionCheckpoint checkpoint,
+                List<Message.ToolResult> toolResults,
+                SessionState.Snapshot stateSnapshot) {
+            throw new UnsupportedOperationException("History does not support checkpoints");
         }
 
         default boolean reset() {
@@ -545,21 +559,28 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     /**
      * Read-only recovery plan derived from the session tree and the latest checkpoint. Returns
-     * empty for a cleanly finished session and never mutates state.
+     * empty only for a cleanly finished session. A normal non-checkpointed run after COMPLETED is
+     * intentionally not reported as pending and may be continued with {@code run()/resume()}.
      */
     public Optional<PendingExecution> pendingExecution() {
         ensureOpen();
         SessionCheckpoint.View view = history.checkpointView();
         List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
         SessionCheckpoint checkpoint = view.checkpoint();
+        boolean dirtyCompleted = checkpoint != null
+                && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED
+                && (!unpaired.isEmpty() || view.terminatedAfterAssistant() || view.handoffPending());
         if (checkpoint != null) {
-            if (checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) return Optional.empty();
-            PendingPhase phase = checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED
-                    ? PendingPhase.SUSPENDED
-                    : PendingPhase.CLAIMED;
-            return Optional.of(pending(phase, checkpoint, view, unpaired));
+            if (checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
+                if (!dirtyCompleted) return Optional.empty();
+            } else {
+                PendingPhase phase = checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED
+                        ? PendingPhase.SUSPENDED
+                        : PendingPhase.CLAIMED;
+                return Optional.of(pending(phase, checkpoint, view, unpaired));
+            }
         }
-        if (unpaired.isEmpty() && !view.terminatedAfterAssistant() && !view.handoffPending()) {
+        if (checkpoint == null && unpaired.isEmpty() && !view.terminatedAfterAssistant() && !view.handoffPending()) {
             return Optional.empty();
         }
         return Optional.of(new PendingExecution(
@@ -575,7 +596,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     /**
      * Claims a {@link SessionCheckpoint.Phase#SUSPENDED} checkpoint (eagerly and atomically),
-     * appends any externally completed tool results, and returns a lazy continuation stream.
+     * appends any externally completed tool results, and returns a lazy one-shot continuation
+     * stream. A pending handoff cannot coexist with a suspended checkpoint under the run state
+     * machine, so this path never needs to persist a resolved handoff state. The returned stream's
+     * leaf check is a local stale-stream guard, not a cross-host execution lease.
      */
     public AgentStream submitActions(ResumeInput input) {
         Objects.requireNonNull(input, "input");
@@ -594,10 +618,11 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         for (Message.ToolResult result : input.toolResults()) {
             if (!containsToolResult(result.toolCallId())) newResults.add(result);
         }
+        String claimedLeafId;
         try {
-            if (!history.appendCheckpoint(view.leafId(), claimed, newResults)) {
-                throw new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf");
-            }
+            claimedLeafId = history.appendCheckpoint(view.leafId(), claimed, newResults)
+                    .orElseThrow(
+                            () -> new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf"));
         } catch (UnsupportedOperationException e) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
         }
@@ -611,14 +636,18 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                         : "Skipped after terminating denial.";
                 history.append(Message.toolResult(call.id(), call.name(), reason, true));
             }
-            return completeTerminal(claimed);
+            return completeTerminal(claimed, null);
         }
-        return stream(List.of()).resumeFrom(claimed);
+        return continuationStream(claimed, claimedLeafId);
     }
 
     /**
      * Reconciles a {@link SessionCheckpoint.Phase#CLAIMED} checkpoint or an interrupted tree.
      * Never accepts a {@code SUSPENDED} checkpoint (use {@link #submitActions(ResumeInput)}).
+     * A {@code COMPLETED} checkpoint is accepted only when the tree has an unpaired tool call,
+     * termination marker, or pending handoff; otherwise it is already finished.
+     * A resolved pending handoff state is appended atomically with the next checkpoint. The
+     * returned stream is one-shot and performs only a local leaf check, not cross-host fencing.
      */
     public AgentStream recover() {
         ensureOpen();
@@ -628,15 +657,22 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED) {
             throw new JiException(JiException.Code.SESSION, "Suspended checkpoint requires submitActions()");
         }
-        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
-            throw new JiException(JiException.Code.SESSION, "Checkpoint already completed");
-        }
         List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
+        boolean dirtyCompleted = checkpoint != null
+                && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED
+                && (!unpaired.isEmpty() || view.terminatedAfterAssistant() || view.handoffPending());
+        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
+            if (!dirtyCompleted) throw new JiException(JiException.Code.SESSION, "Checkpoint already completed");
+            checkpoint = null;
+        }
         Map<String, Approval.Decision> decisions = checkpoint == null ? Map.of() : checkpoint.approvalDecisions();
+        SessionState.Snapshot pendingState = view.handoffPending() && view.pendingHandoffTarget() != null
+                ? state.get().snapshot()
+                : null;
 
         if (view.terminatedAfterAssistant()) {
             skipUnpaired(unpaired, "Skipped after terminating tool result.");
-            return completeTerminal(checkpoint);
+            return completeTerminal(checkpoint, pendingState);
         }
         if (hasTerminatingDenial(unpaired, decisions)) {
             for (Content.ToolCall call : unpaired) {
@@ -646,26 +682,30 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                         : "Skipped after terminating denial.";
                 history.append(Message.toolResult(call.id(), call.name(), reason, true));
             }
-            return completeTerminal(checkpoint);
+            return completeTerminal(checkpoint, pendingState);
         }
         if (unpaired.isEmpty() && lastMessageIsFinalAssistant(history.snapshot())) {
-            return completeTerminal(checkpoint);
+            return completeTerminal(checkpoint, pendingState);
         }
-        SessionCheckpoint active = checkpoint;
-        if (active == null) {
-            active = new SessionCheckpoint(
-                    UUID.randomUUID().toString(),
-                    SessionCheckpoint.Phase.CLAIMED,
-                    recoveredTurn(view.messagesAfterCheckpoint()),
-                    view.recoveredHandoffs(),
-                    Map.of(),
-                    Map.of(),
-                    Map.of());
-            if (!history.appendCheckpoint(view.leafId(), active)) {
-                throw new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf");
-            }
+        SessionCheckpoint active = checkpoint == null
+                ? new SessionCheckpoint(
+                        UUID.randomUUID().toString(),
+                        SessionCheckpoint.Phase.CLAIMED,
+                        recoveredTurn(view.messagesAfterCheckpoint()),
+                        view.recoveredHandoffs(),
+                        Map.of(),
+                        Map.of(),
+                        Map.of())
+                : checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED);
+        String claimedLeafId;
+        try {
+            claimedLeafId = history.appendCheckpoint(view.leafId(), active, List.of(), pendingState)
+                    .orElseThrow(
+                            () -> new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf"));
+        } catch (UnsupportedOperationException e) {
+            throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
         }
-        return stream(List.of()).resumeFrom(active);
+        return continuationStream(active, claimedLeafId);
     }
 
     private void ensureCheckpointSupport() {
@@ -677,8 +717,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     /**
      * Rejects a normal {@code run()/stream()/resume()} when the session still has a pending
-     * checkpoint, unpaired tool calls, or an uncommitted handoff. Recovery must go through
-     * {@link #submitActions(ResumeInput)} or {@link #recover()}.
+     * checkpoint, unpaired tool calls, a termination marker, or an uncommitted handoff. Recovery
+     * must go through {@link #submitActions(ResumeInput)} or {@link #recover()}.
      */
     private void rejectPendingState() {
         SessionCheckpoint.View view = history.checkpointView();
@@ -689,6 +729,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
         if (!unpairedToolCalls(history.snapshot()).isEmpty()) {
             throw new JiException(JiException.Code.SESSION, "Session has unpaired tool calls; use recover()");
+        }
+        if (view.terminatedAfterAssistant()) {
+            throw new JiException(JiException.Code.SESSION, "Session has a pending termination; call recover()");
         }
         if (view.handoffPending()) {
             throw new JiException(
@@ -775,7 +818,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         return false;
     }
 
-    private AgentStream completeTerminal(SessionCheckpoint checkpoint) {
+    private AgentStream completeTerminal(SessionCheckpoint checkpoint, SessionState.Snapshot pendingState) {
         SessionCheckpoint.View current = history.checkpointView();
         SessionCheckpoint completed = checkpoint == null
                 ? new SessionCheckpoint(
@@ -787,14 +830,24 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                         Map.of(),
                         Map.of())
                 : checkpoint.withPhase(SessionCheckpoint.Phase.COMPLETED);
-        if (!history.appendCheckpoint(current.leafId(), completed)) {
-            throw new JiException(JiException.Code.SESSION, "Checkpoint completion rejected: stale leaf");
+        try {
+            history.appendCheckpoint(current.leafId(), completed, List.of(), pendingState)
+                    .orElseThrow(() ->
+                            new JiException(JiException.Code.SESSION, "Checkpoint completion rejected: stale leaf"));
+        } catch (UnsupportedOperationException e) {
+            throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
         }
         return terminalStream(completed);
     }
 
     private AgentStream terminalStream(SessionCheckpoint completed) {
-        return new AgentStream(() -> false, currentAgent.get().executor(), config -> terminalResponse(completed));
+        AtomicBoolean consumed = new AtomicBoolean();
+        return new AgentStream(() -> false, currentAgent.get().executor(), config -> {
+            if (!consumed.compareAndSet(false, true)) {
+                throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
+            }
+            return terminalResponse(completed);
+        });
     }
 
     private AgentResponse terminalResponse(SessionCheckpoint completed) {
@@ -817,6 +870,28 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 completed.logicalRunId(),
                 completed.runUsageByKey(),
                 false);
+    }
+
+    /**
+     * Creates the one-shot continuation handle used by {@link #submitActions} and {@link #recover}.
+     * The leaf check is a local stale-stream guard: it detects a later write through this
+     * {@link History}, but is not a cross-host execution lease.
+     */
+    private AgentStream continuationStream(SessionCheckpoint checkpoint, String claimedLeafId) {
+        AtomicBoolean consumed = new AtomicBoolean();
+        return new AgentStream(
+                        () -> !activeToolNames().isEmpty(), currentAgent.get().executor(), config -> {
+                            if (!consumed.compareAndSet(false, true)) {
+                                throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
+                            }
+                            if (!Objects.equals(history.checkpointView().leafId(), claimedLeafId)) {
+                                throw new JiException(
+                                        JiException.Code.SESSION,
+                                        "Checkpoint claim is stale; reopen or recover the session");
+                            }
+                            return runWithConfig(config, List.of(), false);
+                        })
+                .resumeFrom(checkpoint);
     }
 
     @Override
@@ -916,6 +991,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
      * Atomically evicts an idle session without emitting a user-visible {@code Closed} event.
      * Returns {@code false} when the session is running or already closed; an in-flight run is
      * never aborted. Memory is released only after the caller drops its reference to this session.
+     * This method only performs the lifecycle CAS and {@link History#onEvict()}; only
+     * {@code SessionManager} emits {@code SessionEvent.Evicted}, after releasing its stripe lock.
      */
     public boolean evictIfIdle() {
         if (!lifecycle.compareAndSet(IDLE, CLOSED)) return false;

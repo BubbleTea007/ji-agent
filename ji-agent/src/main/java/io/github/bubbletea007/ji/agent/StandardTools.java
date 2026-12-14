@@ -118,23 +118,19 @@ public final class StandardTools {
         return all(
                 workspace,
                 confine,
-                inheritFullBashEnv,
-                allow,
                 commandRunner,
                 SandboxPolicy.host(workspace).withEnvironment(inheritFullBashEnv, allow));
     }
 
+    /**
+     * Composes the full toolset with explicit runner and sandbox policy. The policy is the single
+     * source of truth for environment inheritance and allowlisting; use
+     * {@link SandboxPolicy#withEnvironment(boolean, Collection)} to configure it.
+     */
     public static List<AgentTool<?>> all(
-            Path workspace,
-            boolean confine,
-            boolean inheritFullBashEnv,
-            Collection<String> bashEnvAllowlist,
-            CommandRunner commandRunner,
-            SandboxPolicy sandboxPolicy) {
+            Path workspace, boolean confine, CommandRunner commandRunner, SandboxPolicy sandboxPolicy) {
         List<AgentTool<?>> tools = new ArrayList<>(readOnly(workspace, confine));
-        Set<String> allow = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
-        WriteToolset writer =
-                new WriteToolset(workspace, confine, inheritFullBashEnv, allow, sandboxPolicy, commandRunner);
+        WriteToolset writer = new WriteToolset(workspace, confine, sandboxPolicy, commandRunner);
         tools.add(AgentTool.ofMap(
                         "write",
                         "Create or overwrite a UTF-8 text file.",
@@ -442,22 +438,16 @@ public final class StandardTools {
         }
     }
 
-    record WriteToolset(
-            Path workspace,
-            boolean confine,
-            boolean inheritFullBashEnv,
-            Set<String> bashEnvAllowlist,
-            SandboxPolicy sandboxPolicy,
-            CommandRunner commandRunner) {
+    record WriteToolset(Path workspace, boolean confine, SandboxPolicy sandboxPolicy, CommandRunner commandRunner) {
         WriteToolset {
             Objects.requireNonNull(workspace, "workspace");
-            bashEnvAllowlist = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
             sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host(workspace) : sandboxPolicy;
             commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
+            SandboxPolicy.validate(sandboxPolicy, commandRunner.capabilities());
         }
 
         WriteToolset(Path workspace, boolean confine) {
-            this(workspace, confine, false, Set.of(), SandboxPolicy.host(workspace), CommandRunner.host());
+            this(workspace, confine, SandboxPolicy.host(workspace), CommandRunner.host());
         }
 
         public ToolResult write(String path, String content) {
@@ -612,7 +602,7 @@ public final class StandardTools {
                         ? ToolResult.error("Exit code " + result.exitCode() + "\n" + result.output())
                         : ToolResult.text(result.output());
             } catch (JiException e) {
-                if (e.is(JiException.Code.ABORTED)) throw e;
+                if (e.is(JiException.Code.ABORTED) || e.is(JiException.Code.INVALID_CONFIG)) throw e;
                 return ToolResult.error(e.getMessage());
             } catch (RuntimeException e) {
                 return ToolResult.error("Failed to execute command: " + e.getMessage());

@@ -27,6 +27,30 @@ class SessionStoreConditionalAppendTest {
     }
 
     @Test
+    void nullExpectedLeafIsOnlyValidForAnEmptySession() {
+        SessionStore store = SessionStore.inMemory();
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e1", null)))).isTrue();
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e2", null)))).isFalse();
+
+        SessionStore headerOnly = SessionStore.inMemory();
+        headerOnly.writeHeader("h", SessionHeader.create("h", "/tmp", null));
+        assertThat(headerOnly.appendIfLeaf("h", null, List.of(entry("e1", null))))
+                .isTrue();
+    }
+
+    @Test
+    void childlessNonLastLeafAppendsStructurally() {
+        SessionStore store = SessionStore.inMemory();
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e1", null)))).isTrue();
+        assertThat(store.appendIfLeaf("s", "e1", List.of(entry("e2", "e1")))).isTrue();
+        store.append("s", entry("e3", "e1"));
+
+        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e4", "e2")))).isTrue();
+        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e5", "e2")))).isFalse();
+        assertThat(store.load("s")).extracting(SessionEntry::id).containsExactly("e1", "e2", "e3", "e4");
+    }
+
+    @Test
     void defaultStoreFailsClosed() {
         SessionStore legacy = new SessionStore() {
             @Override

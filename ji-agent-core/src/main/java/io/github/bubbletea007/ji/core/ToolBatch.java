@@ -131,7 +131,8 @@ record ToolBatch(
             usage = usage.plus(e.usage());
             if (e.result().isSuspended()) {
                 suspended = true;
-                suspendMetadata.putAll(e.result().suspendMetadata());
+                String prefix = e.msg().toolCallId() + ".";
+                e.result().suspendMetadata().forEach((key, value) -> suspendMetadata.put(prefix + key, value));
                 allTerminating = false;
                 return;
             }

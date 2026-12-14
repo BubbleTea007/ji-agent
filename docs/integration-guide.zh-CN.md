@@ -457,10 +457,10 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
 恢复契约：
 
-* `run()/stream()/resume()` 在 checkpoint 为 `SUSPENDED`/`CLAIMED`、存在未配对 toolCall、或 handoff 未落 `State` 时抛 `JiException(SESSION)`；必须走 `submitActions(...)` 或 `recover()`。
-* `submitActions(...)` 通过 `SessionStore.appendIfLeaf(...)` 原子追加 `CLAIMED` 与外部 `ToolResult`；`recover()` 处理 `CLAIMED` 之后或孤儿 assistant 的崩溃，**绝不接受 `SUSPENDED`**。
+* `run()/stream()/resume()` 在 checkpoint 为 `SUSPENDED`/`CLAIMED`、存在未配对 toolCall、termination 未结算、或 handoff 未落 `State` 时抛 `JiException(SESSION)`；必须走 `submitActions(...)` 或 `recover()`。
+* `submitActions(...)` 通过 `SessionStore.appendIfLeaf(...)` 原子追加 `CLAIMED` 与外部 `ToolResult`；`recover()` 处理 `CLAIMED` 之后或孤儿 assistant 的崩溃，把已解析的 handoff `State` 与下一次 `CLAIMED`/`COMPLETED` 原子落盘，**绝不接受 `SUSPENDED`**。
 * 外部工具可直接返回 `ToolResult.suspended(...)`，客户端结果通过 `ResumeInput.toolResults()` 回填，不重复执行。
-* `AgentResponse.isSuspended()` + `pendingExecution()` 是唯一状态面；不伪造 provider `StopReason`。
+* `AgentResponse.isSuspended()` + `pendingExecution()` 是唯一状态面；`pendingExecution()` 只报告 checkpoint/unpaired/termination/handoff 状态。`COMPLETED` 后的普通非 checkpointed run 用 `run()/resume()` 续跑，不走 `recover()`；不伪造 provider `StopReason`。
 
 ---
 
@@ -548,7 +548,7 @@ SessionManager sessions = SessionManager.builder(agent, store)
 sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // 宿主定时调用，内核不启动后台线程
 ```
 
-* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` / `supportsConditionalAppend()` 提供持久化恢复所需的原子 claim；`leaseSupported()` 表示 Store 能否跨主机 fence（`JsonlSessionStore` 返回 `false`）。
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` / `supportsConditionalAppend()` 提供**分支局部**条件追加：`expectedLeafId` 必须无子节点，`null` 仅适用于空会话；`leaseSupported()` 表示 Store 能否跨主机 fence（`JsonlSessionStore` 返回 `false`）。
 * 空闲淘汰发 `SessionEvent.Evicted`（不是 `Closed`）；`SessionManager.Builder.onError(...)` 仍负责监听器异常隔离。
 
 ### 7.3 自动与手动无损上下文压缩（`Compactor`）

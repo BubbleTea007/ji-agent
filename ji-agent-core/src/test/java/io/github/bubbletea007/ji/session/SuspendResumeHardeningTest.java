@@ -1,0 +1,321 @@
+package io.github.bubbletea007.ji.session;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+
+import org.junit.jupiter.api.Test;
+
+import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.FauxChatModel;
+import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.Message;
+import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.ModelRegistry;
+import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.core.AgentSession;
+import io.github.bubbletea007.ji.core.AgentSession.PendingPhase;
+import io.github.bubbletea007.ji.core.AgentSession.ResumeInput;
+import io.github.bubbletea007.ji.core.AgentStream;
+import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.Approval;
+import io.github.bubbletea007.ji.core.Handoff;
+import io.github.bubbletea007.ji.core.SessionState;
+import io.github.bubbletea007.ji.core.ToolResult;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class SuspendResumeHardeningTest {
+
+    @Test
+    void secondSuspensionInAResumedRunKeepsTheCheckpointSuspended() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "read", Map.of("path", "a.txt"))
+                .enqueueToolCall("c2", "read", Map.of("path", "b.txt"))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(readTool())
+                .interceptor(Approval.durable().forTools("read").build())
+                .toolExecutionMode(Agent.ToolExecutionMode.SEQUENTIAL)
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("multi-suspend");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse second = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+
+            assertThat(second.isSuspended()).isTrue();
+            assertThat(session.pendingExecution())
+                    .get()
+                    .extracting(AgentSession.PendingExecution::phase)
+                    .isEqualTo(PendingPhase.SUSPENDED);
+            assertThat(session.pendingExecution().orElseThrow().toolCalls())
+                    .extracting(AgentSession.PendingToolCall::toolCallId)
+                    .containsExactly("c2");
+
+            AgentResponse third = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
+                    .complete();
+
+            assertThat(third.text()).isEqualTo("done");
+            assertThat(session.pendingExecution()).isEmpty();
+        }
+    }
+
+    @Test
+    void sameBatchSuspendsAgainDuringResumeInsteadOfCallingTheModel() {
+        Message.Assistant twoCalls = new Message.Assistant(
+                List.of(
+                        Content.toolCall("c1", "read", Map.of("path", "a.txt")),
+                        Content.toolCall("c2", "read", Map.of("path", "b.txt"))),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        FauxChatModel model =
+                new FauxChatModel(ModelInfo.of("test", "m")).enqueue(twoCalls).enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(readTool())
+                .interceptor(Approval.durable().forTools("read").build())
+                .toolExecutionMode(Agent.ToolExecutionMode.SEQUENTIAL)
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("same-batch");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse second = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+
+            assertThat(second.isSuspended()).isTrue();
+            assertThat(session.pendingExecution())
+                    .get()
+                    .extracting(AgentSession.PendingExecution::phase)
+                    .isEqualTo(PendingPhase.SUSPENDED);
+            assertThat(session.pendingExecution().orElseThrow().toolCalls())
+                    .extracting(AgentSession.PendingToolCall::toolCallId)
+                    .containsExactly("c2");
+
+            AgentResponse third = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
+                    .complete();
+            assertThat(third.text()).isEqualTo("done");
+        }
+    }
+
+    @Test
+    void continuationStreamIsOneShot() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "read", Map.of("path", "a.txt"))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(readTool())
+                .interceptor(Approval.durable().forTools("read").build())
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("one-shot");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentStream stream =
+                    session.submitActions(new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())));
+            assertThat(stream.complete().text()).isEqualTo("done");
+            assertThatThrownBy(stream::complete)
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("already consumed");
+        }
+    }
+
+    @Test
+    void resumedHandoffContinuesWithTheTargetAgent() {
+        Message.Assistant calls = new Message.Assistant(
+                List.of(
+                        Content.toolCall("c1", "read", Map.of("path", "a.txt")),
+                        Content.toolCall("h1", "transfer", Map.of("reason", "specialist"))),
+                "test",
+                "root",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        FauxChatModel rootModel = new FauxChatModel(ModelInfo.of("test", "root")).enqueue(calls);
+        FauxChatModel specialistModel =
+                new FauxChatModel(ModelInfo.of("test", "specialist")).enqueueText("specialist done");
+        Agent specialist = Agent.of(specialistModel, "Specialist");
+        Agent root = Agent.builder(rootModel)
+                .tool(readTool())
+                .tool(Handoff.to("transfer", "Transfer to specialist", specialist))
+                .interceptor(Approval.durable().forTools("read").build())
+                .toolExecutionMode(Agent.ToolExecutionMode.SEQUENTIAL)
+                .build();
+
+        try (SessionManager manager = SessionManager.builder(root, SessionStore.inMemory())
+                .modelRegistry(ModelRegistry.of(rootModel, specialistModel))
+                .handoffAgent("transfer", specialist)
+                .build()) {
+            AgentSession session = manager.open("resume-handoff");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse resumed = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+
+            assertThat(resumed.text()).isEqualTo("specialist done");
+            assertThat(session.agent()).isSameAs(specialist);
+        }
+    }
+
+    @Test
+    void resuspensionRetainsAnUnconsumedApprovalDecision() {
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool<?> external = AgentTool.ofMap(
+                        "external",
+                        "External work",
+                        Schema.object().build(),
+                        (args, ctx) -> calls.getAndIncrement() == 0
+                                ? ToolResult.suspended("waiting for external input")
+                                : ToolResult.text("external done"))
+                .sequential();
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "external", Map.of())
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(external)
+                .interceptor(Approval.durable().forTools("external").build())
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("retain-decision");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse second = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+            assertThat(second.isSuspended()).isTrue();
+
+            AgentResponse third = session.submitActions(ResumeInput.empty()).complete();
+            assertThat(third.text()).isEqualTo("done");
+            assertThat(calls).hasValue(2);
+        }
+    }
+
+    @Test
+    void handoffRecoveryPersistsTheResolvedStateAtomically() {
+        SessionStore store = SessionStore.inMemory();
+        SessionLog log = new SessionLog(
+                "sticky-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        log.append(Message.user("go"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
+                id,
+                parent,
+                ts,
+                "ji.handoff",
+                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "specialist")));
+
+        FauxChatModel specialistModel = new FauxChatModel(ModelInfo.of("test", "specialist")).enqueueText("handled");
+        Agent specialist = Agent.of(specialistModel, "Specialist");
+        Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
+
+        try (SessionManager manager = SessionManager.builder(triage, store)
+                .modelRegistry(ModelRegistry.of(specialistModel))
+                .handoffAgent("specialist", specialist)
+                .build()) {
+            AgentSession opened = manager.open("sticky-handoff");
+            assertThat(opened.agent()).isSameAs(specialist);
+
+            AgentResponse recovered = opened.recover().complete();
+            assertThat(recovered.text()).isEqualTo("handled");
+            assertThat(manager.entries("sticky-handoff"))
+                    .anySatisfy(entry -> assertThat(entry)
+                            .isInstanceOfSatisfying(
+                                    SessionEntry.State.class,
+                                    state -> assertThat(state.state().activeAgent())
+                                            .isEqualTo("specialist")));
+
+            opened.close();
+            AgentSession reopened = manager.open("sticky-handoff");
+            assertThat(reopened.agent()).isSameAs(specialist);
+            reopened.close();
+        }
+    }
+
+    @Test
+    void unknownHandoffTargetFailsNavigateAndForkBeforeWriting() {
+        Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
+        SessionStore store = SessionStore.inMemory();
+        try (SessionManager manager = SessionManager.builder(agent, store).build()) {
+            AgentSession session = manager.open("write-guard");
+            String marker = manager.appendCustom("write-guard", "ji.handoff", Map.of("count", 1, "target", "missing"));
+            int before = manager.entries("write-guard").size();
+
+            assertThatThrownBy(() -> manager.navigate(session, marker))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("Unknown pending handoff target");
+            assertThat(manager.entries("write-guard")).hasSize(before);
+
+            assertThatThrownBy(() -> manager.fork(session, marker, "fork-target"))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("Unknown pending handoff target");
+            assertThat(store.load("fork-target")).isEmpty();
+        }
+    }
+
+    @Test
+    void unknownPersistedHandoffAgentFailsFastOnOpen() {
+        SessionStore store = SessionStore.inMemory();
+        Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
+        SessionLog log = new SessionLog(
+                "unknown-state", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        log.append(Message.user("go"));
+        log.persistState(SessionState.fromAgent(triage).withActiveAgent("missing"));
+
+        try (SessionManager manager = SessionManager.builder(triage, store).build()) {
+            assertThatThrownBy(() -> manager.open("unknown-state"))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("Unknown persisted handoff target");
+        }
+    }
+
+    @Test
+    void unknownPendingHandoffTargetFailsFastOnOpen() {
+        SessionStore store = SessionStore.inMemory();
+        SessionLog log = new SessionLog(
+                "unknown-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        log.append(Message.user("go"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
+                id,
+                parent,
+                ts,
+                "ji.handoff",
+                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "missing")));
+        Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
+
+        try (SessionManager manager = SessionManager.builder(triage, store).build()) {
+            assertThatThrownBy(() -> manager.open("unknown-handoff"))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("Unknown pending handoff target");
+        }
+    }
+
+    private static AgentTool<?> readTool() {
+        return AgentTool.ofMap(
+                "read",
+                "Read a file",
+                Schema.object().required("path", Schema.string("path")).build(),
+                (args, ctx) -> ToolResult.text("content"));
+    }
+}

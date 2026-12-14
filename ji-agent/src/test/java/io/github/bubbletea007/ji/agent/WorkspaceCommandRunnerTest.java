@@ -63,6 +63,19 @@ class WorkspaceCommandRunnerTest {
         assertThat(runner.lastPolicy.requiresNetworkIsolation()).isTrue();
     }
 
+    @Test
+    void workspaceEnvironmentMutatorsUseTheSandboxPolicyAsSingleSource() {
+        Workspace bundle =
+                Workspace.allTools(workspace).withInheritFullBashEnv(true).withBashEnvAllowlist("CUSTOM_SECRET");
+
+        assertThat(bundle.inheritFullBashEnv()).isTrue();
+        assertThat(bundle.bashEnvAllowlist()).contains("CUSTOM_SECRET");
+        assertThat(bundle.sandboxPolicy().inheritEnvironment()).isTrue();
+        assertThat(bundle.sandboxPolicy().environmentAllowlist()).contains("CUSTOM_SECRET");
+        assertThat(bundle.resolve("child").inheritFullBashEnv()).isTrue();
+        assertThat(bundle.resolve("child").bashEnvAllowlist()).contains("CUSTOM_SECRET");
+    }
+
     private static ChatModel stubModel() {
         ModelInfo info = ModelInfo.of("test", "m");
         return new ChatModel() {

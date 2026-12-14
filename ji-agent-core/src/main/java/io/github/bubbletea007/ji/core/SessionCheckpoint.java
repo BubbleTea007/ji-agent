@@ -63,8 +63,8 @@ public record SessionCheckpoint(
 
     /**
      * Single-lock snapshot of everything recovery needs: the current leaf, the latest checkpoint,
-     * the projected messages after it, the effective handoff count, and whether a tool termination
-     * marker exists after the last assistant.
+     * the projected messages after it, the effective handoff count, whether a tool termination
+     * marker exists after the last assistant, and the pending handoff target if one is unresolved.
      */
     public record View(
             String leafId,
@@ -72,11 +72,35 @@ public record SessionCheckpoint(
             List<Message> messagesAfterCheckpoint,
             int recoveredHandoffs,
             boolean terminatedAfterAssistant,
-            boolean handoffPending) {
+            boolean handoffPending,
+            String pendingHandoffTarget) {
         public View {
             messagesAfterCheckpoint =
                     messagesAfterCheckpoint == null ? List.of() : List.copyOf(messagesAfterCheckpoint);
             if (recoveredHandoffs < 0) throw new IllegalArgumentException("recoveredHandoffs >= 0");
+            pendingHandoffTarget =
+                    pendingHandoffTarget == null || pendingHandoffTarget.isBlank() ? null : pendingHandoffTarget;
+            if (pendingHandoffTarget != null && !handoffPending) {
+                throw new IllegalArgumentException("pendingHandoffTarget requires handoffPending=true");
+            }
+        }
+
+        /** Backward-compatible view without a resolved pending handoff target. */
+        public View(
+                String leafId,
+                SessionCheckpoint checkpoint,
+                List<Message> messagesAfterCheckpoint,
+                int recoveredHandoffs,
+                boolean terminatedAfterAssistant,
+                boolean handoffPending) {
+            this(
+                    leafId,
+                    checkpoint,
+                    messagesAfterCheckpoint,
+                    recoveredHandoffs,
+                    terminatedAfterAssistant,
+                    handoffPending,
+                    null);
         }
 
         public boolean hasCheckpoint() {

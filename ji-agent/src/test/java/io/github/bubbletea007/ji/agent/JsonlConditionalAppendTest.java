@@ -34,6 +34,25 @@ class JsonlConditionalAppendTest {
     }
 
     @Test
+    void nullExpectedLeafRejectsNonEmptySession() {
+        JsonlSessionStore store = new JsonlSessionStore(directory);
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e1", null)))).isTrue();
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e2", null)))).isFalse();
+    }
+
+    @Test
+    void childlessNonLastLeafAppendsStructurally() {
+        JsonlSessionStore store = new JsonlSessionStore(directory);
+        assertThat(store.appendIfLeaf("s", null, List.of(entry("e1", null)))).isTrue();
+        assertThat(store.appendIfLeaf("s", "e1", List.of(entry("e2", "e1")))).isTrue();
+        store.append("s", entry("e3", "e1"));
+
+        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e4", "e2")))).isTrue();
+        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e5", "e2")))).isFalse();
+        assertThat(store.load("s")).extracting(SessionEntry::id).containsExactly("e1", "e2", "e3", "e4");
+    }
+
+    @Test
     void headerOnlyFileHasNoLeafSoNullExpectedLeafAppends() {
         JsonlSessionStore store = new JsonlSessionStore(directory);
         store.writeHeader("s", SessionHeader.create("s", directory.toString(), null));

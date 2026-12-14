@@ -102,6 +102,29 @@ class ControlPlaneMarkerTest {
         assertThat(((SessionEntry.Custom) entries.get(markerIndex)).data()).containsEntry("toolCallId", "t1");
     }
 
+    @Test
+    void terminatingErrorWritesTerminateMarker() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m")).enqueueToolCall("t1", "finish", Map.of());
+        Agent agent = Agent.builder(model)
+                .tool(AgentTool.ofMap(
+                        "finish",
+                        "Finish the run",
+                        Schema.object().optional("note", Schema.string("note")).build(),
+                        (args, ctx) -> ToolResult.error("blocked").withTerminating(true)))
+                .build();
+
+        SessionStore store = SessionStore.inMemory();
+        try (SessionManager manager = SessionManager.builder(agent, store).build();
+                AgentSession session = manager.open("terminate-error-marker")) {
+            session.run("go");
+        }
+
+        List<SessionEntry> entries = store.load("terminate-error-marker");
+        int markerIndex = indexOfCustom(entries, "ji.terminate");
+        assertThat(markerIndex).isGreaterThanOrEqualTo(0);
+        assertThat(((SessionEntry.Custom) entries.get(markerIndex)).data()).containsEntry("toolCallId", "t1");
+    }
+
     private static int indexOfCustom(List<SessionEntry> entries, String customType) {
         for (int i = 0; i < entries.size(); i++) {
             if (entries.get(i) instanceof SessionEntry.Custom custom && customType.equals(custom.customType())) {

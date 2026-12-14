@@ -22,6 +22,7 @@ import java.util.function.Function;
 import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
@@ -208,6 +209,7 @@ public final class SessionManager implements AutoCloseable {
                 if (path.isEmpty()) {
                     throw new IllegalArgumentException("Entry not found: " + call.fromEntryId());
                 }
+                resolveState(path, SessionState.fromAgent(agent));
                 List<SessionEntry> toWrite = new ArrayList<>(path);
                 Set<String> pathIds = new HashSet<>();
                 Set<String> alreadyLabeled = new HashSet<>();
@@ -265,6 +267,10 @@ public final class SessionManager implements AutoCloseable {
             SessionState branchState;
             lock.lock();
             try {
+                if (call.targetEntryId() != null && !log.contains(call.targetEntryId())) {
+                    throw new IllegalArgumentException("Entry not found: " + call.targetEntryId());
+                }
+                resolveState(log.branch(call.targetEntryId()), SessionState.fromAgent(agent));
                 leaves = log.navigate(
                         call.targetEntryId(), call.summary(), call.usage(), call.details(), fromInterceptor);
                 if (call.label() != null) {
@@ -273,7 +279,7 @@ public final class SessionManager implements AutoCloseable {
                 }
                 previousState = session.state();
                 branchState = resolveState(log, SessionState.fromAgent(agent));
-                Agent targetAgent = resolveAgent(branchState.activeAgent());
+                Agent targetAgent = resolveAgentStrict(branchState.activeAgent(), "restored");
                 if (!branchState.equals(previousState) || targetAgent != session.agent()) {
                     session.restoreState(branchState, targetAgent);
                 }
@@ -417,25 +423,32 @@ public final class SessionManager implements AutoCloseable {
     }
 
     /**
-     * Evicts an idle session from the active table and emits {@link SessionEvent.Evicted}.
-     * Running or already-closed sessions return {@code false}; an in-flight run is never aborted.
+     * Evicts an idle session from the active table and emits {@link SessionEvent.Evicted} after
+     * releasing the per-session stripe lock. Running or already-closed sessions return
+     * {@code false}; an in-flight run is never aborted. Direct calls to
+     * {@link AgentSession#evictIfIdle()} do not emit {@link SessionEvent.Evicted}.
      */
     public boolean evictIfIdle(String sessionId) {
         Objects.requireNonNull(sessionId, "sessionId");
         ensureOpen();
         ReentrantLock lock = lockFor(sessionId);
+        ActiveSession evicted = null;
         lock.lock();
         try {
             ActiveSession hit = active.get(sessionId);
-            return hit != null && hit.session().evictIfIdle();
+            if (hit != null && hit.session().evictIfIdle()) evicted = hit;
         } finally {
             lock.unlock();
         }
+        if (evicted == null) return false;
+        eventListener.accept(new SessionEvent.Evicted(evicted.session()));
+        return true;
     }
 
     /**
-     * Pull-based idle cleanup: evicts sessions whose last activity is older than {@code maxIdle}.
-     * The host decides when to call this; the core never starts a background thread.
+     * Pull-based idle cleanup: evicts sessions whose last activity is older than {@code maxIdle}
+     * and emits {@link SessionEvent.Evicted} outside each stripe lock. The host decides when to
+     * call this; the core never starts a background thread.
      */
     public int evictIdleOlderThan(Duration maxIdle) {
         Objects.requireNonNull(maxIdle, "maxIdle");
@@ -444,15 +457,20 @@ public final class SessionManager implements AutoCloseable {
         int evicted = 0;
         for (String id : List.copyOf(active.keySet())) {
             ReentrantLock lock = lockFor(id);
+            ActiveSession evictedSession = null;
             lock.lock();
             try {
                 ActiveSession hit = active.get(id);
                 if (hit == null || hit.session().isRunning()) continue;
                 Instant last = hit.lastActivityAt().get();
                 if (last == null || !last.isBefore(cutoff)) continue;
-                if (hit.session().evictIfIdle()) evicted++;
+                if (hit.session().evictIfIdle()) evictedSession = hit;
             } finally {
                 lock.unlock();
+            }
+            if (evictedSession != null) {
+                evicted++;
+                eventListener.accept(new SessionEvent.Evicted(evictedSession.session()));
             }
         }
         return evicted;
@@ -502,7 +520,7 @@ public final class SessionManager implements AutoCloseable {
         AtomicReference<ActiveSession> holder = new AtomicReference<>();
         SessionLog log = newLog(id, pendingHeader, entries, holder);
         SessionState restored = resolveState(log, defaultState);
-        Agent restoredAgent = resolveAgent(restored.activeAgent());
+        Agent restoredAgent = resolveAgentStrict(restored.activeAgent(), "restored");
         AgentSession session = agent.newSession(id, log, restored);
         if (restoredAgent != agent) session.restoreState(restored, restoredAgent);
         List<AgentSession.Subscription> subs = new ArrayList<>(2);
@@ -554,22 +572,30 @@ public final class SessionManager implements AutoCloseable {
         }
     }
 
-    private Agent resolveAgent(String activeAgentKey) {
+    private Agent resolveAgentStrict(String activeAgentKey, String source) {
         if (activeAgentKey == null || activeAgentKey.isBlank()) return agent;
-        return handoffAgents.getOrDefault(activeAgentKey, agent);
+        Agent resolved = handoffAgents.get(activeAgentKey);
+        if (resolved != null) return resolved;
+        throw new JiException(
+                JiException.Code.INVALID_CONFIG,
+                "Unknown " + source + " handoff target: " + activeAgentKey
+                        + "; register it via SessionManager.Builder.handoffAgent(...)");
     }
 
     private SessionState resolveState(SessionLog log, SessionState fallback) {
-        String pendingHandoff = log.pendingHandoffTarget();
-        if (pendingHandoff != null && !pendingHandoff.isBlank()) {
-            String key = pendingHandoff;
-            Agent targetAgent = resolveAgent(key);
-            return SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : key);
+        return resolveState(log.branch(null), fallback);
+    }
+
+    private SessionState resolveState(List<SessionEntry> branch, SessionState fallback) {
+        String pendingHandoff = SessionLog.pendingHandoffTarget(branch);
+        if (pendingHandoff != null) {
+            Agent targetAgent = resolveAgentStrict(pendingHandoff, "pending");
+            return SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : pendingHandoff);
         }
-        Optional<SessionState.Snapshot> snapOpt = log.restoredStateSnapshot();
+        Optional<SessionState.Snapshot> snapOpt = new SessionTree(branch).restoredStateSnapshot();
         if (snapOpt.isEmpty()) return fallback;
         SessionState.Snapshot snap = snapOpt.get();
-        Agent resolvedAgent = resolveAgent(snap.activeAgent());
+        Agent resolvedAgent = resolveAgentStrict(snap.activeAgent(), "persisted");
         SessionState agentDefaults = resolvedAgent != agent ? SessionState.fromAgent(resolvedAgent) : fallback;
         ChatModel model = agentDefaults.model();
         if (modelRegistry != null && snap.provider() != null && snap.modelId() != null) {
@@ -577,7 +603,8 @@ public final class SessionManager implements AutoCloseable {
         }
         ThinkingLevel level = snap.thinkingLevel() != null ? snap.thinkingLevel() : agentDefaults.thinkingLevel();
         String prompt = snap.systemPrompt() != null ? snap.systemPrompt() : agentDefaults.systemPrompt();
-        return new SessionState(model, level, prompt, snap.activeTools(), snap.activeAgent());
+        String activeAgent = resolvedAgent == agent ? null : snap.activeAgent();
+        return new SessionState(model, level, prompt, snap.activeTools(), activeAgent);
     }
 
     private SessionLog newLog(
@@ -605,9 +632,7 @@ public final class SessionManager implements AutoCloseable {
                 },
                 () -> {
                     ActiveSession hit = holder.get();
-                    if (hit != null && active.remove(sessionId, hit)) {
-                        eventListener.accept(new SessionEvent.Evicted(hit.session()));
-                    }
+                    if (hit != null) active.remove(sessionId, hit);
                 });
     }
 

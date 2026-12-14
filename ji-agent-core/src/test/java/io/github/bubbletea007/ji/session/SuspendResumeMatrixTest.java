@@ -156,6 +156,55 @@ class SuspendResumeMatrixTest {
     }
 
     @Test
+    void dirtyCompletedCheckpointWithUnpairedToolRecovers() {
+        newSession("done");
+        user("go");
+        assistant("c1");
+        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
+
+        assertThat(session.pendingExecution())
+                .get()
+                .extracting(AgentSession.PendingExecution::phase)
+                .isEqualTo(PendingPhase.INTERRUPTED);
+
+        AgentResponse response = session.recover().complete();
+
+        assertThat(response.text()).isEqualTo("done");
+        assertThat(log.checkpointView().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+    }
+
+    @Test
+    void dirtyCompletedCheckpointWithTerminationCompletesWithoutModelCall() {
+        newSession();
+        user("go");
+        assistant("c1");
+        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
+        log.appendEntry((id, parent, ts) ->
+                new SessionEntry.Custom(id, parent, ts, "ji.terminate", Map.of("toolCallId", "c1")));
+
+        assertThat(session.pendingExecution())
+                .get()
+                .extracting(AgentSession.PendingExecution::phase)
+                .isEqualTo(PendingPhase.INTERRUPTED);
+
+        session.recover().complete();
+
+        assertThat(model.requests()).isEmpty();
+        assertThat(log.checkpointView().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+    }
+
+    @Test
+    void completedCheckpointWithNewUserRemainsOutOfScope() {
+        newSession("done");
+        user("go");
+        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
+        user("next");
+
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(session.resume().text()).isEqualTo("done");
+    }
+
+    @Test
     void row8HandoffMarkerSurvivesWithoutStateEntry() {
         newSession("done");
         user("go");
@@ -278,11 +327,11 @@ class SuspendResumeMatrixTest {
     }
 
     private void suspend(SessionCheckpoint checkpoint) {
-        assertThat(log.appendCheckpoint(log.leafId(), checkpoint)).isTrue();
+        assertThat(log.appendCheckpoint(log.leafId(), checkpoint)).isPresent();
     }
 
     private void claim(SessionCheckpoint checkpoint) {
         assertThat(log.appendCheckpoint(log.leafId(), checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED)))
-                .isTrue();
+                .isPresent();
     }
 }

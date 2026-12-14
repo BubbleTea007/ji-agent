@@ -47,7 +47,7 @@ CommandRunner runner = ...;
 SandboxPolicy policy = SandboxPolicy.host(workspace)
         .withNetwork(SandboxPolicy.NetworkAccess.DENY)
         .withWritableRoots(List.of(workspace));
-StandardTools.all(workspace, true, false, Set.of(), runner, policy);
+StandardTools.all(workspace, true, runner, policy);
 ```
 
 `Workspace` 暴露同一对能力：`Workspace.allTools(path).withCommandRunner(runner).withSandboxPolicy(policy)`；`resolve(child)` 会同时继承 runner 与 policy。
@@ -55,7 +55,7 @@ StandardTools.all(workspace, true, false, Set.of(), runner, policy);
 规则：
 
 1. **能力必须如实声明。** `capabilities()` 的四个维度（filesystem / network / environment / resource）为 `false` 表示“无法保证”，不得为了通过校验而虚报。
-2. **不满足即 fail-closed。** `SandboxPolicy.validate(...)` 在 `policy` 要求 `network=DENY` 或显式文件系统根、而 runner 不具备对应能力时抛 `JiException(INVALID_CONFIG)`，命令不会执行。
+2. **不满足即 fail-closed。** `WriteToolset` 在构造期调用 `SandboxPolicy.validate(...)`：`policy` 要求 `network=DENY` 或显式文件系统根、而 runner 不具备对应能力时立即抛 `JiException(INVALID_CONFIG)`，`bash` 工具不会被装配；运行期若再次发现 `INVALID_CONFIG` 也直接透传，不吞成模型可见的 `ToolResult.error`。
 3. **默认 host runner 不是沙箱。** `CommandRunner.host()` 的 `capabilities()` 全为 `false`；它保留历史行为，不提供任何隔离。
 4. **环境清洗不是隔离维度。** `environmentIsolation` 仅表示“能从空白环境构造子进程环境”，不表示“能阻止读取文件系统里的凭据”。
 

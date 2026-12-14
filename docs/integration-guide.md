@@ -458,10 +458,10 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
 Recovery contract:
 
-* `run()/stream()/resume()` fail fast with `JiException(SESSION)` while a checkpoint is `SUSPENDED`/`CLAIMED`, a tool call is unpaired, or a handoff marker has no `State`; use `submitActions(...)` or `recover()`.
-* `submitActions(...)` atomically appends `CLAIMED` plus any external `ToolResult`s via `SessionStore.appendIfLeaf(...)`; `recover()` handles a crash after `CLAIMED` or an orphan assistant and never accepts a `SUSPENDED` checkpoint.
+* `run()/stream()/resume()` fail fast with `JiException(SESSION)` while a checkpoint is `SUSPENDED`/`CLAIMED`, a tool call is unpaired, a termination marker is unsettled, or a handoff marker has no `State`; use `submitActions(...)` or `recover()`.
+* `submitActions(...)` atomically appends `CLAIMED` plus any external `ToolResult`s via `SessionStore.appendIfLeaf(...)`; `recover()` handles a crash after `CLAIMED` or an orphan assistant, atomically persists a resolved handoff `State` with the next `CLAIMED`/`COMPLETED`, and never accepts a `SUSPENDED` checkpoint.
 * External tools can return `ToolResult.suspended(...)` directly; the client result is supplied in `ResumeInput.toolResults()` and is not re-executed.
-* `AgentResponse.isSuspended()` plus `pendingExecution()` is the supported status surface; the underlying provider `StopReason` is not faked.
+* `AgentResponse.isSuspended()` plus `pendingExecution()` is the supported status surface; `pendingExecution()` reports only checkpoint/unpaired/termination/handoff states. A normal non-checkpointed run after `COMPLETED` is continued with `run()/resume()`, not `recover()`; the underlying provider `StopReason` is not faked.
 
 ---
 
@@ -548,7 +548,7 @@ SessionManager sessions = SessionManager.builder(agent, store)
 sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // host-scheduled; no background thread
 ```
 
-* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` and `supportsConditionalAppend()` provide the atomic claim primitive used by durable resume; `leaseSupported()` reports whether the store can fence across hosts (`JsonlSessionStore` returns `false`).
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` and `supportsConditionalAppend()` provide a branch-local conditional append: `expectedLeafId` must be childless, and `null` is valid only for an empty session. `leaseSupported()` reports whether the store can fence across hosts (`JsonlSessionStore` returns `false`).
 * `SessionEvent.Evicted` (not `Closed`) is emitted for idle eviction; `SessionManager.Builder.onError(...)` still covers listener failures.
 
 ### 7.3 Automatic & Manual Compaction (`Compactor`)

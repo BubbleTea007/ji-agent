@@ -273,6 +273,15 @@ final class Run {
                     resumeConsumed = true;
                     ResumeOutcome resumed = resumePendingTools(resumeFrom, turn);
                     handoffs += resumed.handoffsDelta();
+                    if (resumed.suspended()) {
+                        suspendRun(resumed.suspendMetadata(), turn, handoffs);
+                        suspendedRun = true;
+                        last = lastAssistant(history);
+                        break;
+                    }
+                    if (resumed.handoffApplied()) {
+                        continue;
+                    }
                     if (resumed.terminated()) {
                         last = lastAssistant(history);
                         break;
@@ -381,12 +390,15 @@ final class Run {
                 }
             }
 
-            if (config.resumeFrom() != null) {
+            if (config.resumeFrom() != null && !suspendedRun) {
                 SessionCheckpoint.View view = session.history().checkpointView();
                 SessionCheckpoint completed = config.resumeFrom()
                         .withPhase(SessionCheckpoint.Phase.COMPLETED)
                         .withProgress(turn, handoffs, snapshotBreakdown());
-                session.history().appendCheckpoint(view.leafId(), completed);
+                session.history()
+                        .appendCheckpoint(view.leafId(), completed)
+                        .orElseThrow(() -> new JiException(
+                                JiException.Code.SESSION, "Completion checkpoint rejected: stale leaf"));
             }
 
             return new AgentResponse(
@@ -575,11 +587,16 @@ final class Run {
         return value instanceof String s ? s : "";
     }
 
-    private record ResumeOutcome(boolean terminated, int handoffsDelta) {}
+    private record ResumeOutcome(
+            boolean suspended,
+            Map<String, String> suspendMetadata,
+            boolean handoffApplied,
+            boolean terminated,
+            int handoffsDelta) {}
 
     private ResumeOutcome resumePendingTools(SessionCheckpoint resumeFrom, int currentTurn) {
         List<Content.ToolCall> unpaired = unpairedToolCalls(history);
-        if (unpaired.isEmpty()) return new ResumeOutcome(false, 0);
+        if (unpaired.isEmpty()) return new ResumeOutcome(false, Map.of(), false, false, 0);
         Map<String, AgentTool<?>> declared = new LinkedHashMap<>();
         Map<String, AgentTool<?>> callable = new LinkedHashMap<>();
         resolveTools(session.state(), declared, callable);
@@ -603,6 +620,7 @@ final class Run {
                         entry -> recordToolEntry(entry.msg(), entry.result(), entry.usage(), results));
         if (batch.terminalError() != null) throw batch.terminalError();
         int delta = 0;
+        boolean handoffApplied = false;
         if (batch.handoff() != null) {
             int next = resumeFrom.handoffs() + 1;
             if (next > agent.maxHandoffs()) {
@@ -613,8 +631,14 @@ final class Run {
             }
             applyHandoff(batch.handoff(), next);
             delta = 1;
+            handoffApplied = true;
         }
-        return new ResumeOutcome(batch.terminated(), delta);
+        return new ResumeOutcome(
+                batch.suspended(),
+                batch.suspendMetadata(),
+                handoffApplied,
+                batch.terminated() && batch.handoff() == null,
+                delta);
     }
 
     private void suspendRun(Map<String, String> metadata, int turn, int handoffs) {
@@ -628,11 +652,24 @@ final class Run {
                 turn,
                 handoffs,
                 snapshotBreakdown(),
-                Map.of(),
+                retainedResumeDecisions(),
                 metadata);
-        if (!session.history().appendCheckpoint(view.leafId(), checkpoint)) {
-            throw new JiException(JiException.Code.SESSION, "Suspend checkpoint rejected: stale leaf");
-        }
+        session.history()
+                .appendCheckpoint(view.leafId(), checkpoint)
+                .orElseThrow(
+                        () -> new JiException(JiException.Code.SESSION, "Suspend checkpoint rejected: stale leaf"));
+    }
+
+    private Map<String, Approval.Decision> retainedResumeDecisions() {
+        SessionCheckpoint resumeFrom = config.resumeFrom();
+        if (resumeFrom == null || resumeFrom.approvalDecisions().isEmpty()) return Map.of();
+        Set<String> remaining = new HashSet<>();
+        for (Content.ToolCall call : unpairedToolCalls(history)) remaining.add(call.id());
+        Map<String, Approval.Decision> retained = new LinkedHashMap<>();
+        resumeFrom.approvalDecisions().forEach((toolCallId, decision) -> {
+            if (remaining.contains(toolCallId)) retained.put(toolCallId, decision);
+        });
+        return Map.copyOf(retained);
     }
 
     private void applyHandoff(Handoff.Transfer transfer, int count) {
@@ -653,7 +690,7 @@ final class Run {
         if (msg.isError()) toolErrors++;
         out.add(msg);
         ToolResult effective = result == null ? ToolResult.text("") : result;
-        if (effective.terminating() && !effective.isError() && !(effective.details() instanceof Handoff.Transfer)) {
+        if (effective.terminating() && !(effective.details() instanceof Handoff.Transfer)) {
             session.history().recordTermination(msg.toolCallId());
         }
         commitOne(msg, true);

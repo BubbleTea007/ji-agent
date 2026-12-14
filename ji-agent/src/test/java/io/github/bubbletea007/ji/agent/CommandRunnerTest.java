@@ -4,18 +4,19 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.RunContext;
 import io.github.bubbletea007.ji.core.ToolResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CommandRunnerTest {
 
@@ -44,13 +45,10 @@ class CommandRunnerTest {
     void policyRequiringNetworkIsolationFailsClosedWhenRunnerCannotEnforceIt() {
         RecordingRunner runner = new RecordingRunner(
                 new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ran", false));
-        StandardTools.WriteToolset writer =
-                writer(runner, SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY));
-
-        ToolResult result = writer.bash("curl https://example.com", Optional.empty(), context(null));
-
-        assertThat(result.isError()).isTrue();
-        assertThat(result.text()).contains("cannot enforce network");
+        assertThatThrownBy(() ->
+                        writer(runner, SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY)))
+                .isInstanceOf(JiException.class)
+                .hasMessageContaining("cannot enforce network");
         assertThat(runner.lastCommand).isNull();
     }
 
@@ -86,7 +84,7 @@ class CommandRunnerTest {
     }
 
     private StandardTools.WriteToolset writer(CommandRunner runner, SandboxPolicy policy) {
-        return new StandardTools.WriteToolset(workspace, true, false, Set.of(), policy, runner);
+        return new StandardTools.WriteToolset(workspace, true, policy, runner);
     }
 
     private static AgentTool.Context context(Consumer<String> progress) {

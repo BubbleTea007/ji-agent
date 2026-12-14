@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -287,7 +288,7 @@ public final class JsonlSessionStore implements SessionStore {
         try (FileChannel ch = openChannelNoFollow(
                         file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock ignored = ch.lock()) {
-            if (!Objects.equals(expectedLeafId, lastEntryIdLocked(ch))) return false;
+            if (!isChildlessLeafLocked(ch, expectedLeafId)) return false;
             byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
             ch.position(ch.size());
             ByteBuffer buf = ByteBuffer.wrap(bytes);
@@ -297,30 +298,32 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    private static String lastEntryIdLocked(FileChannel ch) throws IOException {
-        long size = ch.size();
-        if (size <= 0) return null;
-        long contentEnd = lastContentByteOffset(ch, size);
-        if (contentEnd < 0) return null;
-        long lineStart = lastNewlineOffset(ch, contentEnd) + 1;
-        int length = Math.toIntExact(contentEnd + 1 - lineStart);
-        if (length <= 0) return null;
-        ByteBuffer buf = ByteBuffer.allocate(length);
-        ch.position(lineStart);
-        while (buf.hasRemaining() && ch.read(buf) >= 0) {
-            // FileChannel.read may perform short reads; keep filling.
-        }
-        String line = new String(buf.array(), 0, buf.position(), StandardCharsets.UTF_8).strip();
-        if (line.isEmpty()) return null;
-        try {
-            SessionEntry entry = SessionEntry.fromJson(line);
-            if (entry instanceof SessionEntry.Unknown unknown && SessionHeader.TYPE.equals(unknown.rawType())) {
-                return null;
+    private static boolean isChildlessLeafLocked(FileChannel ch, String expectedLeafId) throws IOException {
+        if (ch.size() <= 0) return expectedLeafId == null;
+        ch.position(0);
+        BufferedReader reader =
+                new BufferedReader(new InputStreamReader(Channels.newInputStream(ch), StandardCharsets.UTF_8));
+        boolean any = false;
+        boolean found = false;
+        String line;
+        while ((line = reader.readLine()) != null) {
+            line = line.strip();
+            if (line.isEmpty()) continue;
+            SessionEntry entry;
+            try {
+                entry = SessionEntry.fromJson(line);
+            } catch (JiException e) {
+                return false;
             }
-            return entry.id();
-        } catch (JiException e) {
-            return null;
+            if (entry instanceof SessionEntry.Unknown unknown && SessionHeader.TYPE.equals(unknown.rawType())) {
+                continue;
+            }
+            any = true;
+            if (expectedLeafId == null) return false;
+            if (expectedLeafId.equals(entry.id())) found = true;
+            if (expectedLeafId.equals(entry.parentId())) return false;
         }
+        return expectedLeafId == null ? !any : found;
     }
 
     private static FileChannel openChannelNoFollow(Path file, OpenOption... options) throws IOException {
