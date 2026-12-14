@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.session;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -45,7 +46,12 @@ public final class SessionManager implements AutoCloseable {
             AgentSession session,
             SessionLog log,
             Set<Consumer<AgentEvent>> openListeners,
-            List<AgentSession.Subscription> subscriptions) {
+            List<AgentSession.Subscription> subscriptions,
+            AtomicReference<Instant> lastActivityAt) {
+        void touch() {
+            lastActivityAt.set(Instant.now());
+        }
+
         void addOpenListener(Consumer<AgentEvent> listener) {
             if (listener != null && openListeners.add(listener)) {
                 subscriptions.add(session.subscribe(listener));
@@ -67,6 +73,7 @@ public final class SessionManager implements AutoCloseable {
     private final ModelRegistry modelRegistry;
     private final Map<String, Agent> handoffAgents;
     private final String cwd;
+    private final int maxActiveSessions;
     private final ConcurrentHashMap<String, ActiveSession> active = new ConcurrentHashMap<>();
     private final ReentrantLock[] lockStripes = createStripes();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -85,7 +92,8 @@ public final class SessionManager implements AutoCloseable {
             Consumer<Throwable> errorHandler,
             ModelRegistry modelRegistry,
             Map<String, Agent> handoffAgents,
-            String cwd) {
+            String cwd,
+            int maxActiveSessions) {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.store = Objects.requireNonNull(store, "store");
         this.interceptors = interceptors == null ? List.of() : List.copyOf(interceptors);
@@ -100,10 +108,11 @@ public final class SessionManager implements AutoCloseable {
         this.modelRegistry = modelRegistry;
         this.handoffAgents = handoffAgents == null || handoffAgents.isEmpty() ? Map.of() : Map.copyOf(handoffAgents);
         this.cwd = (cwd == null || cwd.isBlank()) ? System.getProperty("user.dir") : cwd;
+        this.maxActiveSessions = Math.max(0, maxActiveSessions);
     }
 
     public static SessionManager of(Agent agent, SessionStore store) {
-        return new SessionManager(agent, store, List.of(), List.of(), agent.errorHandler(), null, Map.of(), null);
+        return new SessionManager(agent, store, List.of(), List.of(), agent.errorHandler(), null, Map.of(), null, 0);
     }
 
     public static Builder builder(Agent agent, SessionStore store) {
@@ -151,6 +160,7 @@ public final class SessionManager implements AutoCloseable {
             ActiveSession existing = active.get(id);
             if (existing != null) {
                 existing.addOpenListener(onAgentEvent);
+                existing.touch();
                 return existing.session();
             }
             List<SessionEntry> loaded = store.load(id);
@@ -164,6 +174,7 @@ public final class SessionManager implements AutoCloseable {
             lock.unlock();
         }
         emitActivated(activated);
+        enforceCapacity();
         return activated.session();
     }
 
@@ -226,6 +237,7 @@ public final class SessionManager implements AutoCloseable {
             }
             emitActivated(activated);
             eventListener.accept(new SessionEvent.Forked(call.source(), activated.session(), call.fromEntryId()));
+            enforceCapacity();
             return activated.session();
         });
         if (forked == null) throw new IllegalStateException("Session fork cancelled");
@@ -421,6 +433,51 @@ public final class SessionManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Pull-based idle cleanup: evicts sessions whose last activity is older than {@code maxIdle}.
+     * The host decides when to call this; the core never starts a background thread.
+     */
+    public int evictIdleOlderThan(Duration maxIdle) {
+        Objects.requireNonNull(maxIdle, "maxIdle");
+        ensureOpen();
+        Instant cutoff = Instant.now().minus(maxIdle);
+        int evicted = 0;
+        for (String id : List.copyOf(active.keySet())) {
+            ReentrantLock lock = lockFor(id);
+            lock.lock();
+            try {
+                ActiveSession hit = active.get(id);
+                if (hit == null || hit.session().isRunning()) continue;
+                Instant last = hit.lastActivityAt().get();
+                if (last == null || !last.isBefore(cutoff)) continue;
+                if (hit.session().evictIfIdle()) evicted++;
+            } finally {
+                lock.unlock();
+            }
+        }
+        return evicted;
+    }
+
+    private void enforceCapacity() {
+        int cap = maxActiveSessions;
+        if (cap <= 0) return;
+        for (int guard = 0; active.size() > cap && guard < 128; guard++) {
+            String oldestId = null;
+            Instant oldest = null;
+            for (var entry : active.entrySet()) {
+                ActiveSession hit = entry.getValue();
+                if (hit.session().isRunning()) continue;
+                Instant last = hit.lastActivityAt().get();
+                if (oldestId == null || (last != null && (oldest == null || last.isBefore(oldest)))) {
+                    oldestId = entry.getKey();
+                    oldest = last;
+                }
+            }
+            if (oldestId == null) return;
+            if (!evictIfIdle(oldestId)) return;
+        }
+    }
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
@@ -451,7 +508,16 @@ public final class SessionManager implements AutoCloseable {
         List<AgentSession.Subscription> subs = new ArrayList<>(2);
         subs.add(session.onStateChange((prev, next) ->
                 eventListener.accept(new SessionEvent.StateChanged(id, prev, next, SessionEvent.StateSource.SET))));
-        ActiveSession entry = new ActiveSession(session, log, new HashSet<>(), subs);
+        subs.add(session.subscribe(event -> {
+            if (event instanceof AgentEvent.AgentStart
+                    || event instanceof AgentEvent.AgentEnd
+                    || event instanceof AgentEvent.AgentFailed) {
+                ActiveSession hit = holder.get();
+                if (hit != null) hit.touch();
+            }
+        }));
+        ActiveSession entry =
+                new ActiveSession(session, log, new HashSet<>(), subs, new AtomicReference<>(Instant.now()));
         entry.addOpenListener(onAgentEvent);
         active.put(id, entry);
         holder.set(entry);
@@ -565,6 +631,7 @@ public final class SessionManager implements AutoCloseable {
         private Consumer<Throwable> errorHandler;
         private ModelRegistry modelRegistry;
         private String cwd;
+        private int maxActiveSessions;
 
         private Builder(Agent agent, SessionStore store) {
             this.agent = Objects.requireNonNull(agent, "agent");
@@ -635,9 +702,27 @@ public final class SessionManager implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Caps the number of active sessions. When a new session exceeds the cap, the oldest idle
+         * sessions are evicted; running sessions are never killed. {@code 0} (default) means no cap.
+         */
+        public Builder maxActiveSessions(int cap) {
+            if (cap < 0) throw new IllegalArgumentException("maxActiveSessions >= 0");
+            this.maxActiveSessions = cap;
+            return this;
+        }
+
         public SessionManager build() {
             return new SessionManager(
-                    agent, store, interceptors, eventListeners, errorHandler, modelRegistry, handoffAgents, cwd);
+                    agent,
+                    store,
+                    interceptors,
+                    eventListeners,
+                    errorHandler,
+                    modelRegistry,
+                    handoffAgents,
+                    cwd,
+                    maxActiveSessions);
         }
     }
 }

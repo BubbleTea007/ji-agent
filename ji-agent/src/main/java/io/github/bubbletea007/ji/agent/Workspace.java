@@ -30,7 +30,9 @@ import io.github.bubbletea007.ji.session.SessionManager;
  * <p><b>Security:</b> {@code confine} covers file tools only. {@code bash} delegates to a
  * {@link CommandRunner} — the default {@link CommandRunner#host()} executes with the current user's
  * full authority (filesystem, network, credentials on disk) and performs only best-effort environment
- * filtering. See {@code docs/security-model.md}.
+ * filtering. Multi-tenant or untrusted workloads must supply a real isolation backend via
+ * {@link #withCommandRunner(CommandRunner)} and a matching {@link #withSandboxPolicy(SandboxPolicy)}.
+ * See {@code docs/security-model.md}.
  */
 public final class Workspace implements AgentPlugin {
     public enum ToolsMode {
@@ -47,6 +49,8 @@ public final class Workspace implements AgentPlugin {
     private final boolean fsyncSessions;
     private final boolean inheritFullBashEnv;
     private final Set<String> bashEnvAllowlist;
+    private final CommandRunner commandRunner;
+    private final SandboxPolicy sandboxPolicy;
     private volatile JsonlSessionStore cachedStore;
 
     private Workspace(
@@ -57,7 +61,9 @@ public final class Workspace implements AgentPlugin {
             boolean loadResources,
             boolean fsyncSessions,
             boolean inheritFullBashEnv,
-            Set<String> bashEnvAllowlist) {
+            Set<String> bashEnvAllowlist,
+            CommandRunner commandRunner,
+            SandboxPolicy sandboxPolicy) {
         this.path = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
         this.customSessionsDir = customSessionsDir == null
                 ? null
@@ -68,11 +74,46 @@ public final class Workspace implements AgentPlugin {
         this.fsyncSessions = fsyncSessions;
         this.inheritFullBashEnv = inheritFullBashEnv;
         this.bashEnvAllowlist = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
+        this.commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
+        this.sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host(this.path) : sandboxPolicy;
+    }
+
+    private Workspace copy(
+            Path path,
+            Path customSessionsDir,
+            ToolsMode toolsMode,
+            boolean confine,
+            boolean loadResources,
+            boolean fsyncSessions,
+            boolean inheritFullBashEnv,
+            Set<String> bashEnvAllowlist) {
+        return new Workspace(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                inheritFullBashEnv,
+                bashEnvAllowlist,
+                commandRunner,
+                sandboxPolicy);
     }
 
     /** Creates a workspace defaulting to confined {@link ToolsMode#READ_ONLY} file tools. */
     public static Workspace of(Path path) {
-        return new Workspace(path, null, ToolsMode.READ_ONLY, true, true, false, false, Set.of());
+        Path normalized = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
+        return new Workspace(
+                normalized,
+                null,
+                ToolsMode.READ_ONLY,
+                true,
+                true,
+                false,
+                false,
+                Set.of(),
+                CommandRunner.host(),
+                SandboxPolicy.host(normalized));
     }
 
     public static Workspace readOnly(Path path) {
@@ -81,7 +122,18 @@ public final class Workspace implements AgentPlugin {
 
     /** Creates a workspace explicitly opting into {@link ToolsMode#ALL}, including {@code bash} (not an OS sandbox). */
     public static Workspace allTools(Path path) {
-        return new Workspace(path, null, ToolsMode.ALL, true, true, false, false, Set.of());
+        Path normalized = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
+        return new Workspace(
+                normalized,
+                null,
+                ToolsMode.ALL,
+                true,
+                true,
+                false,
+                false,
+                Set.of(),
+                CommandRunner.host(),
+                SandboxPolicy.host(normalized));
     }
 
     public Path path() {
@@ -116,8 +168,18 @@ public final class Workspace implements AgentPlugin {
         return bashEnvAllowlist;
     }
 
+    /** The runner used by {@code bash}; defaults to {@link CommandRunner#host()}. */
+    public CommandRunner commandRunner() {
+        return commandRunner;
+    }
+
+    /** The policy passed to {@link #commandRunner()}; defaults to {@link SandboxPolicy#host(Path)}. */
+    public SandboxPolicy sandboxPolicy() {
+        return sandboxPolicy;
+    }
+
     public Workspace withTools(ToolsMode mode) {
-        return new Workspace(
+        return copy(
                 path,
                 customSessionsDir,
                 mode,
@@ -141,7 +203,7 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withConfine(boolean confine) {
-        return new Workspace(
+        return copy(
                 path,
                 customSessionsDir,
                 toolsMode,
@@ -153,7 +215,7 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withLoadResources(boolean loadResources) {
-        return new Workspace(
+        return copy(
                 path,
                 customSessionsDir,
                 toolsMode,
@@ -165,7 +227,7 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withSessionsDirectory(Path directory) {
-        return new Workspace(
+        return copy(
                 path,
                 Objects.requireNonNull(directory, "directory"),
                 toolsMode,
@@ -178,7 +240,7 @@ public final class Workspace implements AgentPlugin {
 
     /** Enables or disables {@code fsync} on the workspace's {@link JsonlSessionStore} (default {@code false}). */
     public Workspace withFsyncSessions(boolean fsync) {
-        return new Workspace(
+        return copy(
                 path,
                 customSessionsDir,
                 toolsMode,
@@ -187,6 +249,36 @@ public final class Workspace implements AgentPlugin {
                 fsync,
                 inheritFullBashEnv,
                 bashEnvAllowlist);
+    }
+
+    /** Replaces the {@code bash} execution backend. The default is the local, non-sandboxed host runner. */
+    public Workspace withCommandRunner(CommandRunner runner) {
+        return new Workspace(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                inheritFullBashEnv,
+                bashEnvAllowlist,
+                runner,
+                sandboxPolicy);
+    }
+
+    /** Replaces the {@link SandboxPolicy} passed to the {@code bash} runner. */
+    public Workspace withSandboxPolicy(SandboxPolicy policy) {
+        return new Workspace(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                inheritFullBashEnv,
+                bashEnvAllowlist,
+                commandRunner,
+                policy);
     }
 
     /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
@@ -202,13 +294,13 @@ public final class Workspace implements AgentPlugin {
                 if (v != null && !v.isBlank()) merged.add(v);
             }
         }
-        return new Workspace(
+        return copy(
                 path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, inheritFullBashEnv, merged);
     }
 
     /** Opts out of default secret environment scrubbing for {@code bash} (default {@code false}). */
     public Workspace withInheritFullBashEnv(boolean inherit) {
-        return new Workspace(
+        return copy(
                 path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, inherit, bashEnvAllowlist);
     }
 
@@ -216,7 +308,7 @@ public final class Workspace implements AgentPlugin {
     public Workspace resolve(String name) {
         JsonlSessionStore.validateIdentifier(name, "workspace name");
         Path childSessions = customSessionsDir != null ? customSessionsDir.resolve(name) : null;
-        return new Workspace(
+        return copy(
                 path.resolve(name),
                 childSessions,
                 toolsMode,
@@ -279,7 +371,9 @@ public final class Workspace implements AgentPlugin {
     public void configure(Agent.Builder builder) {
         Objects.requireNonNull(builder, "builder");
         switch (toolsMode) {
-            case ALL -> builder.tools(StandardTools.all(path, confine, inheritFullBashEnv, bashEnvAllowlist));
+            case ALL ->
+                builder.tools(StandardTools.all(
+                        path, confine, inheritFullBashEnv, bashEnvAllowlist, commandRunner, sandboxPolicy));
             case READ_ONLY -> builder.tools(StandardTools.readOnly(path, confine));
             case NONE -> {}
         }
