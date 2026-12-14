@@ -17,7 +17,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **P3/P4 closeout**: `Workspace.withCommandRunner(...)` and `withSandboxPolicy(...)` compose the `CommandRunner`/`SandboxPolicy` pair (inherited by `resolve` and passed to `StandardTools.bash`). `SessionManager` adds zero-background-thread eviction primitives: `evictIdleOlderThan(Duration)` for host-driven sweeps and `Builder.maxActiveSessions(int)` for opportunistic oldest-idle eviction on `open`/`fork`; running sessions are never killed.
 
 ### Changed
-- **`AgentResponse` ABI**: added `logicalRunId`, `usageBreakdown`, and `suspended` record components. Direct constructor callers must add the three arguments; accessor-based callers are unaffected. `logicalRunId` is currently a per-run UUID and will be sourced from the suspend checkpoint in P1.
+- **`AgentResponse` ABI**: added `logicalRunId`, `usageBreakdown`, and `suspended` record components. Direct constructor callers must add the three arguments; accessor-based callers are unaffected. A fresh run gets a per-run UUID for `logicalRunId`; a resumed run inherits the checkpoint's value.
+
+### Migration Notes (0.4.0)
+
+- **`SessionEvent.Evicted`**: new permitted subtype. Existing record components are frozen; exhaustive switches must keep a `default` branch. A switch compiled against 0.3.x will throw `MatchException` when an `Evicted` event arrives.
+- **`AgentResponse`**: the canonical constructor is **public** (not package-private) and gained `logicalRunId`, `usageBreakdown`, and `suspended`. Accessor-based callers are unaffected; direct constructor callers must add the three arguments. `toString()` stays compact and does not dump `usageBreakdown`.
+- **Rolling deploy with a shared `SessionStore`**: drain all 0.3.x pods before enabling suspend/resume traffic. Old readers treat `SessionEntry.Checkpoint` as `Unknown` and can append after a checkpoint, bypassing the pending guard.
+- **`SessionEntry` / `SessionEvent` evolution**: new capabilities arrive as new subtypes; do not add components to existing records.
+
 
 ## [0.3.0]
 
