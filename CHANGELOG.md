@@ -4,6 +4,18 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Pluggable command execution for P3 of the 0.4.x RFC**: `CommandRunner` + `SandboxPolicy` + `CommandRunner.Capabilities`. `StandardTools.bash` now delegates to a runner; the default `CommandRunner.host()` preserves the historical current-user process behaviour. A policy that requires network or filesystem isolation fails closed when the runner cannot enforce it.
+- **Explicit threat model**: `docs/security-model.md` documents that `confine=true` covers file tools only, that `bash` is not OS-sandboxed, and that environment scrubbing is a best-effort denylist.
+- **0.4.x design RFC**: `docs/v0.4-design.md` freezes the durable suspend/resume contracts, the store SPI, the usage model, and the nine-case crash-injection matrix.
+- **Crash-injection harness**: `CrashInjectingSessionStore` + `SessionCrashProbe` bootstrap the matrix rows that are derivable from the session tree today.
+- **Lossless usage accounting**: `AgentResponse` exposes `logicalRunId` and `usageBreakdown` keyed by `(source, provider, modelId)`; `Agent.asTool` reports child turns incrementally through a package-private `UsageSink` (no more flattening or lost spend on abort); `Compactor` records the summarizer provider/model in `Compaction.details`; a subagent can now trip the parent `maxTotalTokens` mid-flight.
+
+### Changed
+- **`AgentResponse` ABI**: added `logicalRunId` and `usageBreakdown` record components. Direct constructor callers must add the two arguments; accessor-based callers are unaffected. `logicalRunId` is currently a per-run UUID and will be sourced from the suspend checkpoint in P1.
+
 ## [0.3.0]
 
 ### Added
