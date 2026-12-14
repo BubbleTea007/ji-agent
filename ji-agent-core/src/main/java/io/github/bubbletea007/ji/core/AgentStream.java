@@ -35,6 +35,7 @@ public final class AgentStream {
     private String parentToolCallId;
     private UsageSink usageSink;
     private String sourcePrefix = "";
+    private SessionCheckpoint resumeFrom;
 
     AgentStream(BooleanSupplier hasBaseTools, Executor executor, Function<Run.Config, AgentResponse> runner) {
         this.hasBaseTools = Objects.requireNonNull(hasBaseTools);
@@ -124,6 +125,11 @@ public final class AgentStream {
         return this;
     }
 
+    AgentStream resumeFrom(SessionCheckpoint checkpoint) {
+        resumeFrom = checkpoint;
+        return this;
+    }
+
     public AgentResponse complete() {
         return runner.apply(buildConfig());
     }
@@ -154,7 +160,8 @@ public final class AgentStream {
                         asyncCancel,
                         base.parentToolCallId(),
                         base.usageSink(),
-                        base.sourcePrefix())));
+                        base.sourcePrefix(),
+                        base.resumeFrom())));
     }
 
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(Class<T> type) {
@@ -174,6 +181,7 @@ public final class AgentStream {
             snapshot.parentToolCallId = base.parentToolCallId();
             snapshot.usageSink = base.usageSink();
             snapshot.sourcePrefix = base.sourcePrefix();
+            snapshot.resumeFrom = base.resumeFrom();
             return snapshot.complete(type, mode);
         });
     }
@@ -215,6 +223,7 @@ public final class AgentStream {
                 cancellation,
                 parentToolCallId,
                 usageSink,
-                sourcePrefix);
+                sourcePrefix,
+                resumeFrom);
     }
 }

@@ -100,7 +100,8 @@ final class StructuredOutput {
                 base.cancellation(),
                 base.parentToolCallId(),
                 base.usageSink(),
-                base.sourcePrefix());
+                base.sourcePrefix(),
+                base.resumeFrom());
         AgentResponse response = stream.completeWith(effective);
         T value = captured.get();
         if (value == null) {

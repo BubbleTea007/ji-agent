@@ -1,9 +1,13 @@
 package io.github.bubbletea007.ji.core;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -17,6 +21,8 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
@@ -44,6 +50,52 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             boolean running, Message.Assistant streamingMessage, Set<String> pendingToolCallIds, Throwable lastError) {
         public RuntimeState {
             pendingToolCallIds = pendingToolCallIds == null ? Set.of() : Set.copyOf(pendingToolCallIds);
+        }
+    }
+
+    /** Read-only classification of a recoverable session state. */
+    public enum PendingPhase {
+        SUSPENDED,
+        CLAIMED,
+        INTERRUPTED
+    }
+
+    /** One tool call that still needs an external result or an approval decision. */
+    public record PendingToolCall(String toolCallId, String toolName, Map<String, Object> arguments) {
+        public PendingToolCall {
+            toolCallId = Objects.requireNonNull(toolCallId, "toolCallId");
+            toolName = Objects.requireNonNull(toolName, "toolName");
+            arguments = arguments == null ? Map.of() : Map.copyOf(arguments);
+        }
+    }
+
+    /** Read-only recovery plan derived from the tree and the latest checkpoint. */
+    public record PendingExecution(
+            PendingPhase phase,
+            String logicalRunId,
+            String leafId,
+            int turn,
+            int handoffs,
+            Map<UsageKey, Usage> runUsageByKey,
+            List<PendingToolCall> toolCalls,
+            Map<String, Approval.Decision> approvalDecisions) {
+        public PendingExecution {
+            phase = Objects.requireNonNull(phase, "phase");
+            runUsageByKey = runUsageByKey == null ? Map.of() : Map.copyOf(runUsageByKey);
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+            approvalDecisions = approvalDecisions == null ? Map.of() : Map.copyOf(approvalDecisions);
+        }
+    }
+
+    /** Caller-supplied external results and approval decisions for a suspended run. */
+    public record ResumeInput(List<Message.ToolResult> toolResults, Map<String, Approval.Decision> decisions) {
+        public ResumeInput {
+            toolResults = toolResults == null ? List.of() : List.copyOf(toolResults);
+            decisions = decisions == null ? Map.of() : Map.copyOf(decisions);
+        }
+
+        public static ResumeInput empty() {
+            return new ResumeInput(List.of(), Map.of());
         }
     }
 
@@ -99,6 +151,24 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 throw new UnsupportedOperationException(
                         "History supporting checkpoints must implement recordTermination");
             }
+        }
+
+        /**
+         * Single-lock read of the leaf, the latest durable checkpoint, the projected messages after
+         * it, and the tree-derived handoff/termination facts. The default is a checkpoint-less view.
+         */
+        default SessionCheckpoint.View checkpointView() {
+            return new SessionCheckpoint.View(null, null, snapshot(), 0, false, false);
+        }
+
+        /**
+         * Atomically appends a checkpoint only when {@code expectedLeafId} is still the current leaf.
+         *
+         * @return {@code true} when appended, {@code false} when the expected leaf is stale
+         * @throws UnsupportedOperationException when checkpointing is not supported
+         */
+        default boolean appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
+            throw new UnsupportedOperationException("History does not support checkpoints");
         }
 
         default boolean reset() {
@@ -458,6 +528,258 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     public AgentResponse resume() {
         return runWithConfig(Run.Config.EMPTY, null, false);
+    }
+
+    /**
+     * Read-only recovery plan derived from the session tree and the latest checkpoint. Returns
+     * empty for a cleanly finished session and never mutates state.
+     */
+    public Optional<PendingExecution> pendingExecution() {
+        ensureOpen();
+        SessionCheckpoint.View view = history.checkpointView();
+        List<Content.ToolCall> unpaired = unpairedToolCalls(view.messagesAfterCheckpoint());
+        SessionCheckpoint checkpoint = view.checkpoint();
+        if (checkpoint != null) {
+            if (checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) return Optional.empty();
+            PendingPhase phase = checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED
+                    ? PendingPhase.SUSPENDED
+                    : PendingPhase.CLAIMED;
+            return Optional.of(pending(phase, checkpoint, view, unpaired));
+        }
+        if (unpaired.isEmpty() && !view.terminatedAfterAssistant() && !view.handoffPending()) {
+            return Optional.empty();
+        }
+        return Optional.of(new PendingExecution(
+                PendingPhase.INTERRUPTED,
+                null,
+                view.leafId(),
+                recoveredTurn(view.messagesAfterCheckpoint()),
+                view.recoveredHandoffs(),
+                Map.of(),
+                pendingToolCalls(unpaired),
+                Map.of()));
+    }
+
+    /**
+     * Claims a {@link SessionCheckpoint.Phase#SUSPENDED} checkpoint (eagerly and atomically),
+     * appends any externally completed tool results, and returns a lazy continuation stream.
+     */
+    public AgentStream submitActions(ResumeInput input) {
+        Objects.requireNonNull(input, "input");
+        ensureOpen();
+        ensureCheckpointSupport();
+        SessionCheckpoint.View view = history.checkpointView();
+        SessionCheckpoint checkpoint = view.checkpoint();
+        if (checkpoint == null || checkpoint.phase() != SessionCheckpoint.Phase.SUSPENDED) {
+            throw new JiException(JiException.Code.SESSION, "No suspended checkpoint to submit actions for");
+        }
+        Map<String, Approval.Decision> merged = new LinkedHashMap<>(checkpoint.approvalDecisions());
+        merged.putAll(input.decisions());
+        SessionCheckpoint claimed =
+                checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED).withDecisions(merged);
+        try {
+            if (!history.appendCheckpoint(view.leafId(), claimed)) {
+                throw new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf");
+            }
+        } catch (UnsupportedOperationException e) {
+            throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
+        }
+        for (Message.ToolResult result : input.toolResults()) {
+            if (!containsToolResult(result.toolCallId())) history.append(result);
+        }
+        SessionCheckpoint.View after = history.checkpointView();
+        List<Content.ToolCall> unpaired = unpairedToolCalls(after.messagesAfterCheckpoint());
+        if (hasTerminatingDenial(unpaired, claimed.approvalDecisions()) || after.terminatedAfterAssistant()) {
+            for (Content.ToolCall call : unpaired) {
+                Approval.Decision decision = claimed.approvalDecisions().get(call.id());
+                String reason = decision instanceof Approval.Decision.Denied denied
+                        ? denied.reason()
+                        : "Skipped after terminating denial.";
+                history.append(Message.toolResult(call.id(), call.name(), reason, true));
+            }
+            return completeTerminal(claimed);
+        }
+        return stream(List.of()).resumeFrom(claimed);
+    }
+
+    /**
+     * Reconciles a {@link SessionCheckpoint.Phase#CLAIMED} checkpoint or an interrupted tree.
+     * Never accepts a {@code SUSPENDED} checkpoint (use {@link #submitActions(ResumeInput)}).
+     */
+    public AgentStream recover() {
+        ensureOpen();
+        ensureCheckpointSupport();
+        SessionCheckpoint.View view = history.checkpointView();
+        SessionCheckpoint checkpoint = view.checkpoint();
+        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED) {
+            throw new JiException(JiException.Code.SESSION, "Suspended checkpoint requires submitActions()");
+        }
+        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
+            throw new JiException(JiException.Code.SESSION, "Checkpoint already completed");
+        }
+        List<Content.ToolCall> unpaired = unpairedToolCalls(view.messagesAfterCheckpoint());
+        Map<String, Approval.Decision> decisions = checkpoint == null ? Map.of() : checkpoint.approvalDecisions();
+
+        if (view.terminatedAfterAssistant()) {
+            skipUnpaired(unpaired, "Skipped after terminating tool result.");
+            return completeTerminal(checkpoint);
+        }
+        if (hasTerminatingDenial(unpaired, decisions)) {
+            for (Content.ToolCall call : unpaired) {
+                Approval.Decision decision = decisions.get(call.id());
+                String reason = decision instanceof Approval.Decision.Denied denied
+                        ? denied.reason()
+                        : "Skipped after terminating denial.";
+                history.append(Message.toolResult(call.id(), call.name(), reason, true));
+            }
+            return completeTerminal(checkpoint);
+        }
+        if (unpaired.isEmpty() && lastMessageIsFinalAssistant(view.messagesAfterCheckpoint())) {
+            return completeTerminal(checkpoint);
+        }
+        SessionCheckpoint active = checkpoint;
+        if (active == null) {
+            active = new SessionCheckpoint(
+                    UUID.randomUUID().toString(),
+                    SessionCheckpoint.Phase.CLAIMED,
+                    recoveredTurn(view.messagesAfterCheckpoint()),
+                    view.recoveredHandoffs(),
+                    Map.of(),
+                    Map.of(),
+                    Map.of());
+            if (!history.appendCheckpoint(view.leafId(), active)) {
+                throw new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf");
+            }
+        }
+        return stream(List.of()).resumeFrom(active);
+    }
+
+    private void ensureCheckpointSupport() {
+        if (!history.supportsCheckpoint()) {
+            throw new JiException(
+                    JiException.Code.INVALID_CONFIG, "This session's History does not support durable checkpoints");
+        }
+    }
+
+    private static PendingExecution pending(
+            PendingPhase phase,
+            SessionCheckpoint checkpoint,
+            SessionCheckpoint.View view,
+            List<Content.ToolCall> unpaired) {
+        return new PendingExecution(
+                phase,
+                checkpoint.logicalRunId(),
+                view.leafId(),
+                checkpoint.turn(),
+                checkpoint.handoffs(),
+                checkpoint.runUsageByKey(),
+                pendingToolCalls(unpaired),
+                checkpoint.approvalDecisions());
+    }
+
+    private static List<PendingToolCall> pendingToolCalls(List<Content.ToolCall> calls) {
+        List<PendingToolCall> out = new ArrayList<>(calls.size());
+        for (Content.ToolCall call : calls) out.add(new PendingToolCall(call.id(), call.name(), call.arguments()));
+        return List.copyOf(out);
+    }
+
+    private static List<Content.ToolCall> unpairedToolCalls(List<Message> messages) {
+        Set<String> results = new HashSet<>();
+        for (Message message : messages) {
+            if (message instanceof Message.ToolResult result) results.add(result.toolCallId());
+        }
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof Message.Assistant assistant) {
+                List<Content.ToolCall> pending = new ArrayList<>();
+                for (Content.ToolCall call : assistant.toolCalls()) {
+                    if (!results.contains(call.id())) pending.add(call);
+                }
+                return List.copyOf(pending);
+            }
+        }
+        return List.of();
+    }
+
+    private static int recoveredTurn(List<Message> messages) {
+        int turn = 0;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Message message = messages.get(i);
+            if (message instanceof Message.User) break;
+            if (message instanceof Message.Assistant) turn++;
+        }
+        return turn;
+    }
+
+    private static boolean lastMessageIsFinalAssistant(List<Message> messages) {
+        if (messages.isEmpty()) return false;
+        return messages.getLast() instanceof Message.Assistant assistant
+                && assistant.toolCalls().isEmpty();
+    }
+
+    private static boolean hasTerminatingDenial(
+            List<Content.ToolCall> unpaired, Map<String, Approval.Decision> decisions) {
+        for (Content.ToolCall call : unpaired) {
+            if (decisions.get(call.id()) instanceof Approval.Decision.Denied denied && denied.terminate()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void skipUnpaired(List<Content.ToolCall> unpaired, String reason) {
+        for (Content.ToolCall call : unpaired) {
+            history.append(Message.toolResult(call.id(), call.name(), reason, true));
+        }
+    }
+
+    private boolean containsToolResult(String toolCallId) {
+        for (Message message : history.snapshot()) {
+            if (message instanceof Message.ToolResult result && toolCallId.equals(result.toolCallId())) return true;
+        }
+        return false;
+    }
+
+    private AgentStream completeTerminal(SessionCheckpoint checkpoint) {
+        SessionCheckpoint.View current = history.checkpointView();
+        SessionCheckpoint completed = checkpoint == null
+                ? new SessionCheckpoint(
+                        UUID.randomUUID().toString(),
+                        SessionCheckpoint.Phase.COMPLETED,
+                        recoveredTurn(current.messagesAfterCheckpoint()),
+                        current.recoveredHandoffs(),
+                        Map.of(),
+                        Map.of(),
+                        Map.of())
+                : checkpoint.withPhase(SessionCheckpoint.Phase.COMPLETED);
+        if (!history.appendCheckpoint(current.leafId(), completed)) {
+            throw new JiException(JiException.Code.SESSION, "Checkpoint completion rejected: stale leaf");
+        }
+        return terminalStream(completed);
+    }
+
+    private AgentStream terminalStream(SessionCheckpoint completed) {
+        return new AgentStream(() -> false, currentAgent.get().executor(), config -> terminalResponse(completed));
+    }
+
+    private AgentResponse terminalResponse(SessionCheckpoint completed) {
+        List<Message> messages = history.snapshot();
+        Message.Assistant last = null;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof Message.Assistant assistant) {
+                last = assistant;
+                break;
+            }
+        }
+        return new AgentResponse(
+                last,
+                List.of(),
+                messages,
+                completed.totalRunUsage(),
+                completed.turn(),
+                Duration.ZERO,
+                AgentResponse.Metrics.EMPTY,
+                completed.logicalRunId(),
+                completed.runUsageByKey());
     }
 
     @Override

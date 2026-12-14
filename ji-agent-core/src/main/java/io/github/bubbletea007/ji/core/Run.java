@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,8 +55,9 @@ final class Run {
             CancellationToken cancellation,
             String parentToolCallId,
             UsageSink usageSink,
-            String sourcePrefix) {
-        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null, null, "");
+            String sourcePrefix,
+            SessionCheckpoint resumeFrom) {
+        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null, null, "", null);
 
         Config {
             extraTools = extraTools == null ? List.of() : List.copyOf(extraTools);
@@ -94,7 +96,7 @@ final class Run {
     private final AtomicReference<Usage> totalUsage = new AtomicReference<>(Usage.ZERO);
     private final Map<UsageKey, AtomicReference<Usage>> usageBreakdown = new ConcurrentHashMap<>();
     private final AtomicReference<JiException> budgetExceeded = new AtomicReference<>();
-    private final String logicalRunId = UUID.randomUUID().toString();
+    private final String logicalRunId;
     private final UsageSink childUsageSink = this::recordChildUsage;
     private long firstTokenMs = -1;
     private long modelDurationMs;
@@ -109,6 +111,14 @@ final class Run {
         this.thread = Thread.currentThread();
         this.cancel = CancellationToken.linked(config.cancellation());
         this.interceptors = mergeInterceptors(agent, config);
+        SessionCheckpoint resumeFrom = config.resumeFrom();
+        this.logicalRunId = resumeFrom != null
+                ? resumeFrom.logicalRunId()
+                : UUID.randomUUID().toString();
+        if (resumeFrom != null) {
+            totalUsage.set(resumeFrom.totalRunUsage());
+            resumeFrom.runUsageByKey().forEach((key, usage) -> usageBreakdown.put(key, new AtomicReference<>(usage)));
+        }
         Consumer<Throwable> onError = err -> session.agent().reportError(err);
         this.runContext.set(ERROR_HANDLER_KEY, onError);
         this.runContext.set(USAGE_SINK_KEY, childUsageSink);
@@ -250,10 +260,21 @@ final class Run {
             boolean steeringAlreadyPolled = skipInitialSteeringPoll;
             Message.Assistant last = null;
             TurnOutcome lastOutcome = null;
-            int turn = 0;
-            int handoffs = 0;
+            SessionCheckpoint resumeFrom = config.resumeFrom();
+            int turn = resumeFrom != null ? resumeFrom.turn() : 0;
+            int handoffs = resumeFrom != null ? resumeFrom.handoffs() : 0;
+            boolean resumeConsumed = false;
 
             while (true) {
+                if (resumeFrom != null && !resumeConsumed) {
+                    resumeConsumed = true;
+                    ResumeOutcome resumed = resumePendingTools(resumeFrom, turn);
+                    handoffs += resumed.handoffsDelta();
+                    if (resumed.terminated()) {
+                        last = lastAssistant(history);
+                        break;
+                    }
+                }
                 checkGuards(turn);
                 int currentTurn = ++turn;
 
@@ -314,22 +335,7 @@ final class Run {
                                 JiException.Code.BUDGET_EXCEEDED,
                                 "Exceeded maxHandoffs (" + maxHandoffs + ") at tool " + tracker.handoff.toolName());
                     }
-                    Agent from = this.agent;
-                    Agent to = tracker.handoff.target();
-                    this.agent = to;
-                    this.interceptors = mergeInterceptors(to, config);
-                    this.runPromptBase = null;
-                    this.runPromptOverride = null;
-                    session.history()
-                            .recordHandoff(
-                                    tracker.handoff.agentKey(),
-                                    tracker.handoff.toolName(),
-                                    tracker.handoff.reason(),
-                                    handoffs);
-                    session.switchAgent(to, tracker.handoff.agentKey(), tracker.handoff.inputFilter());
-                    this.history = new ArrayList<>(session.visibleHistory());
-                    emit.accept(new AgentEvent.Handoff(
-                            from, to, tracker.handoff.toolName(), tracker.handoff.reason(), handoffs));
+                    applyHandoff(tracker.handoff, handoffs);
                     pending.addAll(outcome.followUpMessages());
                     continue;
                 }
@@ -364,6 +370,14 @@ final class Run {
                         steeringAlreadyPolled = true;
                     }
                 }
+            }
+
+            if (config.resumeFrom() != null) {
+                SessionCheckpoint.View view = session.history().checkpointView();
+                SessionCheckpoint completed = config.resumeFrom()
+                        .withPhase(SessionCheckpoint.Phase.COMPLETED)
+                        .withProgress(turn, handoffs, snapshotBreakdown());
+                session.history().appendCheckpoint(view.leafId(), completed);
             }
 
             return new AgentResponse(
@@ -435,32 +449,12 @@ final class Run {
                                         session.signals(),
                                         runContext,
                                         emit,
-                                        agent.executor())
+                                        agent.executor(),
+                                        config.resumeFrom() == null
+                                                ? Map.of()
+                                                : config.resumeFrom().approvalDecisions())
                                 .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
-                                    Message.ToolResult msg = entry.msg();
-                                    toolCalls++;
-                                    if (msg.isError()) toolErrors++;
-                                    turnToolResults.add(msg);
-                                    ToolResult result = entry.result();
-                                    if (result != null
-                                            && result.terminating()
-                                            && !result.isError()
-                                            && !(result.details() instanceof Handoff.Transfer)) {
-                                        session.history().recordTermination(msg.toolCallId());
-                                    }
-                                    commitOne(msg, true);
-                                    if (entry.usage() != null && entry.usage().totalTokens() > 0) {
-                                        String provider = null;
-                                        String modelId = null;
-                                        if (entry.result().details() instanceof AgentResponse sub
-                                                && sub.finalMessage() != null) {
-                                            provider = sub.finalMessage().provider();
-                                            modelId = sub.finalMessage().model();
-                                        }
-                                        String source = "tool:" + msg.toolName();
-                                        session.history().appendUsage(source, provider, modelId, entry.usage());
-                                        recordUsage(source, provider, modelId, entry.usage());
-                                    }
+                                    recordToolEntry(entry.msg(), entry.result(), entry.usage(), turnToolResults);
                                 });
                     } finally {
                         toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
@@ -567,6 +561,107 @@ final class Run {
         if (compaction == null || compaction.details() == null) return "";
         Object value = compaction.details().get(key);
         return value instanceof String s ? s : "";
+    }
+
+    private record ResumeOutcome(boolean terminated, int handoffsDelta) {}
+
+    private ResumeOutcome resumePendingTools(SessionCheckpoint resumeFrom, int currentTurn) {
+        List<Content.ToolCall> unpaired = unpairedToolCalls(history);
+        if (unpaired.isEmpty()) return new ResumeOutcome(false, 0);
+        Map<String, AgentTool<?>> declared = new LinkedHashMap<>();
+        Map<String, AgentTool<?>> callable = new LinkedHashMap<>();
+        resolveTools(session.state(), declared, callable);
+        List<Message.ToolResult> results = new ArrayList<>();
+        ToolBatch.Batch batch = new ToolBatch(
+                        interceptors,
+                        session.id(),
+                        currentTurn,
+                        declared,
+                        callable,
+                        cancel,
+                        session.signals(),
+                        runContext,
+                        emit,
+                        agent.executor(),
+                        resumeFrom.approvalDecisions())
+                .run(
+                        agent.toolExecutionMode(),
+                        unpaired,
+                        config.parentToolCallId(),
+                        entry -> recordToolEntry(entry.msg(), entry.result(), entry.usage(), results));
+        if (batch.terminalError() != null) throw batch.terminalError();
+        int delta = 0;
+        if (batch.handoff() != null) {
+            int next = resumeFrom.handoffs() + 1;
+            if (next > agent.maxHandoffs()) {
+                throw new JiException(
+                        JiException.Code.BUDGET_EXCEEDED,
+                        "Exceeded maxHandoffs (" + agent.maxHandoffs() + ") at tool "
+                                + batch.handoff().toolName());
+            }
+            applyHandoff(batch.handoff(), next);
+            delta = 1;
+        }
+        return new ResumeOutcome(batch.terminated(), delta);
+    }
+
+    private void applyHandoff(Handoff.Transfer transfer, int count) {
+        Agent from = this.agent;
+        Agent to = transfer.target();
+        this.agent = to;
+        this.interceptors = mergeInterceptors(to, config);
+        this.runPromptBase = null;
+        this.runPromptOverride = null;
+        session.history().recordHandoff(transfer.agentKey(), transfer.toolName(), transfer.reason(), count);
+        session.switchAgent(to, transfer.agentKey(), transfer.inputFilter());
+        this.history = new ArrayList<>(session.visibleHistory());
+        emit.accept(new AgentEvent.Handoff(from, to, transfer.toolName(), transfer.reason(), count));
+    }
+
+    private void recordToolEntry(Message.ToolResult msg, ToolResult result, Usage usage, List<Message.ToolResult> out) {
+        toolCalls++;
+        if (msg.isError()) toolErrors++;
+        out.add(msg);
+        ToolResult effective = result == null ? ToolResult.text("") : result;
+        if (effective.terminating() && !effective.isError() && !(effective.details() instanceof Handoff.Transfer)) {
+            session.history().recordTermination(msg.toolCallId());
+        }
+        commitOne(msg, true);
+        if (usage != null && usage.totalTokens() > 0) {
+            String provider = null;
+            String modelId = null;
+            if (effective.details() instanceof AgentResponse sub && sub.finalMessage() != null) {
+                provider = sub.finalMessage().provider();
+                modelId = sub.finalMessage().model();
+            }
+            String source = "tool:" + msg.toolName();
+            session.history().appendUsage(source, provider, modelId, usage);
+            recordUsage(source, provider, modelId, usage);
+        }
+    }
+
+    private static List<Content.ToolCall> unpairedToolCalls(List<Message> messages) {
+        Set<String> results = new HashSet<>();
+        for (Message message : messages) {
+            if (message instanceof Message.ToolResult result) results.add(result.toolCallId());
+        }
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof Message.Assistant assistant) {
+                List<Content.ToolCall> pending = new ArrayList<>();
+                for (Content.ToolCall call : assistant.toolCalls()) {
+                    if (!results.contains(call.id())) pending.add(call);
+                }
+                return List.copyOf(pending);
+            }
+        }
+        return List.of();
+    }
+
+    private static Message.Assistant lastAssistant(List<Message> messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof Message.Assistant assistant) return assistant;
+        }
+        return null;
     }
 
     private void commitSkippedToolCalls(List<Content.ToolCall> calls, List<Message.ToolResult> out) {

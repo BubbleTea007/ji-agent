@@ -8,6 +8,7 @@ import java.util.Objects;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
 
 /**
@@ -18,6 +19,7 @@ import io.github.bubbletea007.ji.core.SessionState;
  */
 public sealed interface SessionEntry
         permits SessionEntry.Message,
+                SessionEntry.Checkpoint,
                 SessionEntry.Compaction,
                 SessionEntry.BranchSummary,
                 SessionEntry.ContextEdit,
@@ -48,6 +50,16 @@ public sealed interface SessionEntry
         public Message {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(message, "message");
+            timestamp = timestamp == null ? Instant.now() : timestamp;
+        }
+    }
+
+    /** Durable suspend/resume checkpoint; composes the core value object without field duplication. */
+    record Checkpoint(String id, String parentId, Instant timestamp, SessionCheckpoint checkpoint)
+            implements SessionEntry {
+        public Checkpoint {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(checkpoint, "checkpoint");
             timestamp = timestamp == null ? Instant.now() : timestamp;
         }
     }

@@ -36,7 +36,12 @@ record ToolBatch(
         SignalBus bus,
         RunContext runContext,
         Consumer<AgentEvent> emit,
-        Executor executor) {
+        Executor executor,
+        Map<String, Approval.Decision> resumedDecisions) {
+
+    ToolBatch {
+        resumedDecisions = resumedDecisions == null ? Map.of() : Map.copyOf(resumedDecisions);
+    }
 
     private static final int MAX_NESTING_DEPTH = 16;
 
@@ -232,6 +237,10 @@ record ToolBatch(
             int depth) {
         if (cancel.isCancelled()) return skippedEntry(call, "Skipped due to cancellation.", 0, null);
         long t0 = System.nanoTime();
+        Approval.Decision resumed = resumedDecisions.get(call.id());
+        if (resumed instanceof Approval.Decision.Denied denied) {
+            return entryOf(call, ToolResult.error(denied.reason()).withTerminating(denied.terminate()), Usage.ZERO, t0);
+        }
         AtomicReference<Usage> nestedUsage = new AtomicReference<>(Usage.ZERO);
         try {
             AgentTool<I> tool = (AgentTool<I>) scope.get(call.name());
@@ -239,9 +248,14 @@ record ToolBatch(
                 return entryOf(call, ToolResult.error(unknownToolMessage(call.name(), scope)), Usage.ZERO, t0);
             }
             cancel.throwIfCancelled();
+            Map<String, Object> requestArguments = call.arguments();
+            if (resumed instanceof Approval.Decision.Approved approved && approved.modifiedArguments() != null) {
+                requestArguments = approved.modifiedArguments();
+            }
             Map<String, Object> validated =
-                    tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(call.arguments()));
-            ToolCall initial = new ToolCall(sessionId, turn, parentId, call, tool, validated, cancel, runContext);
+                    tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(requestArguments));
+            ToolCall initial =
+                    new ToolCall(sessionId, turn, parentId, call, tool, validated, cancel, runContext, resumed);
             ToolResult res = Chain.execute(
                     interceptors,
                     AgentInterceptor::interceptTool,

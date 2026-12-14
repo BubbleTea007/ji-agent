@@ -2,9 +2,11 @@ package io.github.bubbletea007.ji.session;
 
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -13,7 +15,11 @@ import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
+import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.Approval;
+import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
+import io.github.bubbletea007.ji.core.UsageKey;
 
 /**
  * Package-private, zero-reflection, zero-Jackson-annotation JSON codec for {@link SessionHeader}
@@ -50,6 +56,7 @@ final class SessionCodec {
         Map<String, Object> m = new LinkedHashMap<>();
         String type = switch (entry) {
             case SessionEntry.Message ignored -> "message";
+            case SessionEntry.Checkpoint ignored -> "checkpoint";
             case SessionEntry.Compaction ignored -> "compaction";
             case SessionEntry.BranchSummary ignored -> "branch_summary";
             case SessionEntry.ContextEdit ignored -> "context_edit";
@@ -67,6 +74,7 @@ final class SessionCodec {
         m.put("timestamp", entry.timestamp().toString());
         switch (entry) {
             case SessionEntry.Message e -> m.put("message", JsonCodec.encodeMessage(e.message()));
+            case SessionEntry.Checkpoint e -> m.put("checkpoint", encodeSessionCheckpoint(e.checkpoint()));
             case SessionEntry.Compaction e -> {
                 m.put("summary", e.summary());
                 putNonNull(m, "firstKeptEntryId", e.firstKeptEntryId());
@@ -136,6 +144,8 @@ final class SessionCodec {
                     }
                     yield new SessionEntry.Message(id, parentId, ts, JsonCodec.decodeMessage(rawMsg));
                 }
+                case "checkpoint" ->
+                    new SessionEntry.Checkpoint(id, parentId, ts, decodeSessionCheckpoint(m.get("checkpoint")));
                 case "compaction" ->
                     new SessionEntry.Compaction(
                             id,
@@ -214,6 +224,97 @@ final class SessionCodec {
         } catch (RuntimeException e) {
             throw new JiException(JiException.Code.INVALID_JSON, "Invalid SessionEntry: " + e.getMessage(), e);
         }
+    }
+
+    private static Map<String, Object> encodeSessionCheckpoint(SessionCheckpoint checkpoint) {
+        List<Map<String, Object>> usageLines = new ArrayList<>();
+        checkpoint
+                .runUsageByKey()
+                .forEach((key, usage) -> usageLines.add(JsonCodec.obj(
+                        "source", key.source(),
+                        "provider", key.provider(),
+                        "modelId", key.modelId(),
+                        "usage", JsonCodec.encodeUsage(usage))));
+        Map<String, Object> decisions = new LinkedHashMap<>();
+        checkpoint
+                .approvalDecisions()
+                .forEach((id, decision) -> decisions.put(
+                        id,
+                        switch (decision) {
+                            case Approval.Decision.Approved approved ->
+                                JsonCodec.obj("kind", "approved", "modifiedArguments", approved.modifiedArguments());
+                            case Approval.Decision.Denied denied ->
+                                JsonCodec.obj(
+                                        "kind", "denied", "reason", denied.reason(), "terminate", denied.terminate());
+                        }));
+        return JsonCodec.obj(
+                "logicalRunId", checkpoint.logicalRunId(),
+                "phase", checkpoint.phase().name(),
+                "turn", checkpoint.turn(),
+                "handoffs", checkpoint.handoffs(),
+                "runUsageByKey", usageLines,
+                "approvalDecisions", decisions,
+                "metadata", checkpoint.metadata());
+    }
+
+    private static SessionCheckpoint decodeSessionCheckpoint(Object raw) {
+        Map<String, Object> m = asMap(raw);
+        if (m == null) {
+            throw new JiException(JiException.Code.INVALID_JSON, "Missing required object: checkpoint");
+        }
+        String phase = str(m.get("phase"));
+        SessionCheckpoint.Phase parsedPhase;
+        try {
+            parsedPhase = phase == null
+                    ? SessionCheckpoint.Phase.SUSPENDED
+                    : SessionCheckpoint.Phase.valueOf(phase.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new JiException(JiException.Code.INVALID_JSON, "Unknown checkpoint phase: " + phase, e);
+        }
+        Map<UsageKey, Usage> usage = new LinkedHashMap<>();
+        if (m.get("runUsageByKey") instanceof List<?> lines) {
+            for (Object line : lines) {
+                Map<String, Object> entry = asMap(line);
+                if (entry == null) continue;
+                Usage value = JsonCodec.decodeUsage(entry.get("usage"));
+                if (value == null) continue;
+                usage.put(
+                        new UsageKey(str(entry.get("source")), str(entry.get("provider")), str(entry.get("modelId"))),
+                        value);
+            }
+        }
+        Map<String, Approval.Decision> decisions = new LinkedHashMap<>();
+        Map<String, Object> rawDecisions = asMap(m.get("approvalDecisions"));
+        if (rawDecisions != null) {
+            rawDecisions.forEach((id, value) -> {
+                Map<String, Object> entry = asMap(value);
+                if (entry == null) return;
+                String kind = str(entry.get("kind"));
+                if ("approved".equals(kind)) {
+                    decisions.put(id, new Approval.Decision.Approved(asMap(entry.get("modifiedArguments"))));
+                } else if ("denied".equals(kind)) {
+                    decisions.put(
+                            id,
+                            new Approval.Decision.Denied(
+                                    str(entry.get("reason")), Boolean.TRUE.equals(entry.get("terminate"))));
+                }
+            });
+        }
+        Map<String, String> metadata = new LinkedHashMap<>();
+        Map<String, Object> rawMetadata = asMap(m.get("metadata"));
+        if (rawMetadata != null) {
+            rawMetadata.forEach((key, value) -> {
+                if (value != null) metadata.put(key, String.valueOf(value));
+            });
+        }
+        return new SessionCheckpoint(
+                str(m.get("logicalRunId")),
+                parsedPhase,
+                m.get("turn") instanceof Number n ? n.intValue() : 0,
+                m.get("handoffs") instanceof Number n ? n.intValue() : 0,
+                usage,
+                decisions,
+                metadata);
     }
 
     private static Map<String, Object> encodeSnapshot(SessionState.Snapshot s) {

@@ -605,10 +605,11 @@ public interface AgentInterceptor {
         private final Map<String, Object> arguments;
         private final CancellationToken cancellation;
         private final RunContext context;
+        private final Approval.Decision resumedDecision;
 
         /** Convenience factory for interceptor unit tests and synthetic tool calls. */
         public static ToolCall of(String sessionId, int turn, Content.ToolCall toolCall) {
-            return new ToolCall(sessionId, turn, null, toolCall, null, Map.of(), null, new RunContext());
+            return new ToolCall(sessionId, turn, null, toolCall, null, Map.of(), null, new RunContext(), null);
         }
 
         ToolCall(
@@ -620,6 +621,19 @@ public interface AgentInterceptor {
                 Map<String, Object> arguments,
                 CancellationToken cancellation,
                 RunContext context) {
+            this(sessionId, turn, parentToolCallId, toolCall, tool, arguments, cancellation, context, null);
+        }
+
+        ToolCall(
+                String sessionId,
+                int turn,
+                String parentToolCallId,
+                Content.ToolCall toolCall,
+                AgentTool<?> tool,
+                Map<String, Object> arguments,
+                CancellationToken cancellation,
+                RunContext context,
+                Approval.Decision resumedDecision) {
             this.sessionId = sessionId;
             this.turn = turn;
             this.parentToolCallId = parentToolCallId;
@@ -628,6 +642,7 @@ public interface AgentInterceptor {
             this.arguments = JsonCodec.immutableMap(arguments);
             this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
             this.context = context == null ? new RunContext() : context;
+            this.resumedDecision = resumedDecision;
         }
 
         public String sessionId() {
@@ -662,8 +677,13 @@ public interface AgentInterceptor {
             return context;
         }
 
+        Approval.Decision resumedDecision() {
+            return resumedDecision;
+        }
+
         public ToolCall withArguments(Map<String, Object> updated) {
-            return new ToolCall(sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation, context);
+            return new ToolCall(
+                    sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation, context, resumedDecision);
         }
 
         @Override

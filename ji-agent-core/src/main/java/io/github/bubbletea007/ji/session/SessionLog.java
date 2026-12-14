@@ -6,11 +6,13 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import io.github.bubbletea007.ji.ai.Chain;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.Compaction;
+import io.github.bubbletea007.ji.core.SessionCheckpoint;
 import io.github.bubbletea007.ji.core.SessionState;
 
 /**
@@ -258,6 +260,109 @@ final class SessionLog implements AgentSession.History {
         if (toolCallId == null || toolCallId.isBlank()) return;
         appendEntry((id, parent, ts) ->
                 new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", toolCallId)));
+    }
+
+    @Override
+    public SessionCheckpoint.View checkpointView() {
+        lock.lock();
+        try {
+            List<SessionEntry> branch = tree.branch(null);
+            SessionEntry.Checkpoint latest = null;
+            int latestIndex = -1;
+            for (int i = 0; i < branch.size(); i++) {
+                if (branch.get(i) instanceof SessionEntry.Checkpoint checkpoint) {
+                    latest = checkpoint;
+                    latestIndex = i;
+                }
+            }
+            List<SessionTree.Projected> projected = tree.projectWithIds();
+            List<Message> messagesAfter = new ArrayList<>();
+            if (latestIndex < 0) {
+                for (SessionTree.Projected p : projected) messagesAfter.add(p.message());
+            } else {
+                Set<String> afterIds = new HashSet<>();
+                for (int i = latestIndex + 1; i < branch.size(); i++)
+                    afterIds.add(branch.get(i).id());
+                for (SessionTree.Projected p : projected) {
+                    if (afterIds.contains(p.entryId())) messagesAfter.add(p.message());
+                }
+            }
+            SessionCheckpoint payload = latest == null ? null : latest.checkpoint();
+            int handoffs = payload != null && payload.phase() != SessionCheckpoint.Phase.COMPLETED
+                    ? payload.handoffs()
+                    : recoveredHandoffs(branch);
+            boolean pendingHandoff = !branch.isEmpty()
+                    && branch.getLast() instanceof SessionEntry.Custom custom
+                    && "ji.handoff".equals(custom.customType());
+            return new SessionCheckpoint.View(
+                    tree.leafId(), payload, messagesAfter, handoffs, terminatedAfterAssistant(branch), pendingHandoff);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        lock.lock();
+        try {
+            if (!store.supportsConditionalAppend()) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append");
+            }
+            SessionEntry.Checkpoint entry =
+                    new SessionEntry.Checkpoint(tree.newEntryId(), expectedLeafId, Instant.now(), checkpoint);
+            boolean appended;
+            try {
+                appended = store.appendIfLeaf(sessionId, expectedLeafId, List.of(entry));
+            } catch (UnsupportedOperationException e) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
+            }
+            if (appended) tree.put(entry);
+            return appended;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static int recoveredHandoffs(List<SessionEntry> branch) {
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.Message message && message.message() instanceof Message.User) return 0;
+            if (entry instanceof SessionEntry.Checkpoint checkpoint
+                    && checkpoint.checkpoint().phase() == SessionCheckpoint.Phase.COMPLETED) {
+                return 0;
+            }
+            if (entry instanceof SessionEntry.Custom custom && "ji.handoff".equals(custom.customType())) {
+                Object count = custom.data().get("count");
+                return count instanceof Number n ? n.intValue() : 0;
+            }
+        }
+        return 0;
+    }
+
+    private static boolean terminatedAfterAssistant(List<SessionEntry> branch) {
+        boolean seenAssistant = false;
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.Message message && message.message() instanceof Message.Assistant) {
+                seenAssistant = true;
+                break;
+            }
+        }
+        if (!seenAssistant) return false;
+        for (int i = branch.size() - 1; i >= 0; i--) {
+            SessionEntry entry = branch.get(i);
+            if (entry instanceof SessionEntry.Message message && message.message() instanceof Message.Assistant) {
+                return false;
+            }
+            if (entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType())) {
+                return true;
+            }
+            if (entry instanceof SessionEntry.Checkpoint) return false;
+        }
+        return false;
     }
 
     @Override
