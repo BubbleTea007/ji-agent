@@ -4,7 +4,7 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
 
 ### Added
 - **Pluggable command execution for P3 of the 0.4.x RFC**: `CommandRunner` + `SandboxPolicy` + `CommandRunner.Capabilities`. `StandardTools.bash` now delegates to a runner; the default `CommandRunner.host()` preserves the historical current-user process behaviour. A policy that requires network or filesystem isolation fails closed when the runner cannot enforce it.

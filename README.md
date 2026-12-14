@@ -60,7 +60,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.3.0</version>
+      <version>0.4.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

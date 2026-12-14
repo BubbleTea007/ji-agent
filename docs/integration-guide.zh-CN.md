@@ -55,7 +55,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.3.0</version>
+      <version>0.4.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -792,7 +792,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 5. **配置硬预算护栏**：在 `Agent.builder()` 或 `application.yml` 的 `ji.agent.*` 中显式设定 `maxTurns`、`runTimeout`、`maxTotalTokens` 与 `maxHandoffs`，确保异常死循环或恶意输入按预期以 `JiException.Code.BUDGET_EXCEEDED` 或 `TIMEOUT` 终止。
 6. **凭据与日志脱敏**：在自定义 `HttpInterceptor` 或 `AgentEvent.Listener` 中切勿打印原始 API Key 或租户鉴权头；租户链路追踪头建议通过 `HttpInterceptor` 或模型级静态 `headers` 透传。
 
-### 11.3 已知边界与限制（0.3.0）
+### 11.3 已知边界与限制（0.4.0）
 
 * **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。
 * **MCP 能力范围**：`McpPlugin` 目前聚焦于 MCP **Tools**（`listTools`/`callTool`、annotations、分页及无状态 `2026-07-28` 回退），暂未集成 MCP resources、prompts、roots、sampling、elicitation。

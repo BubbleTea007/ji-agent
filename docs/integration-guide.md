@@ -55,7 +55,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.3.0</version>
+      <version>0.4.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -792,7 +792,7 @@ For raw HTTP transport metrics (status codes, retry counts, provider `request-id
 5. **Enforce hard budgets**: configure `maxTurns`, `runTimeout`, `maxTotalTokens`, and `maxHandoffs` on `Agent.builder()` (or `ji.agent.*` in `application.yml`) so runaway loops or adversarial prompts terminate predictably with `JiException.Code.BUDGET_EXCEEDED` or `TIMEOUT`.
 6. **Protect secrets and headers**: never log raw API keys or tenant auth tokens in `HttpInterceptor` or `AgentEvent.Listener`; pass per-request tenant correlation headers cleanly via `HttpInterceptor` or per-model static `headers`.
 
-### 11.3 Known Limitations (0.3.0)
+### 11.3 Known Limitations (0.4.0)
 
 * **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput.
 * **MCP scope**: `McpPlugin` exposes MCP **tools** (`listTools`/`callTool`, annotations, pagination, stateless `2026-07-28` fallback). MCP resources, prompts, roots, sampling, and elicitation are not currently integrated.

@@ -34,6 +34,21 @@ public record AgentResponse(
     }
 
     /**
+     * Backward-compatible constructor for the 0.3.x seven-component shape. New fields default to
+     * no logical run id, an empty usage breakdown, and {@code suspended=false}.
+     */
+    public AgentResponse(
+            Message.Assistant finalMessage,
+            List<Message> newMessages,
+            List<Message> allMessages,
+            Usage usage,
+            int turns,
+            Duration duration,
+            Metrics metrics) {
+        this(finalMessage, newMessages, allMessages, usage, turns, duration, metrics, null, Map.of(), false);
+    }
+
+    /**
      * Zero-dependency kernel execution telemetry captured across an agent run.
      */
     public record Metrics(long firstTokenMs, long modelDurationMs, long toolDurationMs, int toolCalls, int toolErrors) {

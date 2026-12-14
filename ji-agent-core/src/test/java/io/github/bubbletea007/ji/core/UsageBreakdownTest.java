@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.core;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -87,6 +88,16 @@ class UsageBreakdownTest {
                         JiException.class,
                         error -> assertThat(error.is(JiException.Code.BUDGET_EXCEEDED))
                                 .isTrue());
+    }
+
+    @Test
+    void sevenArgumentConstructorRemainsSourceCompatible() {
+        AgentResponse response = new AgentResponse(
+                null, List.of(), List.of(), Usage.ZERO, 0, Duration.ZERO, AgentResponse.Metrics.EMPTY);
+
+        assertThat(response.logicalRunId()).isNull();
+        assertThat(response.usageBreakdown()).isEmpty();
+        assertThat(response.isSuspended()).isFalse();
     }
 
     private static Message.Assistant handoffCall(long input, long output) {
