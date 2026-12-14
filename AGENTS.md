@@ -51,7 +51,8 @@
 3. **职责边界清晰的内部拆分**：
    - `Run`（回合编排）与 `ToolBatch`（工具并发/审批/安全调度）分离；
    - `CassetteIo`（文件编解码）与 `VcrEngine`（回放状态机）分离；
-   - `SessionEntry`（11 个强类型变体）、`SessionLog`（锁边界）、`SessionManager.History`、`AgentRunner` 各自职责独立，不为了“减少文件/行数”强行揉成大类。
+   - `SessionEntry`（12 个强类型变体，含 `Checkpoint`）、`SessionLog`（锁边界）、`SessionManager.History`、`AgentRunner` 各自职责独立，不为了“减少文件/行数”强行揉成大类。
+   - `SessionCheckpoint`（`ji.core` 值对象）与 `SessionEntry.Checkpoint`（`ji.session` 持久化）**组合而非字段复制**；`AgentSession` 只能通过 `History.checkpointView()/appendCheckpoint()` 访问，严禁 `ji.core` 依赖 `ji.session`。
 4. **基础设施归属不变**：
    - `ToolSearch` 与高阶 `Interceptors` 留在 `ji-agent-core`；
    - `BoundedRegex` 留在 `ji.ai`（同时被 `Schema`、`StandardTools`、`Grader` 跨三模块复用）；

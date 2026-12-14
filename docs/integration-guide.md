@@ -426,6 +426,43 @@ Approval.decide(bus, requestId, Approval.Decision.approved());
 // Or deny and immediately terminate the run: Approval.Decision.deniedAndTerminate("Operation aborted")
 ```
 
+### 6.3 Durable Suspend / Resume (`SessionCheckpoint`)
+
+For long-running approvals or external client tools, use the value-driven suspension path instead of blocking a virtual thread. `Approval.durable()` and `Interceptors.suspendOn(...)` return `ToolResult.suspended(...)` when a decision is missing; the tool call stays unpaired in the session tree and the run ends with `AgentResponse.isSuspended()`:
+
+```java
+Agent agent = Agent.builder(model)
+        .tool(workspaceTool)
+        .interceptor(Approval.durable().forTools("bash", "write").build())
+        .build();
+
+SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
+try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
+    AgentSession session = sessions.open("deploy-1");
+    AgentResponse response = session.run("Apply the migration");
+    if (response.isSuspended()) {
+        AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
+        // pending.phase() == SUSPENDED; pending.toolCalls() lists the pending tool call IDs/args
+        sessions.evictIfIdle("deploy-1"); // release the pod; the checkpoint stays durable
+
+        // Later, from any pod sharing the same SessionStore:
+        AgentSession resumed = sessions.open("deploy-1");
+        resumed.submitActions(new ResumeInput(
+                        List.of(), // externally completed ToolResults, if any
+                        Map.of(pending.toolCalls().get(0).toolCallId(),
+                                Approval.Decision.approved())))
+                .complete();
+    }
+}
+```
+
+Recovery contract:
+
+* `run()/stream()/resume()` fail fast with `JiException(SESSION)` while a checkpoint is `SUSPENDED`/`CLAIMED`, a tool call is unpaired, or a handoff marker has no `State`; use `submitActions(...)` or `recover()`.
+* `submitActions(...)` atomically appends `CLAIMED` plus any external `ToolResult`s via `SessionStore.appendIfLeaf(...)`; `recover()` handles a crash after `CLAIMED` or an orphan assistant and never accepts a `SUSPENDED` checkpoint.
+* External tools can return `ToolResult.suspended(...)` directly; the client result is supplied in `ResumeInput.toolResults()` and is not re-executed.
+* `AgentResponse.isSuspended()` plus `pendingExecution()` is the supported status surface; the underlying provider `StopReason` is not faked.
+
 ---
 
 ## 7. Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)
@@ -500,6 +537,20 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
 
 Session listener failures are fault-isolated: by default they are routed to `Agent.errorHandler()`; calling `SessionManager.Builder.onError(...)` replaces that fallback and composes multiple explicit handlers in registration order.
 
+Checkpoint-aware stores and host-driven eviction:
+
+```java
+SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
+SessionManager sessions = SessionManager.builder(agent, store)
+        .maxActiveSessions(500)   // opportunistic oldest-idle eviction on open/fork
+        .build();
+
+sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // host-scheduled; no background thread
+```
+
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` and `supportsConditionalAppend()` provide the atomic claim primitive used by durable resume; `leaseSupported()` reports whether the store can fence across hosts (`JsonlSessionStore` returns `false`).
+* `SessionEvent.Evicted` (not `Closed`) is emitted for idle eviction; `SessionManager.Builder.onError(...)` still covers listener failures.
+
 ### 7.3 Automatic & Manual Compaction (`Compactor`)
 
 `Compactor` implements `AgentInterceptor` with CJK/non-ASCII-aware token estimation, explicit `TOOL_ERROR` preservation in summary prompts, `ThinkingLevel.OFF` by default on summarizer calls (overridable via `withSummarizerOptions`), and two automatic triggers:
@@ -545,9 +596,21 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 }
 ```
 
+For untrusted or multi-tenant workloads, replace the default host runner (not an OS sandbox) with a real isolation backend:
+
+```java
+Workspace ws = Workspace.allTools(Path.of("./repo"))
+        .withCommandRunner(new MyContainerRunner())     // implements CommandRunner
+        .withSandboxPolicy(SandboxPolicy.host(Path.of("./repo"))
+                .withNetwork(SandboxPolicy.NetworkAccess.DENY)
+                .withWritableRoots(List.of(Path.of("./repo"))));
+```
+
+`CommandRunner.capabilities()` must truthfully declare filesystem/network/environment/resource support; `SandboxPolicy.validate(...)` fails closed before `bash` runs when a required dimension is not enforceable. `Workspace.resolve(...)` inherits both the runner and the policy. See `docs/security-model.md` for the threat model.
+
 `StandardTools` summary:
 * **`READ_ONLY`** (default): path-confined `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
-* **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` (`/bin/sh -c` execution with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, exempt specific names via `Workspace.withBashEnvAllowlist(...)`, restore full inheritance only via `withInheritFullBashEnv(true)` — **not OS-sandboxed**; pair with `Approval` or OS/container isolation when running untrusted commands).
+* **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` delegated to the configured `CommandRunner` (default: `/bin/sh -c` with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, exempt specific names via `Workspace.withBashEnvAllowlist(...)`, restore full inheritance only via `withInheritFullBashEnv(true)` — **the default host runner is not OS-sandboxed**; pair with `Approval` or an isolated `CommandRunner` + `SandboxPolicy` when running untrusted commands).
 
 ### 8.2 MCP Bridge (`McpPlugin`)
 
@@ -794,10 +857,12 @@ For raw HTTP transport metrics (status codes, retry counts, provider `request-id
 
 ### 11.3 Known Limitations (0.4.0)
 
-* **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput.
+* **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput. `leaseSupported()` is `false` (single-writer host); `appendIfLeaf(...)` provides local conditional append but not cross-host fencing.
 * **MCP scope**: `McpPlugin` exposes MCP **tools** (`listTools`/`callTool`, annotations, pagination, stateless `2026-07-28` fallback). MCP resources, prompts, roots, sampling, and elicitation are not currently integrated.
 * **ACP scope**: `AcpServer` implements ACP v1 core session/prompt/permission/config/plan/diff/fs flows, but `session/list` returns the full filtered list without cursor pagination and does not invoke client-side terminal APIs.
 * **`@Tool` discovery**: Only `public` methods are scanned (including public interface/superclass methods behind JDK/CGLIB proxies), and classes with parameterized `@Tool` methods must be compiled with `-parameters`. For reflection-free registration, use `AgentTool.of(name, desc, Schema, decoder, handler)` or `AgentTool.ofMap(...)`.
 * **`Schema` local validation**: Enforces the strict-first LLM subset (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `anyOf`, `pattern`, `minimum`/`maximum`). Draft 2020-12 keywords such as `oneOf`, `allOf`, `$ref`, `minLength`, and `format` are preserved in `Schema#toMap()` when passed via `Schema.fromMap(...)` (causing `strictCompatible()` to return `false`), but are not locally validated.
 * **`AgentSession` lifecycle**: `Agent` is immutable and thread-safe for singleton sharing; an `AgentSession` is designed for single-owner conversational use, and `AgentSession#close()` performs a graceful blocking abort-and-wait (`awaitDone()`) until an in-flight run exits (tools should honor `ctx.cancellation()`).
+* **Durable resume scope**: only top-level tool calls participate in the checkpoint state machine; a nested `ctx.callTool(...)` that returns `ToolResult.suspended(...)` fails closed as `ToolResult.error`. `AgentResponse` gained `logicalRunId` / `usageBreakdown` / `suspended`; see the 0.4.0 migration notes in `CHANGELOG.md`.
+* **Session eviction**: `evictIdleOlderThan(...)` and `maxActiveSessions(...)` are pull-based; ji-agent starts no background scheduler, and a cap may be transiently exceeded while every active session is running.
 * **Spring Boot starter**: Does not ship GraalVM native/AOT hints or built-in Micrometer/Observation auto-configuration (use the `AgentInterceptor` bridge pattern in Section 11.1).

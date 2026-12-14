@@ -425,6 +425,43 @@ Approval.decide(bus, requestId, Approval.Decision.approved());
 // 或拒绝并立即终止本轮 Run：Approval.Decision.deniedAndTerminate("高危操作已中止")
 ```
 
+### 6.3 持久化挂起/恢复（`SessionCheckpoint`）
+
+长时间审批或外部客户端工具不要阻塞虚拟线程：`Approval.durable()` / `Interceptors.suspendOn(...)` 在缺解决策时返回 `ToolResult.suspended(...)`，该 toolCall 保持未配对，本轮以 `AgentResponse.isSuspended()` 结束：
+
+```java
+Agent agent = Agent.builder(model)
+        .tool(workspaceTool)
+        .interceptor(Approval.durable().forTools("bash", "write").build())
+        .build();
+
+SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
+try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
+    AgentSession session = sessions.open("deploy-1");
+    AgentResponse response = session.run("Apply the migration");
+    if (response.isSuspended()) {
+        AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
+        // pending.phase() == SUSPENDED；pending.toolCalls() 给出待决策的 toolCallId/参数
+        sessions.evictIfIdle("deploy-1"); // 释放 Pod，checkpoint 已持久化
+
+        // 之后在任意共享同一 SessionStore 的 Pod 上：
+        AgentSession resumed = sessions.open("deploy-1");
+        resumed.submitActions(new ResumeInput(
+                        List.of(), // 外部已完成的 ToolResult（可选）
+                        Map.of(pending.toolCalls().get(0).toolCallId(),
+                                Approval.Decision.approved())))
+                .complete();
+    }
+}
+```
+
+恢复契约：
+
+* `run()/stream()/resume()` 在 checkpoint 为 `SUSPENDED`/`CLAIMED`、存在未配对 toolCall、或 handoff 未落 `State` 时抛 `JiException(SESSION)`；必须走 `submitActions(...)` 或 `recover()`。
+* `submitActions(...)` 通过 `SessionStore.appendIfLeaf(...)` 原子追加 `CLAIMED` 与外部 `ToolResult`；`recover()` 处理 `CLAIMED` 之后或孤儿 assistant 的崩溃，**绝不接受 `SUSPENDED`**。
+* 外部工具可直接返回 `ToolResult.suspended(...)`，客户端结果通过 `ResumeInput.toolResults()` 回填，不重复执行。
+* `AgentResponse.isSuspended()` + `pendingExecution()` 是唯一状态面；不伪造 provider `StopReason`。
+
 ---
 
 ## 7. 多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)
@@ -500,6 +537,20 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
 
 Session 监听器异常默认路由到 `Agent.errorHandler()`；显式调用 `SessionManager.Builder.onError(...)` 会替代该 fallback，并按注册顺序组合多个显式 handler。
 
+具备条件追加能力的 Store 与宿主驱动的淘汰：
+
+```java
+SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
+SessionManager sessions = SessionManager.builder(agent, store)
+        .maxActiveSessions(500)   // open/fork 时机会式淘汰最旧空闲会话
+        .build();
+
+sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // 宿主定时调用，内核不启动后台线程
+```
+
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` / `supportsConditionalAppend()` 提供持久化恢复所需的原子 claim；`leaseSupported()` 表示 Store 能否跨主机 fence（`JsonlSessionStore` 返回 `false`）。
+* 空闲淘汰发 `SessionEvent.Evicted`（不是 `Closed`）；`SessionManager.Builder.onError(...)` 仍负责监听器异常隔离。
+
 ### 7.3 自动与手动无损上下文压缩（`Compactor`）
 
 `Compactor` 实现了 `AgentInterceptor`，内置中文/CJK 精准 Token 估算、摘要输入标注 `TOOL_ERROR` 以保留失败现场、摘要调用默认关闭长思考（`ThinkingLevel.OFF`，可通过 `withSummarizerOptions` 覆盖），并具备双重触发机制：
@@ -545,9 +596,21 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 }
 ```
 
+不可信或多租户场景请替换默认 host runner（不是 OS 沙箱），接入真实隔离后端：
+
+```java
+Workspace ws = Workspace.allTools(Path.of("./repo"))
+        .withCommandRunner(new MyContainerRunner())     // 实现 CommandRunner
+        .withSandboxPolicy(SandboxPolicy.host(Path.of("./repo"))
+                .withNetwork(SandboxPolicy.NetworkAccess.DENY)
+                .withWritableRoots(List.of(Path.of("./repo"))));
+```
+
+`CommandRunner.capabilities()` 必须如实声明 filesystem/network/environment/resource 能力；`SandboxPolicy.validate(...)` 在要求的维度无法强制执行时，会在 `bash` 运行前 fail-closed。`Workspace.resolve(...)` 会同时继承 runner 与 policy。完整威胁模型见 `docs/security-model.md`。
+
 `StandardTools` 工具清单：
 * **只读工具（`READ_ONLY`，默认）**：路径受限的 `read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
-* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及 `bash`（`/bin/sh -c` 执行，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.withBashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**非 OS 级沙箱**，不可信场景请配合 `Approval` 或容器/OS 隔离使用）。
+* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及由配置的 `CommandRunner` 驱动的 `bash`（默认 `/bin/sh -c`，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.withBashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**默认 host runner 不是 OS 级沙箱**，不可信场景请配合 `Approval` 或隔离的 `CommandRunner` + `SandboxPolicy` 使用）。
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 
@@ -794,10 +857,12 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 
 ### 11.3 已知边界与限制（0.4.0）
 
-* **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。
+* **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。`leaseSupported()` 为 `false`（单写主机）；`appendIfLeaf(...)` 仅提供本地条件追加，不提供跨主机 fence。
 * **MCP 能力范围**：`McpPlugin` 目前聚焦于 MCP **Tools**（`listTools`/`callTool`、annotations、分页及无状态 `2026-07-28` 回退），暂未集成 MCP resources、prompts、roots、sampling、elicitation。
 * **ACP 能力范围**：`AcpServer` 支持 ACP v1 核心会话/流式/审批/配置/计划/Diff/客户端文件读写流程；`session/list` 暂不支持游标分页，且未实现服务端主动调用客户端 terminal API。
 * **`@Tool` 扫描边界**：仅扫描 `public` 方法（兼容 JDK / CGLIB 代理后的公开接口/父类方法），且带参方法需开启 `-parameters` 编译参数。如需零反射注册，请使用 `AgentTool.of(name, desc, Schema, decoder, handler)` 或 `AgentTool.ofMap(...)`。
 * **`Schema` 本地校验子集**：仅本地校验 strict-first LLM 子集（`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`anyOf`、`pattern`、`minimum`/`maximum`）。通过 `Schema.fromMap(...)` 传入的 `oneOf`/`allOf`/`$ref`/`minLength`/`format` 等完整 Draft 2020-12 关键字会原样透传（同时 `strictCompatible()` 返回 `false`），但不会在本地校验。
 * **`AgentSession` 生命周期**：`Agent` 不可变且线程安全，可全局单例共享；`AgentSession` 面向单所有权会话使用，`close()` 会优雅中止并阻塞等待在途 run 退出（自定义工具应尊重 `ctx.cancellation()`）。
+* **持久化恢复范围**：仅顶层 toolCall 参与 checkpoint 状态机；嵌套 `ctx.callTool(...)` 返回 `ToolResult.suspended(...)` 会 fail-closed 转为 `ToolResult.error`。`AgentResponse` 新增 `logicalRunId` / `usageBreakdown` / `suspended`；迁移说明见 `CHANGELOG.md` 0.4.0。
+* **会话淘汰**：`evictIdleOlderThan(...)` 与 `maxActiveSessions(...)` 均为拉式；内核不启动后台调度线程，且当所有活跃会话都在运行时，容量上限可能被短暂突破。
 * **Spring Boot Starter 范围**：不内置 GraalVM Native/AOT hints 与 Micrometer/Observation 自动装配（可按 11.1 节的 `AgentInterceptor` 桥接模板接入）。

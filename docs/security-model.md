@@ -50,6 +50,8 @@ SandboxPolicy policy = SandboxPolicy.host(workspace)
 StandardTools.all(workspace, true, false, Set.of(), runner, policy);
 ```
 
+`Workspace` 暴露同一对能力：`Workspace.allTools(path).withCommandRunner(runner).withSandboxPolicy(policy)`；`resolve(child)` 会同时继承 runner 与 policy。
+
 规则：
 
 1. **能力必须如实声明。** `capabilities()` 的四个维度（filesystem / network / environment / resource）为 `false` 表示“无法保证”，不得为了通过校验而虚报。
