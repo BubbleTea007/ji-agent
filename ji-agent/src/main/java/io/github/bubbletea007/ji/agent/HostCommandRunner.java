@@ -44,7 +44,7 @@ final class HostCommandRunner implements CommandRunner {
         ProcessBuilder builder = IS_WINDOWS
                 ? new ProcessBuilder("cmd.exe", "/c", command.commandLine())
                 : new ProcessBuilder("/bin/sh", "-c", command.commandLine());
-        builder.directory(policy.workingDirectory().toFile()).redirectErrorStream(true);
+        builder.directory(command.workingDirectory().toFile()).redirectErrorStream(true);
         if (!policy.inheritEnvironment()) {
             scrubSensitiveEnv(builder.environment(), policy.environmentAllowlist());
         }

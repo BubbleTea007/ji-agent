@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.agent;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -81,6 +82,79 @@ class CommandRunnerTest {
 
         assertThat(result.isError()).isTrue();
         assertThat(result.text()).contains("timed out after 1s").contains("partial");
+    }
+
+    @Test
+    void bashTimeoutIsCappedByTheSandboxPolicy() {
+        RecordingRunner runner = new RecordingRunner(
+                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ok", false));
+        StandardTools.WriteToolset writer =
+                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofSeconds(10)));
+
+        writer.bash("echo hi", Optional.of(300), context(null));
+        assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(10));
+
+        writer.bash("echo hi", Optional.empty(), context(null));
+        assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(10));
+
+        writer.bash("echo hi", Optional.of(3), context(null));
+        assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(3));
+    }
+
+    @Test
+    void bashTimeoutDefaultsToPolicyAboveLegacySixtySeconds() {
+        RecordingRunner runner = new RecordingRunner(
+                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ok", false));
+        StandardTools.WriteToolset writer =
+                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofSeconds(120)));
+
+        writer.bash("echo hi", Optional.empty(), context(null));
+
+        assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(120));
+    }
+
+    @Test
+    void bashTimeoutSupportsSubSecondPolicyAndFormatsMilliseconds() {
+        RecordingRunner runner = new RecordingRunner(
+                new CommandRunner.Capabilities(false, false, false, false),
+                new CommandRunner.Result(-1, "partial", true));
+        StandardTools.WriteToolset writer =
+                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofMillis(500)));
+
+        ToolResult result = writer.bash("sleep 1", Optional.empty(), context(null));
+
+        assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofMillis(500));
+        assertThat(result.text()).contains("500ms").contains("partial");
+    }
+
+    @Test
+    void bashTimeoutFormatsFractionalSeconds() {
+        RecordingRunner runner = new RecordingRunner(
+                new CommandRunner.Capabilities(false, false, false, false),
+                new CommandRunner.Result(-1, "partial", true));
+        StandardTools.WriteToolset writer =
+                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofMillis(1500)));
+
+        ToolResult result = writer.bash("sleep 2", Optional.empty(), context(null));
+
+        assertThat(result.text()).contains("1.5s").contains("partial");
+    }
+
+    @Test
+    void hostRunnerUsesCommandWorkingDirectory() throws Exception {
+        Path commandDir = Files.createDirectory(workspace.resolve("command-dir"));
+        Path policyDir = Files.createDirectory(workspace.resolve("policy-dir"));
+        String command = System.getProperty("os.name", "").toLowerCase().contains("win") ? "cd" : "pwd";
+
+        CommandRunner.Result result = CommandRunner.host()
+                .run(
+                        new CommandRunner.Command(command, commandDir),
+                        SandboxPolicy.host(policyDir),
+                        CancellationToken.none(),
+                        null);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(Path.of(result.output().trim()).toRealPath()).isEqualTo(commandDir.toRealPath());
     }
 
     private StandardTools.WriteToolset writer(CommandRunner runner, SandboxPolicy policy) {

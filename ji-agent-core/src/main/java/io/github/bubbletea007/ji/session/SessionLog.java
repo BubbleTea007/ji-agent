@@ -484,7 +484,10 @@ final class SessionLog implements AgentSession.History {
             if (entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType())) {
                 return true;
             }
-            if (entry instanceof SessionEntry.Checkpoint) return false;
+            if (entry instanceof SessionEntry.Checkpoint checkpoint
+                    && checkpoint.checkpoint().phase() == SessionCheckpoint.Phase.COMPLETED) {
+                return false;
+            }
         }
         return false;
     }

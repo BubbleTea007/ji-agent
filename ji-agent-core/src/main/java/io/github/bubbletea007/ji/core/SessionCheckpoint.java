@@ -65,6 +65,9 @@ public record SessionCheckpoint(
      * Single-lock snapshot of everything recovery needs: the current leaf, the latest checkpoint,
      * the projected messages after it, the effective handoff count, whether a tool termination
      * marker exists after the last assistant, and the pending handoff target if one is unresolved.
+     * A {@code SUSPENDED} / {@code CLAIMED} checkpoint does not close an unresolved
+     * {@code ji.terminate}; only a {@code COMPLETED} checkpoint (or a later User/Assistant turn)
+     * does.
      *
      * <p>{@code recoveredTurn} and {@code recoveredUsage} describe the <em>active logical-run
      * interval</em>:

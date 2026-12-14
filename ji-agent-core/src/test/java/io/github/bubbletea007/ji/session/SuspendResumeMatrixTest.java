@@ -1,8 +1,11 @@
 package io.github.bubbletea007.ji.session;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
 
@@ -16,6 +19,7 @@ import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.AgentSession.PendingPhase;
@@ -31,8 +35,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 0.4.x crash matrix (rows 1-9). Each test builds the exact tree a crash would leave behind and
- * asserts the recovery contract from {@code docs/v0.4-design.md}.
+ * 0.4.x crash matrix (rows 1-9 plus hardening/control-plane rows). Each test builds the exact tree
+ * a crash would leave behind and asserts the recovery contract from {@code docs/v0.4-design.md}.
  */
 class SuspendResumeMatrixTest {
     private FauxChatModel model;
@@ -395,6 +399,248 @@ class SuspendResumeMatrixTest {
         assertThat(second.turn()).isEqualTo(2);
         assertThat(second.runUsageByKey()).isEqualTo(first.runUsageByKey());
         assertThat(session.pendingExecution().orElseThrow().runUsageByKey()).isEqualTo(first.runUsageByKey());
+    }
+
+    @Test
+    void normalTerminatingRunClosesCheckpointAndAllowsNextRun() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        faux.enqueueToolCall("c1", "finish", Map.of());
+        faux.enqueueText("next");
+        Agent agent = Agent.builder(faux).tool(finishingTool()).build();
+        newSession(agent, faux);
+
+        AgentResponse first = session.run("go");
+
+        assertThat(first.isSuspended()).isFalse();
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+
+        AgentResponse second = session.run("next");
+        assertThat(second.text()).isEqualTo("next");
+    }
+
+    @Test
+    void suspendedTerminationBeforeCheckpointCompletesDirectlyOnSubmitActions() {
+        newSession();
+        user("go");
+        assistantWithCalls("read", "c1", "c2");
+        log.appendEntry((id, parent, ts) ->
+                new SessionEntry.Custom(id, parent, ts, "ji.terminate", Map.of("toolCallId", "c2")));
+        result("c2");
+        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of()));
+
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
+
+        AgentResponse response = session.submitActions(
+                        new ResumeInput(List.of(Message.toolResult("c1", "read", "ignored", false)), Map.of()))
+                .complete();
+
+        assertThat(response.isSuspended()).isFalse();
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(session.messages())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.isError()
+                        && result.text().contains("Skipped after terminating tool result."))
+                .noneMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.text().contains("ignored"));
+        assertThat(model.requests()).isEmpty();
+    }
+
+    @Test
+    void normalTerminatingRunOnNonCheckpointableStoreDoesNotLatchTermination() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        faux.enqueueToolCall("c1", "finish", Map.of());
+        faux.enqueueText("next");
+        Agent agent = Agent.builder(faux).tool(finishingTool()).build();
+        SessionStore delegate = SessionStore.inMemory();
+        SessionStore store = new SessionStore() {
+            @Override
+            public List<SessionEntry> load(String sessionId) {
+                return delegate.load(sessionId);
+            }
+
+            @Override
+            public void append(String sessionId, SessionEntry entry) {
+                delegate.append(sessionId, entry);
+            }
+
+            @Override
+            public void delete(String sessionId) {
+                delegate.delete(sessionId);
+            }
+
+            @Override
+            public Set<String> listIds() {
+                return delegate.listIds();
+            }
+        };
+        log = new SessionLog(
+                "no-conditional", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        session = agent.newSession("no-conditional", log, SessionState.fromAgent(agent));
+
+        AgentResponse first = session.run("go");
+
+        assertThat(first.isSuspended()).isFalse();
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(log.entries())
+                .noneMatch(entry ->
+                        entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType()));
+        assertThat(session.run("next").text()).isEqualTo("next");
+    }
+
+    @Test
+    void normalParallelTerminationOverridesSuspensionAndEmitsOneEndPerCall() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        faux.enqueue(new Message.Assistant(
+                List.of(Content.toolCall("c1", "suspend", Map.of()), Content.toolCall("c2", "terminate", Map.of())),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null));
+        List<AgentEvent> events = new ArrayList<>();
+        Agent agent = Agent.builder(faux)
+                .tool(suspendTool())
+                .tool(terminateTool())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .onEvent(events::add)
+                .build();
+        newSession(agent, faux);
+
+        AgentResponse response = session.run("go");
+
+        assertThat(response.isSuspended()).isFalse();
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(faux.requests()).hasSize(1);
+        List<AgentEvent.ToolExecutionEnd> ends = events.stream()
+                .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                .map(AgentEvent.ToolExecutionEnd.class::cast)
+                .toList();
+        assertThat(ends).hasSize(2);
+        Map<String, ToolResult> byId = ends.stream()
+                .collect(Collectors.toMap(end -> end.toolCall().id(), AgentEvent.ToolExecutionEnd::result));
+        assertThat(byId.get("c1").text()).contains("Skipped after terminating tool result.");
+        assertThat(byId.get("c2").text()).contains("stop");
+        assertThat(session.messages())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.isError())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c2")
+                        && result.isError());
+    }
+
+    @Test
+    void parallelTerminalErrorOverridesSuspensionAndPairsSibling() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        faux.enqueue(new Message.Assistant(
+                List.of(Content.toolCall("c1", "suspend", Map.of()), Content.toolCall("c2", "abort", Map.of())),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null));
+        Agent agent = Agent.builder(faux)
+                .tool(suspendTool())
+                .tool(abortTool())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+        newSession(agent, faux);
+
+        assertThatThrownBy(() -> session.run("go"))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(session.messages())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.isError())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c2")
+                        && result.isError());
+    }
+
+    @Test
+    void resumedParallelTerminationOverridesSuspension() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        Agent agent = Agent.builder(faux)
+                .tool(suspendTool())
+                .tool(terminateTool())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+        newSession(agent, faux);
+        user("go");
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(
+                id,
+                parent,
+                ts,
+                new Message.Assistant(
+                        List.of(
+                                Content.toolCall("c1", "suspend", Map.of()),
+                                Content.toolCall("c2", "terminate", Map.of())),
+                        "test",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null)));
+        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of()));
+
+        AgentResponse response = session.submitActions(ResumeInput.empty()).complete();
+
+        assertThat(response.isSuspended()).isFalse();
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(faux.requests()).isEmpty();
+        assertThat(session.messages())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.isError())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c2")
+                        && result.isError());
+    }
+
+    private void assistantWithCalls(String toolName, String... ids) {
+        List<Content> calls = new ArrayList<>(ids.length);
+        for (String id : ids) {
+            calls.add(Content.toolCall(id, toolName, Map.of("path", "a.txt")));
+        }
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(
+                id, parent, ts, new Message.Assistant(calls, "test", "m", Usage.ZERO, StopReason.TOOL_USE, null)));
+    }
+
+    private static AgentTool<?> finishingTool() {
+        return AgentTool.ofMap(
+                "finish",
+                "Finish the run",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.terminating("done", null));
+    }
+
+    private static AgentTool<?> suspendTool() {
+        return AgentTool.ofMap(
+                "suspend",
+                "Suspend the run",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.suspended("waiting", Map.of("k", "v")));
+    }
+
+    private static AgentTool<?> terminateTool() {
+        return AgentTool.ofMap(
+                "terminate",
+                "Terminate the run",
+                Schema.object().build(),
+                (args, ctx) -> ToolResult.error("stop").withTerminating(true));
+    }
+
+    private static AgentTool<?> abortTool() {
+        return AgentTool.ofMap("abort", "Abort the run", Schema.object().build(), (args, ctx) -> {
+            throw new JiException(JiException.Code.ABORTED, "abort");
+        });
     }
 
     private void newSession(String... replies) {

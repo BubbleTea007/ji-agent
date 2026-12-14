@@ -159,7 +159,11 @@ public final class Workspace implements AgentPlugin {
         return commandRunner;
     }
 
-    /** The policy passed to {@link #commandRunner()}; defaults to {@link SandboxPolicy#host(Path)}. */
+    /**
+     * The policy template passed to {@link #commandRunner()}; defaults to
+     * {@link SandboxPolicy#host(Path)}. Child workspaces inherit this template unchanged; the
+     * {@code bash} tool rebinds the effective policy working directory to the workspace path.
+     */
     public SandboxPolicy sandboxPolicy() {
         return sandboxPolicy;
     }
@@ -231,7 +235,11 @@ public final class Workspace implements AgentPlugin {
         return withSandboxPolicy(sandboxPolicy.withEnvironment(inherit, sandboxPolicy.environmentAllowlist()));
     }
 
-    /** Derives an isolated child workspace under {@code <path>/<name>} (and {@code <sessionsDir>/<name>}). */
+    /**
+     * Derives an isolated child workspace under {@code <path>/<name>} (and
+     * {@code <sessionsDir>/<name>}). The child inherits the command runner and sandbox policy
+     * template; {@code bash} binds the effective policy working directory to the child path.
+     */
     public Workspace resolve(String name) {
         JsonlSessionStore.validateIdentifier(name, "workspace name");
         Path childSessions = customSessionsDir != null ? customSessionsDir.resolve(name) : null;

@@ -174,6 +174,29 @@ class SessionLogCheckpointTest {
     }
 
     @Test
+    void terminationSurvivesSuspendedAndClaimedUntilCompleted() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
+        log.appendEntry((id, parent, ts) ->
+                new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", "c1")));
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
+
+        SessionCheckpoint suspended =
+                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of(), Map.of(), Map.of());
+        assertThat(log.appendCheckpoint(log.leafId(), suspended)).isPresent();
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
+
+        SessionCheckpoint claimed = suspended.withPhase(SessionCheckpoint.Phase.CLAIMED);
+        assertThat(log.appendCheckpoint(log.leafId(), claimed)).isPresent();
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
+
+        SessionCheckpoint completed = claimed.withPhase(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
+    }
+
+    @Test
     void terminationAfterAssistantStopsAtAUserTurn() {
         SessionLog log = log();
         log.append(Message.user("start"));

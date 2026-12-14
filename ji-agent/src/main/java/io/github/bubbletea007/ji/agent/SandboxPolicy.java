@@ -18,6 +18,10 @@ import io.github.bubbletea007.ji.ai.JiException;
  *
  * <p>Empty {@code writableRoots}/{@code readOnlyRoots} mean "no filesystem restriction requested".
  * {@link NetworkAccess#ALLOW} is the default and preserves the historical {@code bash} behaviour.
+ *
+ * <p>{@link #workingDirectory()} is the policy's default directory. The actual process directory is
+ * {@link CommandRunner.Command#workingDirectory()}, which {@code StandardTools.bash} binds to the
+ * effective workspace path.
  */
 public record SandboxPolicy(
         Path workingDirectory,

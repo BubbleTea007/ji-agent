@@ -152,7 +152,7 @@ record ToolBatch(
 
         String skipReason() {
             if (terminalError != null) return terminalReason(terminalError);
-            return handoff != null ? "Skipped after handoff transfer." : "Skipped after terminating denial.";
+            return handoff != null ? "Skipped after handoff transfer." : "Skipped after terminating tool result.";
         }
 
         Batch finish() {
@@ -198,6 +198,7 @@ record ToolBatch(
 
     private Batch runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Entry[] ordered = new Entry[calls.size()];
+        boolean[] endEmitted = new boolean[calls.size()];
         ReentrantLock emitLock = new ReentrantLock();
         Consumer<AgentEvent> serialEmit = event -> {
             emitLock.lock();
@@ -225,15 +226,19 @@ record ToolBatch(
                 Entry e = skippedEntry(c, "Executor rejected tool task", 0, null);
                 serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
                 ordered[idx] = e;
+                endEmitted[idx] = true;
             }
         }
         for (int done = 0; done < submitted; done++) {
             try {
                 IndexedEntry finished = completion.take().get();
                 Entry e = finished.entry();
-                serialEmit.accept(
-                        new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
                 ordered[finished.index()] = e;
+                if (!e.result().isSuspended()) {
+                    serialEmit.accept(
+                            new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
+                    endEmitted[finished.index()] = true;
+                }
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 cancel.cancel();
@@ -250,9 +255,29 @@ record ToolBatch(
                 Content.ToolCall c = calls.get(k);
                 ordered[k] = skippedEntry(c, "Skipped due to cancellation.", 0, null);
                 serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, ordered[k].result(), 0, parentId));
+                endEmitted[k] = true;
             }
+            settlement.record(ordered[k]);
+        }
+        if (settlement.suspended
+                && (settlement.terminalError != null || settlement.hardTerminated || settlement.handoff != null)) {
+            for (int k = 0; k < calls.size(); k++) {
+                if (ordered[k].result().isSuspended()) {
+                    ordered[k] = skippedEntry(calls.get(k), settlement.skipReason(), 0, null);
+                }
+            }
+            settlement.suspended = false;
+            settlement.suspendMetadata.clear();
+        }
+        for (int k = 0; k < calls.size(); k++) {
+            if (!endEmitted[k]) {
+                serialEmit.accept(new AgentEvent.ToolExecutionEnd(
+                        calls.get(k), ordered[k].result(), ordered[k].durationMs(), parentId));
+                endEmitted[k] = true;
+            }
+        }
+        for (int k = 0; k < calls.size(); k++) {
             Entry e = ordered[k];
-            settlement.record(e);
             if (!e.result().isSuspended()) onResult.accept(e);
         }
         return settlement.finish();

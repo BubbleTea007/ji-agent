@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.session;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -23,6 +24,7 @@ import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.AgentSession.PendingPhase;
@@ -474,10 +476,12 @@ class SuspendResumeHardeningTest {
                 StopReason.TOOL_USE,
                 null);
         FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m")).enqueue(calls);
+        List<AgentEvent> events = new ArrayList<>();
         Agent agent = Agent.builder(model)
                 .tool(first)
                 .tool(second)
                 .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .onEvent(events::add)
                 .build();
 
         try (SessionManager manager =
@@ -490,6 +494,14 @@ class SuspendResumeHardeningTest {
                     .containsEntry("c1.k", "v1")
                     .containsEntry("c2.k", "v2")
                     .hasSize(2);
+            List<AgentEvent.ToolExecutionEnd> ends = events.stream()
+                    .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                    .map(AgentEvent.ToolExecutionEnd.class::cast)
+                    .toList();
+            assertThat(ends).hasSize(2);
+            assertThat(ends).extracting(end -> end.toolCall().id()).containsExactlyInAnyOrder("c1", "c2");
+            assertThat(ends)
+                    .allSatisfy(end -> assertThat(end.result().isSuspended()).isTrue());
         }
     }
 
@@ -503,6 +515,123 @@ class SuspendResumeHardeningTest {
 
     private static Usage usage(long totalTokens) {
         return new Usage(0, 0, 0, 0, 0, totalTokens);
+    }
+
+    @Test
+    void reusedToolCallIdInANewTurnRequiresFreshApproval() {
+        AtomicInteger calls = new AtomicInteger();
+        AgentTool<?> read = AgentTool.ofMap(
+                "read",
+                "Read",
+                Schema.object().required("path", Schema.string("path")).build(),
+                (args, ctx) -> {
+                    calls.incrementAndGet();
+                    return ToolResult.text("content");
+                });
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "read", Map.of("path", "a.txt"))
+                .enqueueToolCall("c1", "read", Map.of("path", "a.txt"))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(read)
+                .interceptor(Approval.durable().forTools("read").build())
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("reused-call");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse second = session.submitActions(
+                            new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+            assertThat(second.isSuspended()).isTrue();
+            assertThat(calls).hasValue(1);
+
+            AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
+            assertThat(pending.phase()).isEqualTo(PendingPhase.SUSPENDED);
+            assertThat(pending.toolCalls())
+                    .extracting(AgentSession.PendingToolCall::toolCallId)
+                    .containsExactly("c1");
+
+            AgentResponse third = session.submitActions(
+                            new ResumeInput(List.of(Message.toolResult("c1", "read", "external", false)), Map.of()))
+                    .complete();
+            assertThat(third.text()).isEqualTo("done");
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test
+    void submitActionsIgnoresStaleToolResultsAndRejectsDeniedResultConflicts() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "read", Map.of("path", "a.txt"))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(readTool())
+                .interceptor(Approval.durable().forTools("read").build())
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("stale-result");
+            assertThat(session.run("go").isSuspended()).isTrue();
+            int before = manager.entries("stale-result").size();
+
+            assertThatThrownBy(() -> session.submitActions(new ResumeInput(
+                            List.of(Message.toolResult("c1", "read", "conflict", false)),
+                            Map.of("c1", Approval.Decision.deniedAndTerminate("no")))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Conflicting ResumeInput");
+            assertThat(manager.entries("stale-result")).hasSize(before);
+
+            AgentResponse response = session.submitActions(new ResumeInput(
+                            List.of(Message.toolResult("old", "read", "stale", false)),
+                            Map.of("c1", Approval.Decision.approved())))
+                    .complete();
+            assertThat(response.text()).isEqualTo("done");
+            assertThat(session.messages())
+                    .noneMatch(message -> message instanceof Message.ToolResult result
+                            && result.toolCallId().equals("old"));
+        }
+    }
+
+    @Test
+    void recoverAndSubmitActionsFailFastWhileTheSessionIsRunning() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        Semaphore release = new Semaphore(0);
+        AgentTool<?> blocking =
+                AgentTool.ofMap("block", "Block until released", Schema.object().build(), (args, ctx) -> {
+                    started.countDown();
+                    release.acquireUninterruptibly();
+                    return ToolResult.text("done");
+                });
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueueToolCall("c1", "block", Map.of())
+                .enqueueText("done");
+        Agent agent = Agent.builder(model).tool(blocking).build();
+
+        try (SessionManager manager =
+                        SessionManager.builder(agent, SessionStore.inMemory()).build();
+                ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            AgentSession session = manager.open("running-guard");
+            Future<AgentResponse> future = executor.submit(() -> session.run("go"));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            int before = manager.entries("running-guard").size();
+
+            assertThatThrownBy(session::recover)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("already running");
+            assertThatThrownBy(() -> session.submitActions(ResumeInput.empty()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("already running");
+            assertThat(manager.entries("running-guard")).hasSize(before);
+
+            release.release();
+            assertThat(future.get(10, TimeUnit.SECONDS).text()).isEqualTo("done");
+        } finally {
+            release.release();
+        }
     }
 
     private static AgentTool<?> readTool() {

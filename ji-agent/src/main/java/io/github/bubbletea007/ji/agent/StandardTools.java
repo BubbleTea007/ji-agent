@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -90,7 +91,10 @@ public final class StandardTools {
             .build();
     private static final Schema BASH_SCHEMA = Schema.object()
             .required("command", Schema.string("Shell command via /bin/sh -c."))
-            .optional("timeoutSeconds", Schema.integer("Optional timeout in seconds (1..600, default 60)."))
+            .optional(
+                    "timeoutSeconds",
+                    Schema.integer(
+                            "Optional timeout in seconds. Explicit values are at least 1s before the policy cap; omitted uses SandboxPolicy.maxDuration(). The policy cap wins, including when it is below 1s."))
             .build();
 
     private StandardTools() {}
@@ -580,14 +584,21 @@ public final class StandardTools {
             return truncate(sb.toString().stripTrailing(), MAX_EDIT_DIFF_CHARS);
         }
 
+        /**
+         * Executes a shell command. An explicit {@code timeoutSeconds} is clamped to at least one
+         * second and then to {@link SandboxPolicy#maxDuration()}; omission uses the policy maximum.
+         */
         public ToolResult bash(String command, Optional<Integer> timeoutSeconds, AgentTool.Context ctx) {
             if (command == null || command.isBlank()) return ToolResult.error("command is required");
             ctx.cancellation().throwIfCancelled();
-            int timeoutSec =
-                    timeoutSeconds.map(v -> Math.max(1, Math.min(600, v))).orElse(60);
+            Duration policyMax = sandboxPolicy.maxDuration();
+            Duration effectiveDuration = timeoutSeconds
+                    .map(v -> Duration.ofSeconds(Math.max(1L, v)))
+                    .filter(requested -> requested.compareTo(policyMax) < 0)
+                    .orElse(policyMax);
             SandboxPolicy effective = sandboxPolicy
                     .withWorkingDirectory(workspace.toAbsolutePath().normalize())
-                    .withMaxDuration(Duration.ofSeconds(timeoutSec));
+                    .withMaxDuration(effectiveDuration);
             try {
                 SandboxPolicy.validate(effective, commandRunner.capabilities());
                 CommandRunner.Result result = commandRunner.run(
@@ -596,7 +607,8 @@ public final class StandardTools {
                         ctx.cancellation(),
                         ctx::emitProgress);
                 if (result.timedOut()) {
-                    return ToolResult.error("Command timed out after " + timeoutSec + "s\n" + result.output());
+                    return ToolResult.error(
+                            "Command timed out after " + formatTimeout(effectiveDuration) + "\n" + result.output());
                 }
                 return result.exitCode() != 0
                         ? ToolResult.error("Exit code " + result.exitCode() + "\n" + result.output())
@@ -607,6 +619,12 @@ public final class StandardTools {
             } catch (RuntimeException e) {
                 return ToolResult.error("Failed to execute command: " + e.getMessage());
             }
+        }
+
+        private static String formatTimeout(Duration duration) {
+            long millis = duration.toMillis();
+            if (millis < 1000) return millis + "ms";
+            return BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString() + "s";
         }
 
         static void scrubSensitiveEnv(Map<String, String> env, Set<String> allowlist) {

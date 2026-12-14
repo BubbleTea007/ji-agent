@@ -29,7 +29,11 @@ public interface CommandRunner {
      */
     Result run(Command command, SandboxPolicy policy, CancellationToken cancellation, Consumer<String> progress);
 
-    /** A single command line and its working directory. */
+    /**
+     * A single command line and its actual working directory. The command working directory is
+     * authoritative for process execution; {@link SandboxPolicy#workingDirectory()} is the policy
+     * default used when constructing the command.
+     */
     record Command(String commandLine, Path workingDirectory) {
         public Command {
             Objects.requireNonNull(commandLine, "commandLine");

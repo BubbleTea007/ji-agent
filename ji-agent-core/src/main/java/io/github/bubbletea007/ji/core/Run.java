@@ -105,6 +105,7 @@ final class Run {
     private long toolDurationMs;
     private int toolCalls;
     private int toolErrors;
+    private boolean wroteTermination;
 
     Run(AgentSession session, Config config) {
         this.agent = session.agent();
@@ -277,7 +278,7 @@ final class Run {
                     ResumeOutcome resumed = resumePendingTools(resumeFrom, turn);
                     handoffs += resumed.handoffsDelta();
                     if (resumed.suspended()) {
-                        suspendRun(resumed.suspendMetadata(), turn, handoffs);
+                        suspendRun(resumed.suspendMetadata(), turn, handoffs, true);
                         suspendedRun = true;
                         last = lastAssistant(history);
                         break;
@@ -340,7 +341,7 @@ final class Run {
                 last = outcome != null ? outcome.assistant() : null;
 
                 if (tracker.suspended) {
-                    suspendRun(tracker.suspendMetadata, turn, handoffs);
+                    suspendRun(tracker.suspendMetadata, turn, handoffs, false);
                     suspendedRun = true;
                     break;
                 }
@@ -393,11 +394,20 @@ final class Run {
                 }
             }
 
-            if (config.resumeFrom() != null && !suspendedRun) {
+            if (!suspendedRun && (config.resumeFrom() != null || wroteTermination)) {
                 SessionCheckpoint.View view = session.history().checkpointView();
-                SessionCheckpoint completed = config.resumeFrom()
-                        .withPhase(SessionCheckpoint.Phase.COMPLETED)
-                        .withProgress(turn, handoffs, snapshotBreakdown());
+                SessionCheckpoint completed = config.resumeFrom() != null
+                        ? config.resumeFrom()
+                                .withPhase(SessionCheckpoint.Phase.COMPLETED)
+                                .withProgress(turn, handoffs, snapshotBreakdown())
+                        : new SessionCheckpoint(
+                                logicalRunId,
+                                SessionCheckpoint.Phase.COMPLETED,
+                                turn,
+                                handoffs,
+                                snapshotBreakdown(),
+                                Map.of(),
+                                Map.of());
                 session.history()
                         .appendCheckpoint(view.leafId(), completed)
                         .orElseThrow(() -> new JiException(
@@ -475,9 +485,7 @@ final class Run {
                                         runContext,
                                         emit,
                                         agent.executor(),
-                                        config.resumeFrom() == null
-                                                ? Map.of()
-                                                : config.resumeFrom().approvalDecisions())
+                                        Map.of())
                                 .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
                                     recordToolEntry(entry.msg(), entry.result(), entry.usage(), turnToolResults);
                                 });
@@ -598,7 +606,7 @@ final class Run {
             int handoffsDelta) {}
 
     private ResumeOutcome resumePendingTools(SessionCheckpoint resumeFrom, int currentTurn) {
-        List<Content.ToolCall> unpaired = unpairedToolCalls(history);
+        List<Content.ToolCall> unpaired = AgentSession.unpairedToolCalls(history);
         if (unpaired.isEmpty()) return new ResumeOutcome(false, Map.of(), false, false, 0);
         Map<String, AgentTool<?>> declared = new LinkedHashMap<>();
         Map<String, AgentTool<?>> callable = new LinkedHashMap<>();
@@ -644,7 +652,7 @@ final class Run {
                 delta);
     }
 
-    private void suspendRun(Map<String, String> metadata, int turn, int handoffs) {
+    private void suspendRun(Map<String, String> metadata, int turn, int handoffs, boolean retainResumeDecisions) {
         if (!session.history().supportsCheckpoint()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "Session does not support durable suspend");
         }
@@ -655,7 +663,7 @@ final class Run {
                 turn,
                 handoffs,
                 snapshotBreakdown(),
-                retainedResumeDecisions(),
+                retainResumeDecisions ? retainedResumeDecisions() : Map.of(),
                 metadata);
         session.history()
                 .appendCheckpoint(view.leafId(), checkpoint)
@@ -667,7 +675,7 @@ final class Run {
         SessionCheckpoint resumeFrom = config.resumeFrom();
         if (resumeFrom == null || resumeFrom.approvalDecisions().isEmpty()) return Map.of();
         Set<String> remaining = new HashSet<>();
-        for (Content.ToolCall call : unpairedToolCalls(history)) remaining.add(call.id());
+        for (Content.ToolCall call : AgentSession.unpairedToolCalls(history)) remaining.add(call.id());
         Map<String, Approval.Decision> retained = new LinkedHashMap<>();
         resumeFrom.approvalDecisions().forEach((toolCallId, decision) -> {
             if (remaining.contains(toolCallId)) retained.put(toolCallId, decision);
@@ -693,8 +701,11 @@ final class Run {
         if (msg.isError()) toolErrors++;
         out.add(msg);
         ToolResult effective = result == null ? ToolResult.text("") : result;
-        if (effective.terminating() && !(effective.details() instanceof Handoff.Transfer)) {
+        if (effective.terminating()
+                && !(effective.details() instanceof Handoff.Transfer)
+                && session.history().supportsCheckpoint()) {
             session.history().recordTermination(msg.toolCallId());
+            wroteTermination = true;
         }
         commitOne(msg, true);
         if (usage != null && usage.totalTokens() > 0) {
@@ -708,23 +719,6 @@ final class Run {
             session.history().appendUsage(source, provider, modelId, usage);
             recordUsage(source, provider, modelId, usage);
         }
-    }
-
-    private static List<Content.ToolCall> unpairedToolCalls(List<Message> messages) {
-        Set<String> results = new HashSet<>();
-        for (Message message : messages) {
-            if (message instanceof Message.ToolResult result) results.add(result.toolCallId());
-        }
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            if (messages.get(i) instanceof Message.Assistant assistant) {
-                List<Content.ToolCall> pending = new ArrayList<>();
-                for (Content.ToolCall call : assistant.toolCalls()) {
-                    if (!results.contains(call.id())) pending.add(call);
-                }
-                return List.copyOf(pending);
-            }
-        }
-        return List.of();
     }
 
     private static Message.Assistant lastAssistant(List<Message> messages) {

@@ -175,7 +175,7 @@ public final class SessionManager implements AutoCloseable {
             lock.unlock();
         }
         emitActivated(activated);
-        enforceCapacity();
+        enforceCapacity(id);
         return activated.session();
     }
 
@@ -239,7 +239,7 @@ public final class SessionManager implements AutoCloseable {
             }
             emitActivated(activated);
             eventListener.accept(new SessionEvent.Forked(call.source(), activated.session(), call.fromEntryId()));
-            enforceCapacity();
+            enforceCapacity(tid);
             return activated.session();
         });
         if (forked == null) throw new IllegalStateException("Session fork cancelled");
@@ -493,13 +493,14 @@ public final class SessionManager implements AutoCloseable {
         return evicted;
     }
 
-    private void enforceCapacity() {
+    private void enforceCapacity(String protectedSessionId) {
         int cap = maxActiveSessions;
         if (cap <= 0) return;
         for (int guard = 0; active.size() > cap && guard < 128; guard++) {
             String oldestId = null;
             Instant oldest = null;
             for (var entry : active.entrySet()) {
+                if (entry.getKey().equals(protectedSessionId)) continue;
                 ActiveSession hit = entry.getValue();
                 if (hit.session().isRunning()) continue;
                 Instant last = hit.lastActivityAt().get();
@@ -750,7 +751,11 @@ public final class SessionManager implements AutoCloseable {
 
         /**
          * Caps the number of active sessions. When a new session exceeds the cap, the oldest idle
-         * sessions are evicted; running sessions are never killed. {@code 0} (default) means no cap.
+         * sessions are evicted; running sessions are never killed and the newly opened or forked
+         * session is protected from the first enforcement pass. {@code 0} (default) means no cap.
+         *
+         * <p>This is a soft in-process cap: concurrent opens are not serialized globally, so the
+         * table may briefly exceed the cap until a later enforcement or eviction sweep.
          */
         public Builder maxActiveSessions(int cap) {
             if (cap < 0) throw new IllegalArgumentException("maxActiveSessions >= 0");
