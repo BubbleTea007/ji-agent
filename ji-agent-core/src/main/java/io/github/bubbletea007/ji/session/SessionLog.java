@@ -311,13 +311,10 @@ final class SessionLog implements AgentSession.History {
                 recoveredUsage.putAll(payload.runUsageByKey());
                 recoveredTurn =
                         payload.turn() + accumulateProgress(branch, latestIndex + 1, branch.size(), recoveredUsage);
-            } else if (payload == null) {
-                int latestUser = latestUserIndex(branch, 0, branch.size());
-                int start = latestUser < 0 ? 0 : latestUser + 1;
-                recoveredTurn = accumulateProgress(branch, start, branch.size(), recoveredUsage);
             } else {
-                int latestUser = latestUserIndex(branch, latestIndex + 1, branch.size());
-                int start = latestUser < 0 ? branch.size() : latestUser + 1;
+                int floor = latestIndex + 1;
+                int latestUser = latestUserIndex(branch, floor, branch.size());
+                int start = latestUser < 0 ? floor : latestUser + 1;
                 recoveredTurn = accumulateProgress(branch, start, branch.size(), recoveredUsage);
             }
             return new SessionCheckpoint.View(

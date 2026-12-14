@@ -72,17 +72,23 @@ public record SessionCheckpoint(
      * <ul>
      *   <li>with an active {@code SUSPENDED} / {@code CLAIMED} checkpoint, the interval is
      *       {@code (latestCheckpoint, leaf]};
-     *   <li>with no active checkpoint ({@code null} / {@code COMPLETED}), the interval is
-     *       {@code [latest real user message after completion, leaf]}.
+     *   <li>with a {@code COMPLETED} checkpoint, the interval is
+     *       {@code (latest real user message, leaf]} when a real user message follows it, otherwise
+     *       {@code (latestCheckpoint, leaf]};
+     *   <li>with no checkpoint ({@code null}), the interval is
+     *       {@code (latest real user message, leaf]}, or the whole branch when no real user message
+     *       exists.
      * </ul>
      *
      * <p>The interval covers raw {@code Message.Assistant} turns (source {@code model}),
      * {@code Compaction} entries (source {@code compaction}), and {@code UsageRecord} entries
      * (their original source), including records appended externally through
      * {@code SessionManager.compact} / {@code SessionManager.appendUsage} while a
-     * {@code SUSPENDED} / {@code CLAIMED} session is idle. It deliberately excludes
-     * {@code BranchSummary.usage}, which is tree-navigation cost accounted for by
-     * {@code SessionManager.totalUsage()}.
+     * {@code SUSPENDED} / {@code CLAIMED} session is idle. When a dirty {@code COMPLETED}
+     * continuation has no following real user message, records appended after the checkpoint are
+     * part of the same suffix and cannot be distinguished from continuation work without
+     * provenance. It deliberately excludes {@code BranchSummary.usage}, which is tree-navigation
+     * cost accounted for by {@code SessionManager.totalUsage()}.
      *
      * <p>{@code messagesAfterCheckpoint} remains the projected message list. It may omit
      * assistants removed by a compaction and it cannot carry compaction / usage-record entries.

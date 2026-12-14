@@ -157,6 +157,35 @@ class SuspendResumeMatrixTest {
     }
 
     @Test
+    void dirtyCompletedContinuationWithoutANewUserRecoversPostCheckpointAssistant() {
+        newSession();
+        user("go");
+        assistantWithUsage("c1", 10);
+        result("c1");
+        log.appendCheckpoint(
+                log.leafId(),
+                checkpointWithUsage(
+                        SessionCheckpoint.Phase.COMPLETED,
+                        1,
+                        0,
+                        Map.of(new UsageKey("model", "test", "m"), usage(10))));
+        assistantWithUsage("c2", 20);
+
+        AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
+
+        assertThat(pending.phase()).isEqualTo(PendingPhase.INTERRUPTED);
+        assertThat(pending.turn()).isEqualTo(1);
+        assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(20));
+
+        session.recover();
+
+        SessionCheckpoint recovered = latestCheckpoint();
+        assertThat(recovered.phase()).isEqualTo(SessionCheckpoint.Phase.CLAIMED);
+        assertThat(recovered.turn()).isEqualTo(1);
+        assertThat(recovered.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(20));
+    }
+
+    @Test
     void dirtyCompletedCheckpointWithUnpairedToolRecovers() {
         newSession("done");
         user("go");

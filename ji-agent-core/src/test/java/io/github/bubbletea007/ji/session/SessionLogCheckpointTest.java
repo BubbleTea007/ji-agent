@@ -271,6 +271,8 @@ class SessionLogCheckpointTest {
                 Map.of());
         assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
 
+        log.appendEntry(
+                (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, "idle", "test", "m", usage(7)));
         log.append(Message.user("next"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("next", 4)));
         log.appendEntry(
@@ -283,7 +285,8 @@ class SessionLogCheckpointTest {
         assertThat(view.recoveredUsage())
                 .containsEntry(new UsageKey("model", "test", "m"), usage(4))
                 .containsEntry(new UsageKey("external", "test", "m"), usage(3))
-                .doesNotContainKey(new UsageKey("compaction", "test", "m"));
+                .doesNotContainKey(new UsageKey("compaction", "test", "m"))
+                .doesNotContainKey(new UsageKey("idle", "test", "m"));
     }
 
     @Test
