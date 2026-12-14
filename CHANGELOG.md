@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **0.4.x design RFC**: `docs/v0.4-design.md` freezes the durable suspend/resume contracts, the store SPI, the usage model, and the nine-case crash-injection matrix.
 - **Crash-injection harness**: `CrashInjectingSessionStore` + `SessionCrashProbe` bootstrap the matrix rows that are derivable from the session tree today.
 - **Lossless usage accounting**: `AgentResponse` exposes `logicalRunId` and `usageBreakdown` keyed by `(source, provider, modelId)`; `Agent.asTool` reports child turns incrementally through a package-private `UsageSink` (no more flattening or lost spend on abort); `Compactor` records the summarizer provider/model in `Compaction.details`; a subagent can now trip the parent `maxTotalTokens` mid-flight.
+- **Atomic idle eviction**: `AgentSession` now uses a single `IDLE / RUNNING(run) / CLOSED` lifecycle reference; `evictIfIdle()` never aborts an in-flight run, `SessionManager.evictIfIdle(...)` emits `SessionEvent.Evicted` (not `Closed`), and `History.onEvict()` keeps custom histories source-compatible.
 
 ### Changed
 - **`AgentResponse` ABI**: added `logicalRunId` and `usageBreakdown` record components. Direct constructor callers must add the two arguments; accessor-based callers are unaffected. `logicalRunId` is currently a per-run UUID and will be sourced from the suspend checkpoint in P1.

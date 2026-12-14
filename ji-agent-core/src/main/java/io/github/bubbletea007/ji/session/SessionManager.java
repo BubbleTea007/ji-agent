@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -403,6 +404,23 @@ public final class SessionManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Evicts an idle session from the active table and emits {@link SessionEvent.Evicted}.
+     * Running or already-closed sessions return {@code false}; an in-flight run is never aborted.
+     */
+    public boolean evictIfIdle(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
+        ensureOpen();
+        ReentrantLock lock = lockFor(sessionId);
+        lock.lock();
+        try {
+            ActiveSession hit = active.get(sessionId);
+            return hit != null && hit.session().evictIfIdle();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
@@ -424,7 +442,8 @@ public final class SessionManager implements AutoCloseable {
             SessionEvent.StartReason reason,
             Consumer<AgentEvent> onAgentEvent) {
         SessionState defaultState = SessionState.fromAgent(agent);
-        SessionLog log = newLog(id, pendingHeader, entries);
+        AtomicReference<ActiveSession> holder = new AtomicReference<>();
+        SessionLog log = newLog(id, pendingHeader, entries, holder);
         SessionState restored = resolveState(log, defaultState);
         Agent restoredAgent = resolveAgent(restored.activeAgent());
         AgentSession session = agent.newSession(id, log, restored);
@@ -435,6 +454,7 @@ public final class SessionManager implements AutoCloseable {
         ActiveSession entry = new ActiveSession(session, log, new HashSet<>(), subs);
         entry.addOpenListener(onAgentEvent);
         active.put(id, entry);
+        holder.set(entry);
         return new Activated(session, defaultState, restored, reason);
     }
 
@@ -488,7 +508,11 @@ public final class SessionManager implements AutoCloseable {
         return new SessionState(model, level, prompt, snap.activeTools(), snap.activeAgent());
     }
 
-    private SessionLog newLog(String sessionId, SessionHeader pendingHeader, List<SessionEntry> initial) {
+    private SessionLog newLog(
+            String sessionId,
+            SessionHeader pendingHeader,
+            List<SessionEntry> initial,
+            AtomicReference<ActiveSession> holder) {
         return new SessionLog(
                 sessionId,
                 store,
@@ -498,12 +522,20 @@ public final class SessionManager implements AutoCloseable {
                 interceptors,
                 eventListener,
                 () -> {
-                    ActiveSession hit = active.get(sessionId);
+                    ActiveSession hit = holder.get();
                     return hit != null ? hit.session().state() : SessionState.fromAgent(agent);
                 },
                 () -> {
-                    ActiveSession removed = active.remove(sessionId);
-                    if (removed != null) eventListener.accept(new SessionEvent.Closed(removed.session()));
+                    ActiveSession hit = holder.get();
+                    if (hit != null && active.remove(sessionId, hit)) {
+                        eventListener.accept(new SessionEvent.Closed(hit.session()));
+                    }
+                },
+                () -> {
+                    ActiveSession hit = holder.get();
+                    if (hit != null && active.remove(sessionId, hit)) {
+                        eventListener.accept(new SessionEvent.Evicted(hit.session()));
+                    }
                 });
     }
 
@@ -515,7 +547,7 @@ public final class SessionManager implements AutoCloseable {
                 (loaded.isEmpty() && store.loadHeader(sessionId).isEmpty())
                         ? SessionHeader.create(sessionId, cwd, null)
                         : null;
-        return newLog(sessionId, pendingHeader, loaded);
+        return newLog(sessionId, pendingHeader, loaded, new AtomicReference<>());
     }
 
     public static final class Builder {

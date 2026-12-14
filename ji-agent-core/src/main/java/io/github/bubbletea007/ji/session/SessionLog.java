@@ -32,6 +32,7 @@ final class SessionLog implements AgentSession.History {
     private final SessionEvent.Listener emit;
     private final Supplier<SessionState> stateSupplier;
     private final Runnable onClose;
+    private final Runnable onEvict;
     private SessionHeader pendingHeader;
 
     SessionLog(
@@ -44,6 +45,20 @@ final class SessionLog implements AgentSession.History {
             SessionEvent.Listener emit,
             Supplier<SessionState> stateSupplier,
             Runnable onClose) {
+        this(sessionId, store, lock, pendingHeader, initial, interceptors, emit, stateSupplier, onClose, null);
+    }
+
+    SessionLog(
+            String sessionId,
+            SessionStore store,
+            ReentrantLock lock,
+            SessionHeader pendingHeader,
+            List<SessionEntry> initial,
+            List<SessionInterceptor> interceptors,
+            SessionEvent.Listener emit,
+            Supplier<SessionState> stateSupplier,
+            Runnable onClose,
+            Runnable onEvict) {
         this.sessionId = sessionId;
         this.store = store;
         this.lock = lock;
@@ -53,6 +68,7 @@ final class SessionLog implements AgentSession.History {
         this.emit = SessionEvent.Listener.safe(emit);
         this.stateSupplier = stateSupplier;
         this.onClose = onClose;
+        this.onEvict = onEvict;
     }
 
     <T> T read(Supplier<T> fn) {
@@ -247,6 +263,11 @@ final class SessionLog implements AgentSession.History {
     @Override
     public void onClose() {
         if (onClose != null) onClose.run();
+    }
+
+    @Override
+    public void onEvict() {
+        if (onEvict != null) onEvict.run();
     }
 
     String appendEntry(EntryFactory factory) {

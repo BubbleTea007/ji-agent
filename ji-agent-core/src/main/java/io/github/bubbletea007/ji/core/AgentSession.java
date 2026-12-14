@@ -10,7 +10,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -120,6 +119,11 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         default void onClose() {}
 
+        /** Releases the session without a user-visible close; defaults to {@link #onClose()}. */
+        default void onEvict() {
+            onClose();
+        }
+
         static History inMemory(List<Message> initial) {
             ReentrantLock lock = new ReentrantLock();
             List<Message> store = new ArrayList<>();
@@ -185,9 +189,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     private final SignalBus signalBus = new SignalBus();
     private final ReentrantLock stateLock = new ReentrantLock();
     private final AtomicReference<SessionState> state;
-    private final AtomicReference<Run> activeRun = new AtomicReference<>();
+    private static final Object IDLE = new Object();
+    private static final Object CLOSED = new Object();
+    private final AtomicReference<Object> lifecycle = new AtomicReference<>(IDLE);
     private final AtomicReference<Throwable> lastError = new AtomicReference<>();
-    private final AtomicBoolean closed = new AtomicBoolean();
 
     AgentSession(Agent agent, String id, History history, SessionState initialState) {
         this.initialAgent = Objects.requireNonNull(agent, "agent");
@@ -320,11 +325,16 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     public boolean isRunning() {
-        return activeRun.get() != null;
+        return lifecycle.get() instanceof Run;
+    }
+
+    private Run currentRun() {
+        Object current = lifecycle.get();
+        return current instanceof Run run ? run : null;
     }
 
     public RuntimeState runtimeState() {
-        Run current = activeRun.get();
+        Run current = currentRun();
         return current != null
                 ? current.runtimeState(lastError.get())
                 : new RuntimeState(false, null, Set.of(), lastError.get());
@@ -383,12 +393,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     public void abort() {
-        Run current = activeRun.get();
+        Run current = currentRun();
         if (current != null) current.abort();
     }
 
     public void waitForIdle() {
-        Run current = activeRun.get();
+        Run current = currentRun();
         if (current != null) current.awaitDone();
     }
 
@@ -462,14 +472,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
         ensureOpen();
         Run run = new Run(this, config);
-        if (!activeRun.compareAndSet(null, run)) {
+        if (!lifecycle.compareAndSet(IDLE, run)) {
             run.finish();
+            if (lifecycle.get() == CLOSED) throw new IllegalStateException("AgentSession is closed");
             throw new IllegalStateException("AgentSession is already running");
-        }
-        if (closed.get()) {
-            activeRun.compareAndSet(run, null);
-            run.finish();
-            throw new IllegalStateException("AgentSession is closed");
         }
         lastError.set(null);
         try {
@@ -501,7 +507,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             lastError.set(error);
             throw error;
         } finally {
-            activeRun.compareAndSet(run, null);
+            lifecycle.compareAndSet(run, IDLE);
             run.finish();
         }
     }
@@ -541,16 +547,30 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     private void ensureOpen() {
-        if (closed.get()) throw new IllegalStateException("AgentSession is closed");
+        if (lifecycle.get() == CLOSED) throw new IllegalStateException("AgentSession is closed");
+    }
+
+    /**
+     * Atomically evicts an idle session without emitting a user-visible {@code Closed} event.
+     * Returns {@code false} when the session is running or already closed; an in-flight run is
+     * never aborted. Memory is released only after the caller drops its reference to this session.
+     */
+    public boolean evictIfIdle() {
+        if (!lifecycle.compareAndSet(IDLE, CLOSED)) return false;
+        signalBus.close();
+        listeners.clear();
+        stateListeners.clear();
+        history.onEvict();
+        return true;
     }
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) return;
-        Run current = activeRun.get();
-        if (current != null) {
-            current.abort();
-            if (Thread.currentThread() != current.thread()) current.awaitDone();
+        Object previous = lifecycle.getAndSet(CLOSED);
+        if (previous == CLOSED) return;
+        if (previous instanceof Run run) {
+            run.abort();
+            if (Thread.currentThread() != run.thread()) run.awaitDone();
         }
         signalBus.close();
         listeners.clear();

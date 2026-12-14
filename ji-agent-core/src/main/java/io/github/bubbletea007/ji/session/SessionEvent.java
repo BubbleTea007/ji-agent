@@ -15,6 +15,9 @@ import io.github.bubbletea007.ji.core.SessionState;
  * {@link StateSource#RESTORE}. On {@link SessionManager#fork}, events fire in the fixed order:
  * {@link Started} ({@link StartReason#FORK}) → optional {@link StateChanged} ({@code RESTORE}) →
  * {@link Forked}.
+ *
+ * <p>New capabilities arrive as new {@code permits} subtypes; existing record components are frozen.
+ * Exhaustive switches in consumers must keep a {@code default} branch.
  */
 public sealed interface SessionEvent
         permits SessionEvent.Started,
@@ -25,7 +28,8 @@ public sealed interface SessionEvent
                 SessionEvent.TreeNavigated,
                 SessionEvent.Forked,
                 SessionEvent.Reset,
-                SessionEvent.Renamed {
+                SessionEvent.Renamed,
+                SessionEvent.Evicted {
 
     /**
      * Composable, fault-isolated {@link SessionEvent} observer, symmetric to
@@ -86,6 +90,9 @@ public sealed interface SessionEvent
     record Started(AgentSession session, StartReason reason) implements SessionEvent {}
 
     record Closed(AgentSession session) implements SessionEvent {}
+
+    /** Emitted when an idle session is evicted from the active table; never a user-visible close. */
+    record Evicted(AgentSession session) implements SessionEvent {}
 
     record StateChanged(String sessionId, SessionState previous, SessionState current, StateSource source)
             implements SessionEvent {}
