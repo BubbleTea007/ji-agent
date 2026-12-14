@@ -675,6 +675,28 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
     }
 
+    /**
+     * Rejects a normal {@code run()/stream()/resume()} when the session still has a pending
+     * checkpoint, unpaired tool calls, or an uncommitted handoff. Recovery must go through
+     * {@link #submitActions(ResumeInput)} or {@link #recover()}.
+     */
+    private void rejectPendingState() {
+        SessionCheckpoint.View view = history.checkpointView();
+        SessionCheckpoint checkpoint = view.checkpoint();
+        if (checkpoint != null && checkpoint.phase() != SessionCheckpoint.Phase.COMPLETED) {
+            throw new JiException(
+                    JiException.Code.SESSION, "Session has a pending checkpoint; use submitActions() or recover()");
+        }
+        if (!unpairedToolCalls(history.snapshot()).isEmpty()) {
+            throw new JiException(JiException.Code.SESSION, "Session has unpaired tool calls; use recover()");
+        }
+        if (view.handoffPending()) {
+            throw new JiException(
+                    JiException.Code.SESSION,
+                    "Session has a pending handoff; reopen via SessionManager or call recover()");
+        }
+    }
+
     private static PendingExecution pending(
             PendingPhase phase,
             SessionCheckpoint checkpoint,
@@ -808,6 +830,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
         ensureOpen();
+        if (config.resumeFrom() == null) {
+            rejectPendingState();
+        }
         Run run = new Run(this, config);
         if (!lifecycle.compareAndSet(IDLE, run)) {
             run.finish();

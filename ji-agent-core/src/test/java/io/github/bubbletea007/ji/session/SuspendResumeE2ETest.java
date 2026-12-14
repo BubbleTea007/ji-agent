@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.FauxChatModel;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.Schema;
@@ -25,6 +26,7 @@ import io.github.bubbletea007.ji.core.Interceptors;
 import io.github.bubbletea007.ji.core.ToolResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * End-to-end P1: a real run suspends via a tool result, the session is evicted, reopened from the
@@ -64,6 +66,10 @@ class SuspendResumeE2ETest {
             assertThat(session.pendingExecution().get().toolCalls())
                     .extracting(PendingToolCall::toolCallId)
                     .containsExactly("c1");
+            assertThatThrownBy(() -> session.run("again"))
+                    .isInstanceOf(JiException.class)
+                    .hasMessageContaining("pending");
+            assertThatThrownBy(session::resume).isInstanceOf(JiException.class).hasMessageContaining("pending");
 
             assertThat(manager.evictIfIdle("e2e")).isTrue();
             assertThat(events).anyMatch(SessionEvent.Evicted.class::isInstance);
