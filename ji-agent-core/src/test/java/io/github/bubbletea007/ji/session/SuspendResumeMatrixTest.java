@@ -66,6 +66,9 @@ class SuspendResumeMatrixTest {
                 .get()
                 .extracting(AgentSession.PendingExecution::phase)
                 .isEqualTo(PendingPhase.SUSPENDED);
+        assertThat(session.pendingExecution().orElseThrow().toolCalls())
+                .extracting(AgentSession.PendingToolCall::toolCallId)
+                .containsExactly("c1");
         assertThatThrownBy(session::recover).isInstanceOf(JiException.class).hasMessageContaining("submitActions");
     }
 

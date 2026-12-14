@@ -108,6 +108,25 @@ public final class Interceptors {
     }
 
     /**
+     * Suspends the run when {@code predicate} matches a top-level tool call. The tool call remains
+     * unpaired in the session tree and is resumed via {@code AgentSession.submitActions(...)}.
+     * Pre-resolved resumed decisions bypass the predicate.
+     */
+    public static AgentInterceptor suspendOn(Predicate<AgentInterceptor.ToolCall> predicate) {
+        Objects.requireNonNull(predicate, "predicate");
+        return AgentInterceptor.aroundTool((call, next) -> {
+            if (call.resumedDecision() != null) return next.proceed(call);
+            if (!predicate.test(call)) return next.proceed(call);
+            return ToolResult.suspended(
+                    "Suspended by policy for tool \"" + call.toolCall().name() + "\"",
+                    Map.of(
+                            "toolCallId", call.toolCall().id(),
+                            "tool", call.toolCall().name(),
+                            "reason", "policy"));
+        });
+    }
+
+    /**
      * Runs an asynchronous {@link InputGuard} in parallel with model inference, blocking tools
      * except read-only tools until the guard clears, and aborting the run with
      * {@link JiException.Code#GUARDRAIL} on violation.

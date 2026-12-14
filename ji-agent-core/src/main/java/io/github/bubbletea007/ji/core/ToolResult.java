@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.core;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -29,6 +30,41 @@ public record ToolResult(List<Content> content, boolean isError, boolean termina
 
     public static ToolResult terminating(String text, Object details) {
         return new ToolResult(List.of(Content.text(text == null ? "" : text)), false, true, null, details);
+    }
+
+    /**
+     * Requests a durable suspension of the current run. The tool call is left unpaired in the
+     * session tree; the caller resumes it via {@code AgentSession.submitActions(...)}.
+     */
+    public static ToolResult suspended(String reason) {
+        return suspended(reason, Map.of());
+    }
+
+    /** Suspension with caller-defined metadata copied into the checkpoint. */
+    public static ToolResult suspended(String reason, Map<String, String> metadata) {
+        String text = reason == null ? "" : reason;
+        return new ToolResult(
+                text.isEmpty() ? List.of() : List.of(Content.text(text)),
+                false,
+                false,
+                Usage.ZERO,
+                new SuspendSignal(text, metadata));
+    }
+
+    /** True when this result is a suspension request rather than a completed tool execution. */
+    public boolean isSuspended() {
+        return details instanceof SuspendSignal;
+    }
+
+    Map<String, String> suspendMetadata() {
+        return details instanceof SuspendSignal signal ? signal.metadata() : Map.of();
+    }
+
+    record SuspendSignal(String reason, Map<String, String> metadata) {
+        SuspendSignal {
+            reason = reason == null ? "" : reason;
+            metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+        }
     }
 
     public String text() {

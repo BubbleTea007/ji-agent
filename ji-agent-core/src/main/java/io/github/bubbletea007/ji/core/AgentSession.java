@@ -537,7 +537,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     public Optional<PendingExecution> pendingExecution() {
         ensureOpen();
         SessionCheckpoint.View view = history.checkpointView();
-        List<Content.ToolCall> unpaired = unpairedToolCalls(view.messagesAfterCheckpoint());
+        List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
         SessionCheckpoint checkpoint = view.checkpoint();
         if (checkpoint != null) {
             if (checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) return Optional.empty();
@@ -588,7 +588,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             if (!containsToolResult(result.toolCallId())) history.append(result);
         }
         SessionCheckpoint.View after = history.checkpointView();
-        List<Content.ToolCall> unpaired = unpairedToolCalls(after.messagesAfterCheckpoint());
+        List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
         if (hasTerminatingDenial(unpaired, claimed.approvalDecisions()) || after.terminatedAfterAssistant()) {
             for (Content.ToolCall call : unpaired) {
                 Approval.Decision decision = claimed.approvalDecisions().get(call.id());
@@ -617,7 +617,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
             throw new JiException(JiException.Code.SESSION, "Checkpoint already completed");
         }
-        List<Content.ToolCall> unpaired = unpairedToolCalls(view.messagesAfterCheckpoint());
+        List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
         Map<String, Approval.Decision> decisions = checkpoint == null ? Map.of() : checkpoint.approvalDecisions();
 
         if (view.terminatedAfterAssistant()) {
@@ -634,7 +634,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             }
             return completeTerminal(checkpoint);
         }
-        if (unpaired.isEmpty() && lastMessageIsFinalAssistant(view.messagesAfterCheckpoint())) {
+        if (unpaired.isEmpty() && lastMessageIsFinalAssistant(history.snapshot())) {
             return completeTerminal(checkpoint);
         }
         SessionCheckpoint active = checkpoint;
@@ -779,7 +779,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 Duration.ZERO,
                 AgentResponse.Metrics.EMPTY,
                 completed.logicalRunId(),
-                completed.runUsageByKey());
+                completed.runUsageByKey(),
+                false);
     }
 
     @Override

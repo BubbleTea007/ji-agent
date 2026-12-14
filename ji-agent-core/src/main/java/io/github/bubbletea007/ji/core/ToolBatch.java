@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.core;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -45,7 +46,17 @@ record ToolBatch(
 
     private static final int MAX_NESTING_DEPTH = 16;
 
-    record Batch(Usage usage, boolean terminated, Handoff.Transfer handoff, JiException terminalError) {}
+    record Batch(
+            Usage usage,
+            boolean terminated,
+            Handoff.Transfer handoff,
+            JiException terminalError,
+            boolean suspended,
+            Map<String, String> suspendMetadata) {
+        Batch {
+            suspendMetadata = suspendMetadata == null ? Map.of() : Map.copyOf(suspendMetadata);
+        }
+    }
 
     record Entry(Message.ToolResult msg, ToolResult result, Usage usage, long durationMs, JiException terminalError) {}
 
@@ -69,8 +80,8 @@ record ToolBatch(
                     ? runSequential(segment, parentId, onResult)
                     : runParallel(segment, parentId, onResult);
             usage = usage.plus(seg.usage());
-            if (seg.terminalError() != null || seg.terminated()) {
-                if (end < calls.size()) {
+            if (seg.terminalError() != null || seg.terminated() || seg.suspended()) {
+                if (end < calls.size() && !seg.suspended()) {
                     String skipReason = seg.terminalError() != null
                             ? terminalReason(seg.terminalError())
                             : (seg.handoff() != null
@@ -79,12 +90,17 @@ record ToolBatch(
                     skipRemaining(calls, end, skipReason, parentId, onResult);
                 }
                 return new Batch(
-                        usage, seg.terminalError() == null && seg.terminated(), seg.handoff(), seg.terminalError());
+                        usage,
+                        seg.terminalError() == null && seg.terminated(),
+                        seg.handoff(),
+                        seg.terminalError(),
+                        seg.suspended(),
+                        seg.suspendMetadata());
             }
             allTerminating = false;
             i = end;
         }
-        return new Batch(usage, allTerminating, null, null);
+        return new Batch(usage, allTerminating, null, null, false, Map.of());
     }
 
     private void skipRemaining(
@@ -104,6 +120,8 @@ record ToolBatch(
         Handoff.Transfer handoff;
         boolean allTerminating;
         boolean hardTerminated;
+        boolean suspended;
+        final Map<String, String> suspendMetadata = new LinkedHashMap<>();
 
         Settlement(boolean nonEmpty) {
             this.allTerminating = nonEmpty;
@@ -111,6 +129,12 @@ record ToolBatch(
 
         void record(Entry e) {
             usage = usage.plus(e.usage());
+            if (e.result().isSuspended()) {
+                suspended = true;
+                suspendMetadata.putAll(e.result().suspendMetadata());
+                allTerminating = false;
+                return;
+            }
             if (handoff == null) handoff = extractHandoff(e.result());
             if (e.terminalError() != null) {
                 if (terminalError == null) terminalError = e.terminalError();
@@ -122,7 +146,7 @@ record ToolBatch(
         }
 
         boolean shouldStop() {
-            return terminalError != null || handoff != null || hardTerminated;
+            return terminalError != null || handoff != null || hardTerminated || suspended;
         }
 
         String skipReason() {
@@ -135,7 +159,9 @@ record ToolBatch(
                     usage,
                     (allTerminating || hardTerminated || handoff != null) && terminalError == null,
                     handoff,
-                    terminalError);
+                    terminalError,
+                    suspended,
+                    suspendMetadata);
         }
     }
 
@@ -156,8 +182,11 @@ record ToolBatch(
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
             Entry e = executeTimed(c, declaredTools, parentId, emit, 0);
             emit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
-            onResult.accept(e);
             settlement.record(e);
+            if (e.result().isSuspended()) {
+                return settlement.finish();
+            }
+            onResult.accept(e);
             if (settlement.shouldStop()) {
                 skipRemaining(calls, i + 1, settlement.skipReason(), parentId, onResult);
                 return settlement.finish();
@@ -222,8 +251,8 @@ record ToolBatch(
                 serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, ordered[k].result(), 0, parentId));
             }
             Entry e = ordered[k];
-            onResult.accept(e);
             settlement.record(e);
+            if (!e.result().isSuspended()) onResult.accept(e);
         }
         return settlement.finish();
     }
@@ -312,6 +341,10 @@ record ToolBatch(
                 sink.accept(new AgentEvent.ToolExecutionEnd(nestedCall, e.result(), e.durationMs(), call.id()));
                 nestedUsage.accumulateAndGet(e.usage(), Usage::plus);
                 if (e.terminalError() != null) throw e.terminalError();
+                if (e.result().isSuspended()) {
+                    return ToolResult.error("Nested tool call \"" + nestedName
+                            + "\" cannot suspend; only top-level tool calls are durable");
+                }
                 return e.result();
             };
             var ctx = new AgentTool.Context(

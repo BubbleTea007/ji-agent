@@ -103,6 +103,10 @@ final class StructuredOutput {
                 base.sourcePrefix(),
                 base.resumeFrom());
         AgentResponse response = stream.completeWith(effective);
+        if (response.isSuspended()) {
+            throw new JiException(
+                    JiException.Code.SESSION, "Structured output run was suspended before producing a value");
+        }
         T value = captured.get();
         if (value == null) {
             if (response.stopReason() == StopReason.REFUSAL) {

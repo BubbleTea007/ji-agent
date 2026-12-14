@@ -71,6 +71,8 @@ final class Run {
         boolean started;
         boolean batchTerminated;
         boolean hadToolCalls;
+        boolean suspended;
+        Map<String, String> suspendMetadata = Map.of();
         Handoff.Transfer handoff;
         Message.Assistant reply;
         List<Message.ToolResult> toolResults = List.of();
@@ -264,6 +266,7 @@ final class Run {
             int turn = resumeFrom != null ? resumeFrom.turn() : 0;
             int handoffs = resumeFrom != null ? resumeFrom.handoffs() : 0;
             boolean resumeConsumed = false;
+            boolean suspendedRun = false;
 
             while (true) {
                 if (resumeFrom != null && !resumeConsumed) {
@@ -323,6 +326,12 @@ final class Run {
                 checkAbortOrTimeout();
                 lastOutcome = outcome;
                 last = outcome != null ? outcome.assistant() : null;
+
+                if (tracker.suspended) {
+                    suspendRun(tracker.suspendMetadata, turn, handoffs);
+                    suspendedRun = true;
+                    break;
+                }
 
                 if (last == null || last.isError() || last.isRefusal() || outcome.action() == TurnOutcome.Action.END) {
                     break;
@@ -389,7 +398,8 @@ final class Run {
                     Duration.between(started, Instant.now()),
                     new AgentResponse.Metrics(firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors),
                     logicalRunId,
-                    snapshotBreakdown());
+                    snapshotBreakdown(),
+                    suspendedRun);
         } catch (JiException e) {
             JiException normalized = normalizeTimeout(e);
             throw normalized != null ? normalized : e;
@@ -461,6 +471,8 @@ final class Run {
                     }
                     tracker.batchTerminated = batch.terminated();
                     tracker.handoff = batch.handoff();
+                    tracker.suspended = batch.suspended();
+                    tracker.suspendMetadata = batch.suspendMetadata();
                     if (batch.terminalError() != null) throw batch.terminalError();
                 }
             } else {
@@ -603,6 +615,24 @@ final class Run {
             delta = 1;
         }
         return new ResumeOutcome(batch.terminated(), delta);
+    }
+
+    private void suspendRun(Map<String, String> metadata, int turn, int handoffs) {
+        if (!session.history().supportsCheckpoint()) {
+            throw new JiException(JiException.Code.INVALID_CONFIG, "Session does not support durable suspend");
+        }
+        SessionCheckpoint.View view = session.history().checkpointView();
+        SessionCheckpoint checkpoint = new SessionCheckpoint(
+                logicalRunId,
+                SessionCheckpoint.Phase.SUSPENDED,
+                turn,
+                handoffs,
+                snapshotBreakdown(),
+                Map.of(),
+                metadata);
+        if (!session.history().appendCheckpoint(view.leafId(), checkpoint)) {
+            throw new JiException(JiException.Code.SESSION, "Suspend checkpoint rejected: stale leaf");
+        }
     }
 
     private void applyHandoff(Handoff.Transfer transfer, int count) {

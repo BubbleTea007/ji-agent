@@ -20,7 +20,8 @@ public record AgentResponse(
         Duration duration,
         Metrics metrics,
         String logicalRunId,
-        Map<UsageKey, Usage> usageBreakdown) {
+        Map<UsageKey, Usage> usageBreakdown,
+        boolean suspended) {
 
     public AgentResponse {
         newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
@@ -105,6 +106,11 @@ public record AgentResponse(
         return finalMessage != null && finalMessage.isError();
     }
 
+    /** True when the run stopped at a durable suspension and awaits {@code submitActions(...)}. */
+    public boolean isSuspended() {
+        return suspended;
+    }
+
     public boolean isRefusal() {
         return finalMessage != null && finalMessage.isRefusal();
     }
@@ -116,7 +122,7 @@ public record AgentResponse(
     /** Keeps the diagnostic view compact and avoids logging the full conversation history. */
     @Override
     public String toString() {
-        return "AgentResponse[turns=" + turns + ", stopReason=" + stopReason() + ", usage=" + usage + ", duration="
-                + duration + ", metrics=" + metrics + "]";
+        return "AgentResponse[turns=" + turns + ", stopReason=" + stopReason() + ", suspended=" + suspended + ", usage="
+                + usage + ", duration=" + duration + ", metrics=" + metrics + "]";
     }
 }

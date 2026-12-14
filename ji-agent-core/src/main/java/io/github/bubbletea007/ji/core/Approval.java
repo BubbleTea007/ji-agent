@@ -66,14 +66,21 @@ public final class Approval implements AgentInterceptor {
 
     private final Predicate<ToolCall> predicate;
     private final Handler handler;
+    private final boolean durable;
 
-    private Approval(Predicate<ToolCall> predicate, Handler handler) {
+    private Approval(Predicate<ToolCall> predicate, Handler handler, boolean durable) {
         this.predicate = predicate;
         this.handler = handler;
+        this.durable = durable;
     }
 
     public static Builder builder(Handler handler) {
         return new Builder(handler);
+    }
+
+    /** Durable approval gate: matching tools return {@link ToolResult#suspended} instead of blocking. */
+    public static Builder durable() {
+        return new Builder(null).durable();
     }
 
     public static Handler viaSignalBus(SignalBus bus, Consumer<Request> onPending, Duration timeout) {
@@ -101,6 +108,14 @@ public final class Approval implements AgentInterceptor {
             };
         }
         if (!predicate.test(call)) return next.proceed(call);
+        if (durable) {
+            return ToolResult.suspended(
+                    "Approval required for tool \"" + call.toolCall().name() + "\"",
+                    Map.of(
+                            "toolCallId", call.toolCall().id(),
+                            "tool", call.toolCall().name(),
+                            "reason", "approval"));
+        }
         call.cancellation().throwIfCancelled();
         AgentTool.Annotations annotations =
                 call.tool() != null ? call.tool().metadata().annotations() : AgentTool.Annotations.DEFAULT;
@@ -124,13 +139,20 @@ public final class Approval implements AgentInterceptor {
     public static final class Builder {
         private final Handler handler;
         private Predicate<ToolCall> predicate;
+        private boolean durable;
 
         private Builder(Handler handler) {
-            this.handler = Objects.requireNonNull(handler);
+            this.handler = handler;
         }
 
         private Builder combine(Predicate<ToolCall> next) {
             this.predicate = this.predicate == null ? next : this.predicate.and(next);
+            return this;
+        }
+
+        /** Switches this gate to durable suspend mode; {@code handler} is then unused. */
+        public Builder durable() {
+            this.durable = true;
             return this;
         }
 
@@ -157,7 +179,8 @@ public final class Approval implements AgentInterceptor {
         }
 
         public Approval build() {
-            return new Approval(predicate == null ? c -> true : predicate, handler);
+            if (!durable) Objects.requireNonNull(handler, "handler");
+            return new Approval(predicate == null ? c -> true : predicate, handler, durable);
         }
     }
 }
