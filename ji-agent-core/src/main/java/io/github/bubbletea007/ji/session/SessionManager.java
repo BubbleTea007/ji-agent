@@ -494,6 +494,12 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private SessionState resolveState(SessionLog log, SessionState fallback) {
+        String pendingHandoff = log.pendingHandoffTarget();
+        if (pendingHandoff != null && !pendingHandoff.isBlank()) {
+            String key = pendingHandoff;
+            Agent targetAgent = resolveAgent(key);
+            return SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : key);
+        }
         Optional<SessionState.Snapshot> snapOpt = log.restoredStateSnapshot();
         if (snapOpt.isEmpty()) return fallback;
         SessionState.Snapshot snap = snapOpt.get();

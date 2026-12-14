@@ -11,6 +11,7 @@ import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
@@ -192,6 +193,35 @@ class SuspendResumeMatrixTest {
         assertThat(model.requests()).isEmpty();
         assertThat(session.messages())
                 .anyMatch(message -> message instanceof Message.ToolResult result && result.isError());
+    }
+
+    @Test
+    void handoffCrashRecoversTargetAgentThroughSessionManager() {
+        FauxChatModel triageModel = new FauxChatModel(ModelInfo.of("test", "triage"));
+        FauxChatModel specialistModel = new FauxChatModel(ModelInfo.of("test", "specialist"));
+        Agent specialist = Agent.of(specialistModel, "Specialist");
+        Agent triage = Agent.of(triageModel, "Triage");
+        SessionStore store = SessionStore.inMemory();
+        SessionLog log = new SessionLog(
+                "handoff-agent", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        log.append(Message.user("go"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
+                id,
+                parent,
+                ts,
+                "ji.handoff",
+                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "specialist")));
+
+        try (SessionManager manager = SessionManager.builder(triage, store)
+                        .modelRegistry(ModelRegistry.of(triageModel, specialistModel))
+                        .handoffAgent("specialist", specialist)
+                        .build();
+                AgentSession reopened = manager.open("handoff-agent")) {
+            assertThat(reopened.agent()).isSameAs(specialist);
+            assertThat(reopened.model()).isSameAs(specialistModel);
+            assertThat(reopened.state().activeAgent()).isEqualTo("specialist");
+            assertThat(log.checkpointView().recoveredHandoffs()).isEqualTo(1);
+        }
     }
 
     private void newSession(String... replies) {

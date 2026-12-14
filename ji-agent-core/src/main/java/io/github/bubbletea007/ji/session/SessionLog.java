@@ -262,6 +262,25 @@ final class SessionLog implements AgentSession.History {
                 new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", toolCallId)));
     }
 
+    String pendingHandoffTarget() {
+        lock.lock();
+        try {
+            List<SessionEntry> branch = tree.branch(null);
+            for (int i = branch.size() - 1; i >= 0; i--) {
+                SessionEntry entry = branch.get(i);
+                if (entry instanceof SessionEntry.State) return null;
+                if (entry instanceof SessionEntry.Compaction compaction && compaction.state() != null) return null;
+                if (entry instanceof SessionEntry.Custom custom && "ji.handoff".equals(custom.customType())) {
+                    Object target = custom.data().get("target");
+                    return target instanceof String s && !s.isBlank() ? s : null;
+                }
+            }
+            return null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     @Override
     public SessionCheckpoint.View checkpointView() {
         lock.lock();
