@@ -129,6 +129,43 @@ class SuspendResumeE2ETest {
         }
     }
 
+    @Test
+    void externalToolResultResumesWithoutExecutingTheTool() {
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("c1", "read", Map.of("path", "a.txt"))),
+                        "test",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("done");
+        Agent agent = Agent.builder(model)
+                .tool(readTool())
+                .interceptor(Interceptors.suspendOn(
+                        call -> "read".equals(call.toolCall().name())))
+                .build();
+
+        try (SessionManager manager =
+                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
+            AgentSession session = manager.open("external");
+            assertThat(session.run("go").isSuspended()).isTrue();
+
+            AgentResponse resumed = session.submitActions(new ResumeInput(
+                            List.of(Message.toolResult("c1", "read", "client result", false)), Map.of()))
+                    .complete();
+
+            assertThat(resumed.text()).isEqualTo("done");
+            assertThat(session.messages())
+                    .filteredOn(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .anySatisfy(result -> {
+                        assertThat(result.toolCallId()).isEqualTo("c1");
+                        assertThat(result.content()).contains(Content.text("client result"));
+                    });
+        }
+    }
+
     private static AgentTool<?> readTool() {
         return AgentTool.ofMap(
                 "read",

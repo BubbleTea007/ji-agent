@@ -59,6 +59,28 @@ class SessionLogCheckpointTest {
     }
 
     @Test
+    void conditionalBatchWritesClaimAndExternalResultsTogether() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
+        String leaf = log.checkpointView().leafId();
+        SessionCheckpoint suspended =
+                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of(), Map.of(), Map.of());
+
+        assertThat(log.appendCheckpoint(
+                        leaf, suspended, List.of(Message.toolResult("c1", "read", "client result", false))))
+                .isTrue();
+        assertThat(log.checkpointView().messagesAfterCheckpoint())
+                .singleElement()
+                .isInstanceOf(Message.ToolResult.class);
+
+        int size = log.entries().size();
+        assertThat(log.appendCheckpoint(leaf, suspended, List.of(Message.toolResult("c2", "read", "stale", false))))
+                .isFalse();
+        assertThat(log.entries()).hasSize(size);
+    }
+
+    @Test
     void completedCheckpointResetsRecoveredHandoffsForTheNextRun() {
         SessionLog log = log();
         log.append(Message.user("start"));

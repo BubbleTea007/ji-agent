@@ -303,6 +303,12 @@ final class SessionLog implements AgentSession.History {
 
     @Override
     public boolean appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
+        return appendCheckpoint(expectedLeafId, checkpoint, List.of());
+    }
+
+    @Override
+    public boolean appendCheckpoint(
+            String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
         Objects.requireNonNull(checkpoint, "checkpoint");
         lock.lock();
         try {
@@ -310,16 +316,28 @@ final class SessionLog implements AgentSession.History {
                 throw new JiException(
                         JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append");
             }
-            SessionEntry.Checkpoint entry =
-                    new SessionEntry.Checkpoint(tree.newEntryId(), expectedLeafId, Instant.now(), checkpoint);
+            List<SessionEntry> entries = new ArrayList<>();
+            String parent = expectedLeafId;
+            SessionEntry.Checkpoint checkpointEntry =
+                    new SessionEntry.Checkpoint(tree.newEntryId(), parent, Instant.now(), checkpoint);
+            entries.add(checkpointEntry);
+            parent = checkpointEntry.id();
+            if (toolResults != null) {
+                for (Message.ToolResult result : toolResults) {
+                    SessionEntry.Message resultEntry =
+                            new SessionEntry.Message(tree.newEntryId(), parent, Instant.now(), result);
+                    entries.add(resultEntry);
+                    parent = resultEntry.id();
+                }
+            }
             boolean appended;
             try {
-                appended = store.appendIfLeaf(sessionId, expectedLeafId, List.of(entry));
+                appended = store.appendIfLeaf(sessionId, expectedLeafId, entries);
             } catch (UnsupportedOperationException e) {
                 throw new JiException(
                         JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
             }
-            if (appended) tree.put(entry);
+            if (appended) entries.forEach(tree::put);
             return appended;
         } finally {
             lock.unlock();

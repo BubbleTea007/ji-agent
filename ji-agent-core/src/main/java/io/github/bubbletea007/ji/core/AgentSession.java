@@ -171,6 +171,19 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             throw new UnsupportedOperationException("History does not support checkpoints");
         }
 
+        /**
+         * Atomically appends a checkpoint and externally completed tool results in one conditional
+         * batch. The default falls back to two steps; conditional-capable histories should override.
+         */
+        default boolean appendCheckpoint(
+                String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
+            if (!appendCheckpoint(expectedLeafId, checkpoint)) return false;
+            if (toolResults != null) {
+                for (Message.ToolResult result : toolResults) append(result);
+            }
+            return true;
+        }
+
         default boolean reset() {
             return true;
         }
@@ -577,15 +590,16 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         merged.putAll(input.decisions());
         SessionCheckpoint claimed =
                 checkpoint.withPhase(SessionCheckpoint.Phase.CLAIMED).withDecisions(merged);
+        List<Message.ToolResult> newResults = new ArrayList<>();
+        for (Message.ToolResult result : input.toolResults()) {
+            if (!containsToolResult(result.toolCallId())) newResults.add(result);
+        }
         try {
-            if (!history.appendCheckpoint(view.leafId(), claimed)) {
+            if (!history.appendCheckpoint(view.leafId(), claimed, newResults)) {
                 throw new JiException(JiException.Code.SESSION, "Checkpoint claim rejected: stale leaf");
             }
         } catch (UnsupportedOperationException e) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
-        }
-        for (Message.ToolResult result : input.toolResults()) {
-            if (!containsToolResult(result.toolCallId())) history.append(result);
         }
         SessionCheckpoint.View after = history.checkpointView();
         List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
