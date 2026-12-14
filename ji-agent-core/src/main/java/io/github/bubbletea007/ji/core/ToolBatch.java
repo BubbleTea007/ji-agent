@@ -399,7 +399,7 @@ record ToolBatch(
         }
     }
 
-    private static Handoff.Transfer extractHandoff(ToolResult result) {
+    static Handoff.Transfer extractHandoff(ToolResult result) {
         return result != null
                         && result.terminating()
                         && !result.isError()

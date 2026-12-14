@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
@@ -417,6 +418,125 @@ class SuspendResumeMatrixTest {
 
         AgentResponse second = session.run("next");
         assertThat(second.text()).isEqualTo("next");
+    }
+
+    @Test
+    void softTerminatingSiblingDoesNotSkipApprovedSuspension() {
+        AtomicInteger reads = new AtomicInteger();
+        Message.Assistant calls = new Message.Assistant(
+                List.of(
+                        Content.toolCall("c1", "read", Map.of("path", "a.txt")),
+                        Content.toolCall("c2", "finish", Map.of())),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null);
+        FauxChatModel faux =
+                new FauxChatModel(ModelInfo.of("test", "m")).enqueue(calls).enqueueText("final");
+        AgentTool<?> read = AgentTool.ofMap(
+                "read",
+                "Read a file",
+                Schema.object().required("path", Schema.string("path")).build(),
+                (args, ctx) -> {
+                    reads.incrementAndGet();
+                    return ToolResult.text("content");
+                });
+        Agent agent = Agent.builder(faux)
+                .tool(read)
+                .tool(finishingTool())
+                .interceptor(Approval.durable().forTools("read").build())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+        newSession(agent, faux);
+
+        assertThat(session.run("go").isSuspended()).isTrue();
+        assertThat(log.entries())
+                .noneMatch(entry ->
+                        entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType()));
+
+        AgentResponse response = session.submitActions(
+                        new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
+                .complete();
+
+        assertThat(response.text()).isEqualTo("final");
+        assertThat(reads).hasValue(1);
+        assertThat(faux.requests()).hasSize(2);
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(session.messages())
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && result.text().equals("content"))
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c2")
+                        && result.text().equals("done"));
+    }
+
+    @Test
+    void mixedBatchWithSoftTerminatingSiblingDoesNotWriteTerminationMarker() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m"));
+        faux.enqueue(new Message.Assistant(
+                List.of(
+                        Content.toolCall("c1", "read", Map.of("path", "a.txt")),
+                        Content.toolCall("c2", "finish", Map.of())),
+                "test",
+                "m",
+                Usage.ZERO,
+                StopReason.TOOL_USE,
+                null));
+        faux.enqueueText("next");
+        Agent agent = Agent.builder(faux)
+                .tool(readTool())
+                .tool(finishingTool())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+        newSession(agent, faux);
+
+        AgentResponse response = session.run("go");
+
+        assertThat(response.text()).isEqualTo("next");
+        assertThat(log.entries())
+                .noneMatch(entry ->
+                        entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType()))
+                .noneMatch(SessionEntry.Checkpoint.class::isInstance);
+        assertThat(session.pendingExecution()).isEmpty();
+    }
+
+    @Test
+    void mixedBatchWithoutMarkerRecoversByCallingTheModel() {
+        FauxChatModel faux = new FauxChatModel(ModelInfo.of("test", "m")).enqueueText("recovered");
+        Agent agent = Agent.builder(faux)
+                .tool(readTool())
+                .tool(finishingTool())
+                .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
+                .build();
+        newSession(agent, faux);
+        user("go");
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(
+                id,
+                parent,
+                ts,
+                new Message.Assistant(
+                        List.of(
+                                Content.toolCall("c1", "read", Map.of("path", "a.txt")),
+                                Content.toolCall("c2", "finish", Map.of())),
+                        "test",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null)));
+        result("c1");
+        log.appendEntry((id, parent, ts) ->
+                new SessionEntry.Message(id, parent, ts, Message.toolResult("c2", "finish", "done", false)));
+
+        assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
+        AgentResponse response = session.recover().complete();
+
+        assertThat(response.text()).isEqualTo("recovered");
+        assertThat(faux.requests()).hasSize(1);
+        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
     }
 
     @Test

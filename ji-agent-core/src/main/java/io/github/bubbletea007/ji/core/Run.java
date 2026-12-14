@@ -79,6 +79,16 @@ final class Run {
         Throwable failure;
     }
 
+    /**
+     * Per-batch termination bookkeeping. Hard termination is persisted as soon as the tool result is
+     * observed; a soft (non-error) termination is only persisted once {@link ToolBatch} confirms
+     * that the whole batch terminated, because a mixed or suspended batch must keep running.
+     */
+    private static final class ToolTermination {
+        String softCallId;
+        boolean hardRecorded;
+    }
+
     private Agent agent;
     private final AgentSession session;
     private final Config config;
@@ -472,6 +482,7 @@ final class Run {
                     commit(truncated, true);
                 } else {
                     long toolT0 = System.nanoTime();
+                    ToolTermination termination = new ToolTermination();
                     ToolBatch.Batch batch;
                     try {
                         batch = new ToolBatch(
@@ -487,7 +498,8 @@ final class Run {
                                         agent.executor(),
                                         Map.of())
                                 .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
-                                    recordToolEntry(entry.msg(), entry.result(), entry.usage(), turnToolResults);
+                                    recordToolEntry(
+                                            entry.msg(), entry.result(), entry.usage(), turnToolResults, termination);
                                 });
                     } finally {
                         toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
@@ -497,6 +509,7 @@ final class Run {
                     tracker.suspended = batch.suspended();
                     tracker.suspendMetadata = batch.suspendMetadata();
                     if (batch.terminalError() != null) throw batch.terminalError();
+                    settleSoftTermination(batch, termination);
                 }
             } else {
                 checkAbortOrTimeout();
@@ -612,6 +625,7 @@ final class Run {
         Map<String, AgentTool<?>> callable = new LinkedHashMap<>();
         resolveTools(session.state(), declared, callable);
         List<Message.ToolResult> results = new ArrayList<>();
+        ToolTermination termination = new ToolTermination();
         ToolBatch.Batch batch = new ToolBatch(
                         interceptors,
                         session.id(),
@@ -628,8 +642,9 @@ final class Run {
                         agent.toolExecutionMode(),
                         unpaired,
                         config.parentToolCallId(),
-                        entry -> recordToolEntry(entry.msg(), entry.result(), entry.usage(), results));
+                        entry -> recordToolEntry(entry.msg(), entry.result(), entry.usage(), results, termination));
         if (batch.terminalError() != null) throw batch.terminalError();
+        settleSoftTermination(batch, termination);
         int delta = 0;
         boolean handoffApplied = false;
         if (batch.handoff() != null) {
@@ -696,16 +711,26 @@ final class Run {
         emit.accept(new AgentEvent.Handoff(from, to, transfer.toolName(), transfer.reason(), count));
     }
 
-    private void recordToolEntry(Message.ToolResult msg, ToolResult result, Usage usage, List<Message.ToolResult> out) {
+    private void recordToolEntry(
+            Message.ToolResult msg,
+            ToolResult result,
+            Usage usage,
+            List<Message.ToolResult> out,
+            ToolTermination termination) {
         toolCalls++;
         if (msg.isError()) toolErrors++;
         out.add(msg);
         ToolResult effective = result == null ? ToolResult.text("") : result;
         if (effective.terminating()
-                && !(effective.details() instanceof Handoff.Transfer)
+                && ToolBatch.extractHandoff(effective) == null
                 && session.history().supportsCheckpoint()) {
-            session.history().recordTermination(msg.toolCallId());
-            wroteTermination = true;
+            if (effective.isError()) {
+                session.history().recordTermination(msg.toolCallId());
+                wroteTermination = true;
+                termination.hardRecorded = true;
+            } else {
+                termination.softCallId = msg.toolCallId();
+            }
         }
         commitOne(msg, true);
         if (usage != null && usage.totalTokens() > 0) {
@@ -718,6 +743,19 @@ final class Run {
             String source = "tool:" + msg.toolName();
             session.history().appendUsage(source, provider, modelId, usage);
             recordUsage(source, provider, modelId, usage);
+        }
+    }
+
+    private void settleSoftTermination(ToolBatch.Batch batch, ToolTermination termination) {
+        if (batch.terminalError() == null
+                && batch.terminated()
+                && !batch.suspended()
+                && batch.handoff() == null
+                && !termination.hardRecorded
+                && termination.softCallId != null
+                && session.history().supportsCheckpoint()) {
+            session.history().recordTermination(termination.softCallId);
+            wroteTermination = true;
         }
     }
 
