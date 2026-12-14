@@ -25,7 +25,12 @@ import io.github.bubbletea007.ji.session.SessionManager;
  *
  * <p>By default {@link #of(Path)} exposes {@link ToolsMode#READ_ONLY} path-confined file tools; opt
  * in explicitly via {@link #allTools(Path)} or {@link #withTools(ToolsMode)} ({@link ToolsMode#ALL})
- * to expose {@code write}, {@code edit}, and the non-OS-sandboxed {@code bash} tool.
+ * to expose {@code write}, {@code edit}, and {@code bash}.
+ *
+ * <p><b>Security:</b> {@code confine} covers file tools only. {@code bash} delegates to a
+ * {@link CommandRunner} — the default {@link CommandRunner#host()} executes with the current user's
+ * full authority (filesystem, network, credentials on disk) and performs only best-effort environment
+ * filtering. See {@code docs/security-model.md}.
  */
 public final class Workspace implements AgentPlugin {
     public enum ToolsMode {
@@ -74,7 +79,7 @@ public final class Workspace implements AgentPlugin {
         return of(path);
     }
 
-    /** Creates a workspace explicitly opting into {@link ToolsMode#ALL} (including non-OS-sandboxed {@code bash}). */
+    /** Creates a workspace explicitly opting into {@link ToolsMode#ALL}, including {@code bash} (not an OS sandbox). */
     public static Workspace allTools(Path path) {
         return new Workspace(path, null, ToolsMode.ALL, true, true, false, false, Set.of());
     }

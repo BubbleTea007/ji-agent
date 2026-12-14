@@ -20,14 +20,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import io.github.bubbletea007.ji.ai.BoundedRegex;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
@@ -38,8 +37,12 @@ import io.github.bubbletea007.ji.core.ToolResult;
  *
  * <p>File tools ({@code read}, {@code ls}, {@code find}, {@code grep}, {@code write}, {@code edit})
  * enforce workspace path confinement and symlink-escape checks when {@code confine=true}.
- * The {@code bash} tool executes commands in the workspace directory but is <strong>not
- * OS-sandboxed</strong>.
+ *
+ * <p><b>Security boundary:</b> {@code confine=true} constrains <strong>file tools only</strong>. The
+ * {@code bash} tool delegates to a {@link CommandRunner}; the default {@link CommandRunner#host()}
+ * runs commands as the current user with no OS isolation (no chroot, namespaces, or seccomp), and
+ * environment scrubbing is a best-effort denylist rather than a security boundary. See
+ * {@code docs/security-model.md} before enabling {@link #all(Path, boolean)} in production.
  */
 public final class StandardTools {
     private static final int MAX_OUTPUT_CHARS = 50_000;
@@ -48,12 +51,6 @@ public final class StandardTools {
     private static final int MAX_FIND_RESULTS = 500;
     private static final int MAX_GREP_HITS = 200;
     private static final Duration GREP_LINE_TIMEOUT = Duration.ofMillis(250);
-    private static final boolean IS_WINDOWS =
-            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-    private static final Set<String> SENSITIVE_ENV_PREFIXES =
-            Set.of("OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API_", "AWS_", "AZURE_", "GCP_");
-    private static final Set<String> SENSITIVE_ENV_SUBSTRINGS =
-            Set.of("API_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE_KEY", "CREDENTIAL");
 
     private static final AgentTool.Metadata READ_ONLY_META =
             new AgentTool.Metadata(AgentTool.Annotations.READ_ONLY, AgentTool.Exposure.DIRECT, List.of());
@@ -108,9 +105,36 @@ public final class StandardTools {
 
     public static List<AgentTool<?>> all(
             Path workspace, boolean confine, boolean inheritFullBashEnv, Collection<String> bashEnvAllowlist) {
+        return all(workspace, confine, inheritFullBashEnv, bashEnvAllowlist, CommandRunner.host());
+    }
+
+    public static List<AgentTool<?>> all(
+            Path workspace,
+            boolean confine,
+            boolean inheritFullBashEnv,
+            Collection<String> bashEnvAllowlist,
+            CommandRunner commandRunner) {
+        Set<String> allow = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
+        return all(
+                workspace,
+                confine,
+                inheritFullBashEnv,
+                allow,
+                commandRunner,
+                SandboxPolicy.host(workspace).withEnvironment(inheritFullBashEnv, allow));
+    }
+
+    public static List<AgentTool<?>> all(
+            Path workspace,
+            boolean confine,
+            boolean inheritFullBashEnv,
+            Collection<String> bashEnvAllowlist,
+            CommandRunner commandRunner,
+            SandboxPolicy sandboxPolicy) {
         List<AgentTool<?>> tools = new ArrayList<>(readOnly(workspace, confine));
         Set<String> allow = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
-        WriteToolset writer = new WriteToolset(workspace, confine, inheritFullBashEnv, allow);
+        WriteToolset writer =
+                new WriteToolset(workspace, confine, inheritFullBashEnv, allow, sandboxPolicy, commandRunner);
         tools.add(AgentTool.ofMap(
                         "write",
                         "Create or overwrite a UTF-8 text file.",
@@ -418,14 +442,22 @@ public final class StandardTools {
         }
     }
 
-    record WriteToolset(Path workspace, boolean confine, boolean inheritFullBashEnv, Set<String> bashEnvAllowlist) {
+    record WriteToolset(
+            Path workspace,
+            boolean confine,
+            boolean inheritFullBashEnv,
+            Set<String> bashEnvAllowlist,
+            SandboxPolicy sandboxPolicy,
+            CommandRunner commandRunner) {
         WriteToolset {
             Objects.requireNonNull(workspace, "workspace");
             bashEnvAllowlist = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
+            sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host(workspace) : sandboxPolicy;
+            commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
         }
 
         WriteToolset(Path workspace, boolean confine) {
-            this(workspace, confine, false, Set.of());
+            this(workspace, confine, false, Set.of(), SandboxPolicy.host(workspace), CommandRunner.host());
         }
 
         public ToolResult write(String path, String content) {
@@ -563,103 +595,32 @@ public final class StandardTools {
             ctx.cancellation().throwIfCancelled();
             int timeoutSec =
                     timeoutSeconds.map(v -> Math.max(1, Math.min(600, v))).orElse(60);
-            Process proc = null;
+            SandboxPolicy effective = sandboxPolicy
+                    .withWorkingDirectory(workspace.toAbsolutePath().normalize())
+                    .withMaxDuration(Duration.ofSeconds(timeoutSec));
             try {
-                ProcessBuilder pb = IS_WINDOWS
-                        ? new ProcessBuilder("cmd.exe", "/c", command)
-                        : new ProcessBuilder("/bin/sh", "-c", command);
-                if (!inheritFullBashEnv) {
-                    scrubSensitiveEnv(pb.environment(), bashEnvAllowlist);
+                SandboxPolicy.validate(effective, commandRunner.capabilities());
+                CommandRunner.Result result = commandRunner.run(
+                        new CommandRunner.Command(command, effective.workingDirectory()),
+                        effective,
+                        ctx.cancellation(),
+                        ctx::emitProgress);
+                if (result.timedOut()) {
+                    return ToolResult.error("Command timed out after " + timeoutSec + "s\n" + result.output());
                 }
-                proc = pb.directory(workspace.toAbsolutePath().normalize().toFile())
-                        .redirectErrorStream(true)
-                        .start();
-                Process started = proc;
-                CompletableFuture<String> outputFuture = new CompletableFuture<>();
-                Thread.ofVirtual()
-                        .name("ji-bash-reader")
-                        .start(() -> outputFuture.complete(readCappedStream(started, ctx)));
-                try (CancellationToken.Subscription ignored =
-                        ctx.cancellation().onCancel(() -> killProcessTree(started))) {
-                    boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
-                    if (ctx.cancellation().isCancelled()) {
-                        killProcessTree(proc);
-                        ctx.cancellation().throwIfCancelled();
-                    }
-                    if (!finished) {
-                        killProcessTree(proc);
-                        String partial = outputFuture
-                                .completeOnTimeout("", 1, TimeUnit.SECONDS)
-                                .join();
-                        return ToolResult.error("Command timed out after " + timeoutSec + "s\n" + partial);
-                    }
-                    String output = outputFuture
-                            .completeOnTimeout("", 2, TimeUnit.SECONDS)
-                            .join();
-                    return proc.exitValue() != 0
-                            ? ToolResult.error("Exit code " + proc.exitValue() + "\n" + output)
-                            : ToolResult.text(output);
-                }
-            } catch (InterruptedException e) {
-                if (proc != null) killProcessTree(proc);
-                Thread.currentThread().interrupt();
-                return ToolResult.error("Command interrupted");
-            } catch (IOException e) {
+                return result.exitCode() != 0
+                        ? ToolResult.error("Exit code " + result.exitCode() + "\n" + result.output())
+                        : ToolResult.text(result.output());
+            } catch (JiException e) {
+                if (e.is(JiException.Code.ABORTED)) throw e;
+                return ToolResult.error(e.getMessage());
+            } catch (RuntimeException e) {
                 return ToolResult.error("Failed to execute command: " + e.getMessage());
             }
         }
 
-        private static String readCappedStream(Process proc, AgentTool.Context ctx) {
-            StringBuilder buf = new StringBuilder();
-            long droppedChars = 0;
-            try (var reader = new java.io.InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8)) {
-                char[] chunk = new char[4096];
-                int n;
-                while ((n = reader.read(chunk)) != -1) {
-                    int remaining = MAX_OUTPUT_CHARS - buf.length();
-                    if (remaining > 0) {
-                        int take = Math.min(remaining, n);
-                        ctx.emitProgress(new String(chunk, 0, take));
-                        buf.append(chunk, 0, take);
-                        droppedChars += (n - take);
-                    } else {
-                        droppedChars += n;
-                    }
-                }
-            } catch (IOException ignored) {
-            }
-            if (droppedChars > 0)
-                buf.append("\n... [truncated ").append(droppedChars).append(" chars]");
-            return buf.toString();
-        }
-
-        private static void killProcessTree(Process proc) {
-            try {
-                proc.descendants().forEach(ProcessHandle::destroyForcibly);
-            } catch (Exception ignored) {
-            }
-            proc.destroyForcibly();
-        }
-
         static void scrubSensitiveEnv(Map<String, String> env, Set<String> allowlist) {
-            Set<String> allowedUpper = new HashSet<>();
-            if (allowlist != null) {
-                for (String a : allowlist) {
-                    if (a != null) allowedUpper.add(a.toUpperCase(Locale.ROOT));
-                }
-            }
-            env.keySet().removeIf(name -> {
-                if (name == null) return false;
-                String upper = name.toUpperCase(Locale.ROOT);
-                if (allowedUpper.contains(upper)) return false;
-                for (String prefix : SENSITIVE_ENV_PREFIXES) {
-                    if (upper.startsWith(prefix)) return true;
-                }
-                for (String sub : SENSITIVE_ENV_SUBSTRINGS) {
-                    if (upper.contains(sub)) return true;
-                }
-                return false;
-            });
+            HostCommandRunner.scrubSensitiveEnv(env, allowlist);
         }
     }
 }
