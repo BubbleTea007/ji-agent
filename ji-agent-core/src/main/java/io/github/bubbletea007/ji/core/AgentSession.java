@@ -71,6 +71,37 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         default void appendUsage(String source, String provider, String modelId, Usage usage) {}
 
+        /**
+         * Whether this history can persist durable checkpoints. Only histories backed by a store
+         * with conditional append support may return {@code true}; in-memory histories must not.
+         */
+        default boolean supportsCheckpoint() {
+            return false;
+        }
+
+        /**
+         * Persists a handoff control-plane marker so {@code maxHandoffs} survives a crash.
+         * Implementations returning {@code true} from {@link #supportsCheckpoint()} must override
+         * this method; the default is fail-closed for them.
+         */
+        default void recordHandoff(String targetAgentKey, String toolName, String reason, int count) {
+            if (supportsCheckpoint()) {
+                throw new UnsupportedOperationException("History supporting checkpoints must implement recordHandoff");
+            }
+        }
+
+        /**
+         * Persists a tool-level termination marker so a resumed run does not re-enter the model loop.
+         * Implementations returning {@code true} from {@link #supportsCheckpoint()} must override
+         * this method; the default is fail-closed for them.
+         */
+        default void recordTermination(String toolCallId) {
+            if (supportsCheckpoint()) {
+                throw new UnsupportedOperationException(
+                        "History supporting checkpoints must implement recordTermination");
+            }
+        }
+
         default boolean reset() {
             return true;
         }

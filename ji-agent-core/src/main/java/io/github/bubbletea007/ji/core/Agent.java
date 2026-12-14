@@ -200,16 +200,21 @@ public final class Agent implements AgentRunner {
                 SUBAGENT_SCHEMA,
                 args -> new SubagentInput(args != null && args.get("task") instanceof String s ? s : ""),
                 (input, ctx) -> {
+                    UsageSink sink = ctx.runContext().get(Run.USAGE_SINK_KEY);
+                    String parentPrefix = ctx.runContext().get(Run.USAGE_PREFIX_KEY);
+                    String prefix = (parentPrefix == null || parentPrefix.isEmpty())
+                            ? "tool:" + name
+                            : parentPrefix + "/tool:" + name;
                     AgentStream s = stream(input.task())
                             .cancellation(ctx.cancellation())
                             .parentToolCallId(ctx.toolCallId());
+                    if (sink != null) s.usage(sink, prefix);
                     if (overrideOptions != null) s.options(overrideOptions);
                     AgentResponse res = s.complete();
-                    if (res.isError()) {
-                        String msg = res.errorMessage().orElse("Subagent failed");
-                        return ToolResult.error(msg).withUsage(res.usage()).withDetails(res);
-                    }
-                    return ToolResult.text(res.text()).withUsage(res.usage()).withDetails(res);
+                    String msg = res.isError() ? res.errorMessage().orElse("Subagent failed") : res.text();
+                    ToolResult base = res.isError() ? ToolResult.error(msg) : ToolResult.text(msg);
+                    ToolResult withDetails = base.withDetails(res);
+                    return sink == null ? withDetails.withUsage(res.usage()) : withDetails;
                 });
     }
 

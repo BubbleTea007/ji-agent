@@ -4,12 +4,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +43,8 @@ import io.github.bubbletea007.ji.core.AgentInterceptor.TurnOutcome;
  */
 final class Run {
     static final RunContext.Key<Consumer<Throwable>> ERROR_HANDLER_KEY = RunContext.Key.of("ji.internal.errorHandler");
+    static final RunContext.Key<UsageSink> USAGE_SINK_KEY = RunContext.Key.of("ji.internal.usageSink");
+    static final RunContext.Key<String> USAGE_PREFIX_KEY = RunContext.Key.of("ji.internal.usagePrefix");
 
     record Config(
             ChatOptions options,
@@ -48,13 +52,16 @@ final class Run {
             List<AgentInterceptor> extraInterceptors,
             List<Consumer<AgentEvent>> eventListeners,
             CancellationToken cancellation,
-            String parentToolCallId) {
-        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null);
+            String parentToolCallId,
+            UsageSink usageSink,
+            String sourcePrefix) {
+        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null, null, "");
 
         Config {
             extraTools = extraTools == null ? List.of() : List.copyOf(extraTools);
             extraInterceptors = extraInterceptors == null ? List.of() : List.copyOf(extraInterceptors);
             eventListeners = eventListeners == null ? List.of() : List.copyOf(eventListeners);
+            sourcePrefix = sourcePrefix == null ? "" : sourcePrefix;
         }
     }
 
@@ -84,7 +91,11 @@ final class Run {
     private final List<Message> newMessages = new ArrayList<>();
     private String runPromptBase;
     private String runPromptOverride;
-    private Usage totalUsage = Usage.ZERO;
+    private final AtomicReference<Usage> totalUsage = new AtomicReference<>(Usage.ZERO);
+    private final Map<UsageKey, AtomicReference<Usage>> usageBreakdown = new ConcurrentHashMap<>();
+    private final AtomicReference<JiException> budgetExceeded = new AtomicReference<>();
+    private final String logicalRunId = UUID.randomUUID().toString();
+    private final UsageSink childUsageSink = this::recordChildUsage;
     private long firstTokenMs = -1;
     private long modelDurationMs;
     private long toolDurationMs;
@@ -100,6 +111,8 @@ final class Run {
         this.interceptors = mergeInterceptors(agent, config);
         Consumer<Throwable> onError = err -> session.agent().reportError(err);
         this.runContext.set(ERROR_HANDLER_KEY, onError);
+        this.runContext.set(USAGE_SINK_KEY, childUsageSink);
+        this.runContext.set(USAGE_PREFIX_KEY, config.sourcePrefix());
         AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit, onError);
         for (Consumer<AgentEvent> listener : config.eventListeners()) {
             downstream = downstream.andThen(AgentEvent.Listener.safe(listener, onError));
@@ -307,6 +320,12 @@ final class Run {
                     this.interceptors = mergeInterceptors(to, config);
                     this.runPromptBase = null;
                     this.runPromptOverride = null;
+                    session.history()
+                            .recordHandoff(
+                                    tracker.handoff.agentKey(),
+                                    tracker.handoff.toolName(),
+                                    tracker.handoff.reason(),
+                                    handoffs);
                     session.switchAgent(to, tracker.handoff.agentKey(), tracker.handoff.inputFilter());
                     this.history = new ArrayList<>(session.visibleHistory());
                     emit.accept(new AgentEvent.Handoff(
@@ -351,10 +370,12 @@ final class Run {
                     last,
                     newMessages,
                     session.history().snapshot(),
-                    totalUsage,
+                    totalUsage.get(),
                     turn,
                     Duration.between(started, Instant.now()),
-                    new AgentResponse.Metrics(firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors));
+                    new AgentResponse.Metrics(firstTokenMs, modelDurationMs, toolDurationMs, toolCalls, toolErrors),
+                    logicalRunId,
+                    snapshotBreakdown());
         } catch (JiException e) {
             JiException normalized = normalizeTimeout(e);
             throw normalized != null ? normalized : e;
@@ -386,7 +407,7 @@ final class Run {
                     invokeModel(tc.turn(), effState, declared, callable, modelStarted, activeModelInfo);
             turnReply = reply;
             tracker.reply = reply;
-            totalUsage = totalUsage.plus(reply.usage());
+            recordUsage(mainSource(), reply.provider(), reply.model(), reply.usage());
             commitOne(reply, !modelStarted.get());
 
             List<Content.ToolCall> calls = reply.isError() ? List.of() : reply.toolCalls();
@@ -420,6 +441,13 @@ final class Run {
                                     toolCalls++;
                                     if (msg.isError()) toolErrors++;
                                     turnToolResults.add(msg);
+                                    ToolResult result = entry.result();
+                                    if (result != null
+                                            && result.terminating()
+                                            && !result.isError()
+                                            && !(result.details() instanceof Handoff.Transfer)) {
+                                        session.history().recordTermination(msg.toolCallId());
+                                    }
                                     commitOne(msg, true);
                                     if (entry.usage() != null && entry.usage().totalTokens() > 0) {
                                         String provider = null;
@@ -429,15 +457,14 @@ final class Run {
                                             provider = sub.finalMessage().provider();
                                             modelId = sub.finalMessage().model();
                                         }
-                                        session.history()
-                                                .appendUsage(
-                                                        "tool:" + msg.toolName(), provider, modelId, entry.usage());
+                                        String source = "tool:" + msg.toolName();
+                                        session.history().appendUsage(source, provider, modelId, entry.usage());
+                                        recordUsage(source, provider, modelId, entry.usage());
                                     }
                                 });
                     } finally {
                         toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
                     }
-                    totalUsage = totalUsage.plus(batch.usage());
                     tracker.batchTerminated = batch.terminated();
                     tracker.handoff = batch.handoff();
                     if (batch.terminalError() != null) throw batch.terminalError();
@@ -453,7 +480,7 @@ final class Run {
                     reply,
                     tracker.toolResults,
                     history,
-                    totalUsage,
+                    totalUsage.get(),
                     cancel,
                     runContext,
                     TurnOutcome.Action.DEFAULT,
@@ -462,7 +489,7 @@ final class Run {
             livePartial = null;
             JiException normalized = normalizeTimeout(error);
             if (turnReply == null) {
-                boolean isAborted = cancel.isCancelled() && !timedOut.get();
+                boolean isAborted = cancel.isCancelled() && !timedOut.get() && budgetExceeded.get() == null;
                 ModelInfo info = activeModelInfo.get();
                 String errMsg = normalized != null ? normalized.getMessage() : ToolBatch.messageOf(error);
                 turnReply = new Message.Assistant(
@@ -483,7 +510,7 @@ final class Run {
                     turnReply,
                     tracker.toolResults,
                     history,
-                    totalUsage,
+                    totalUsage.get(),
                     cancel,
                     runContext,
                     TurnOutcome.Action.END,
@@ -491,9 +518,60 @@ final class Run {
         }
     }
 
+    private void recordUsage(String source, String provider, String modelId, Usage usage) {
+        if (usage == null || usage.totalTokens() <= 0) return;
+        totalUsage.accumulateAndGet(usage, Usage::plus);
+        usageBreakdown
+                .computeIfAbsent(new UsageKey(source, provider, modelId), ignored -> new AtomicReference<>(Usage.ZERO))
+                .accumulateAndGet(usage, Usage::plus);
+        UsageSink upstream = config.usageSink();
+        if (upstream != null) upstream.record(source, provider, modelId, usage);
+    }
+
+    private void recordChildUsage(String source, String provider, String modelId, Usage usage) {
+        if (usage == null || usage.totalTokens() <= 0) return;
+        totalUsage.accumulateAndGet(usage, Usage::plus);
+        usageBreakdown
+                .computeIfAbsent(new UsageKey(source, provider, modelId), ignored -> new AtomicReference<>(Usage.ZERO))
+                .accumulateAndGet(usage, Usage::plus);
+        session.history().appendUsage(source, provider, modelId, usage);
+        UsageSink upstream = config.usageSink();
+        if (upstream != null) upstream.record(source, provider, modelId, usage);
+        checkBudget();
+    }
+
+    private void checkBudget() {
+        long max = agent.maxTotalTokens();
+        if (max > 0 && totalUsage.get().totalTokens() >= max) {
+            JiException exceeded =
+                    new JiException(JiException.Code.BUDGET_EXCEEDED, "Exceeded maxTotalTokens (" + max + ")");
+            if (budgetExceeded.compareAndSet(null, exceeded)) cancel.cancel();
+        }
+    }
+
+    private String mainSource() {
+        return config.sourcePrefix().isEmpty() ? "model" : config.sourcePrefix();
+    }
+
+    private String compactionSource() {
+        return config.sourcePrefix().isEmpty() ? "compaction" : config.sourcePrefix() + "/compaction";
+    }
+
+    private Map<UsageKey, Usage> snapshotBreakdown() {
+        Map<UsageKey, Usage> snapshot = new HashMap<>();
+        usageBreakdown.forEach((key, value) -> snapshot.put(key, value.get()));
+        return Map.copyOf(snapshot);
+    }
+
+    private static String detailString(Compaction compaction, String key) {
+        if (compaction == null || compaction.details() == null) return "";
+        Object value = compaction.details().get(key);
+        return value instanceof String s ? s : "";
+    }
+
     private void commitSkippedToolCalls(List<Content.ToolCall> calls, List<Message.ToolResult> out) {
         String parentId = config.parentToolCallId();
-        String reason = timedOut.get() ? "Operation timed out" : "Operation aborted";
+        String reason = abortReason();
         for (Content.ToolCall call : calls) {
             emit.accept(new AgentEvent.ToolExecutionStart(call, parentId));
             ToolResult err = ToolResult.error(reason);
@@ -507,10 +585,21 @@ final class Run {
     }
 
     private JiException normalizeTimeout(Throwable error) {
-        if (error instanceof JiException e && timedOut.get() && e.is(JiException.Code.ABORTED)) {
-            return new JiException(JiException.Code.TIMEOUT, "Run exceeded " + agent.runTimeout(), e);
+        if (error instanceof JiException e && e.is(JiException.Code.ABORTED)) {
+            if (timedOut.get()) {
+                return new JiException(JiException.Code.TIMEOUT, "Run exceeded " + agent.runTimeout(), e);
+            }
+            JiException budget = budgetExceeded.get();
+            if (budget != null) return budget;
         }
         return null;
+    }
+
+    private String abortReason() {
+        if (timedOut.get()) return "Operation timed out";
+        JiException budget = budgetExceeded.get();
+        if (budget != null) return budget.getMessage();
+        return "Operation aborted";
     }
 
     private void resolveTools(
@@ -588,13 +677,20 @@ final class Run {
                 resolveTurnOptions(state.thinkingLevel()),
                 session.id());
         var binding = new ModelCall.CompactionBinding(() -> session.history().snapshot(), (compReq, summarizer) -> {
-            AtomicReference<Usage> compactUsage = new AtomicReference<>();
+            AtomicReference<Compaction> appliedCompaction = new AtomicReference<>();
             Optional<List<Message>> applied = session.history().compact(compReq, () -> {
                 Compaction c = summarizer.get();
-                if (c != null) compactUsage.set(c.usage());
+                if (c != null) appliedCompaction.set(c);
                 return c;
             });
-            if (compactUsage.get() != null) totalUsage = totalUsage.plus(compactUsage.get());
+            Compaction compaction = appliedCompaction.get();
+            if (compaction != null) {
+                recordUsage(
+                        compactionSource(),
+                        detailString(compaction, "provider"),
+                        detailString(compaction, "modelId"),
+                        compaction.usage());
+            }
             applied.ifPresent(compacted -> {
                 history.clear();
                 history.addAll(compacted);
@@ -659,6 +755,8 @@ final class Run {
 
     private void checkAbortOrTimeout() {
         if (timedOut.get()) throw new JiException(JiException.Code.TIMEOUT, "Run exceeded " + agent.runTimeout());
+        JiException budget = budgetExceeded.get();
+        if (budget != null) throw budget;
         if (cancel.isCancelled()) throw new JiException(JiException.Code.ABORTED, "Agent run aborted");
     }
 
@@ -667,7 +765,7 @@ final class Run {
         if (agent.maxTurns() > 0 && turns >= agent.maxTurns()) {
             throw new JiException(JiException.Code.BUDGET_EXCEEDED, "Exceeded maxTurns (" + agent.maxTurns() + ")");
         }
-        if (agent.maxTotalTokens() > 0 && totalUsage.totalTokens() >= agent.maxTotalTokens()) {
+        if (agent.maxTotalTokens() > 0 && totalUsage.get().totalTokens() >= agent.maxTotalTokens()) {
             throw new JiException(
                     JiException.Code.BUDGET_EXCEEDED, "Exceeded maxTotalTokens (" + agent.maxTotalTokens() + ")");
         }

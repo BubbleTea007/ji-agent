@@ -6,6 +6,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import io.github.bubbletea007.ji.ai.Chain;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.AgentSession;
@@ -219,6 +220,28 @@ final class SessionLog implements AgentSession.History {
     public void appendUsage(String source, String provider, String modelId, Usage usage) {
         Objects.requireNonNull(usage, "usage");
         appendEntry((id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage));
+    }
+
+    @Override
+    public boolean supportsCheckpoint() {
+        return store.supportsConditionalAppend();
+    }
+
+    @Override
+    public void recordHandoff(String targetAgentKey, String toolName, String reason, int count) {
+        appendEntry((id, parent, ts) -> new SessionEntry.Custom(
+                id,
+                parent,
+                ts,
+                "ji.handoff",
+                JsonCodec.obj("count", count, "target", targetAgentKey, "tool", toolName, "reason", reason)));
+    }
+
+    @Override
+    public void recordTermination(String toolCallId) {
+        if (toolCallId == null || toolCallId.isBlank()) return;
+        appendEntry((id, parent, ts) ->
+                new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", toolCallId)));
     }
 
     @Override

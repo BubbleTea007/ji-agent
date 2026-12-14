@@ -2,6 +2,7 @@ package io.github.bubbletea007.ji.core;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -17,7 +18,9 @@ public record AgentResponse(
         Usage usage,
         int turns,
         Duration duration,
-        Metrics metrics) {
+        Metrics metrics,
+        String logicalRunId,
+        Map<UsageKey, Usage> usageBreakdown) {
 
     public AgentResponse {
         newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
@@ -25,6 +28,8 @@ public record AgentResponse(
         usage = usage == null ? Usage.ZERO : usage;
         duration = duration == null ? Duration.ZERO : duration;
         metrics = metrics == null ? Metrics.EMPTY : metrics;
+        logicalRunId = logicalRunId == null || logicalRunId.isBlank() ? null : logicalRunId;
+        usageBreakdown = usageBreakdown == null ? Map.of() : Map.copyOf(usageBreakdown);
     }
 
     /**

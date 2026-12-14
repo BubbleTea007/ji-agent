@@ -171,7 +171,12 @@ public final class Compactor implements AgentInterceptor {
         if (summary.isEmpty()) {
             throw new JiException(JiException.Code.SESSION, "Compaction summarizer returned an empty summary");
         }
-        return new Compaction(summary, split, estimateTokens(messages), reply.usage(), null);
+        return new Compaction(
+                summary,
+                split,
+                estimateTokens(messages),
+                reply.usage(),
+                JsonCodec.obj("provider", reply.provider(), "modelId", reply.model()));
     }
 
     private static final Pattern OVERFLOW_PATTERN =

@@ -178,6 +178,27 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     @Override
+    public boolean supportsConditionalAppend() {
+        return true;
+    }
+
+    @Override
+    public boolean appendIfLeaf(String sessionId, String expectedLeafId, List<? extends SessionEntry> entries) {
+        Objects.requireNonNull(entries, "entries");
+        StringBuilder batch = new StringBuilder();
+        for (SessionEntry entry : entries) {
+            batch.append(Objects.requireNonNull(entry, "entry").toJson()).append('\n');
+        }
+        return withLock(
+                sessionId, "conditional append", file -> conditionalAppendRaw(file, expectedLeafId, batch.toString()));
+    }
+
+    @Override
+    public boolean leaseSupported() {
+        return false;
+    }
+
+    @Override
     public void delete(String sessionId) {
         withLock(sessionId, "delete", file -> {
             Files.deleteIfExists(file);
@@ -232,6 +253,18 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     private void appendRaw(Path file, String payload) throws IOException {
+        ensureFile(file);
+        byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+        try (FileChannel ch = openChannelNoFollow(
+                        file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                FileLock ignored = ch.lock()) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) ch.write(buf);
+            if (fsync) ch.force(false);
+        }
+    }
+
+    private void ensureFile(Path file) throws IOException {
         ensureNoSymlink(file);
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
             try {
@@ -247,13 +280,46 @@ public final class JsonlSessionStore implements SessionStore {
             }
         }
         ensureNoSymlink(file);
-        byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private boolean conditionalAppendRaw(Path file, String expectedLeafId, String payload) throws IOException {
+        ensureFile(file);
         try (FileChannel ch = openChannelNoFollow(
-                        file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                        file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock ignored = ch.lock()) {
+            if (!Objects.equals(expectedLeafId, lastEntryIdLocked(ch))) return false;
+            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            ch.position(ch.size());
             ByteBuffer buf = ByteBuffer.wrap(bytes);
             while (buf.hasRemaining()) ch.write(buf);
             if (fsync) ch.force(false);
+            return true;
+        }
+    }
+
+    private static String lastEntryIdLocked(FileChannel ch) throws IOException {
+        long size = ch.size();
+        if (size <= 0) return null;
+        long contentEnd = lastContentByteOffset(ch, size);
+        if (contentEnd < 0) return null;
+        long lineStart = lastNewlineOffset(ch, contentEnd) + 1;
+        int length = Math.toIntExact(contentEnd + 1 - lineStart);
+        if (length <= 0) return null;
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        ch.position(lineStart);
+        while (buf.hasRemaining() && ch.read(buf) >= 0) {
+            // FileChannel.read may perform short reads; keep filling.
+        }
+        String line = new String(buf.array(), 0, buf.position(), StandardCharsets.UTF_8).strip();
+        if (line.isEmpty()) return null;
+        try {
+            SessionEntry entry = SessionEntry.fromJson(line);
+            if (entry instanceof SessionEntry.Unknown unknown && SessionHeader.TYPE.equals(unknown.rawType())) {
+                return null;
+            }
+            return entry.id();
+        } catch (JiException e) {
+            return null;
         }
     }
 

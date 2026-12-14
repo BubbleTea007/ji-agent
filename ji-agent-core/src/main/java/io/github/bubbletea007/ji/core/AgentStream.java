@@ -33,6 +33,8 @@ public final class AgentStream {
     private ChatOptions optionOverrides;
     private CancellationToken cancellation;
     private String parentToolCallId;
+    private UsageSink usageSink;
+    private String sourcePrefix = "";
 
     AgentStream(BooleanSupplier hasBaseTools, Executor executor, Function<Run.Config, AgentResponse> runner) {
         this.hasBaseTools = Objects.requireNonNull(hasBaseTools);
@@ -116,6 +118,12 @@ public final class AgentStream {
         return this;
     }
 
+    AgentStream usage(UsageSink sink, String prefix) {
+        usageSink = sink;
+        sourcePrefix = prefix == null ? "" : prefix;
+        return this;
+    }
+
     public AgentResponse complete() {
         return runner.apply(buildConfig());
     }
@@ -144,7 +152,9 @@ public final class AgentStream {
                         base.extraInterceptors(),
                         base.eventListeners(),
                         asyncCancel,
-                        base.parentToolCallId())));
+                        base.parentToolCallId(),
+                        base.usageSink(),
+                        base.sourcePrefix())));
     }
 
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(Class<T> type) {
@@ -162,6 +172,8 @@ public final class AgentStream {
             snapshot.optionOverrides = base.options();
             snapshot.cancellation = asyncCancel;
             snapshot.parentToolCallId = base.parentToolCallId();
+            snapshot.usageSink = base.usageSink();
+            snapshot.sourcePrefix = base.sourcePrefix();
             return snapshot.complete(type, mode);
         });
     }
@@ -201,6 +213,8 @@ public final class AgentStream {
                 List.copyOf(extraInterceptors),
                 List.copyOf(eventListeners),
                 cancellation,
-                parentToolCallId);
+                parentToolCallId,
+                usageSink,
+                sourcePrefix);
     }
 }

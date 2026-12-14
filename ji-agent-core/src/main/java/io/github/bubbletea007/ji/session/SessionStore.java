@@ -35,6 +35,29 @@ public interface SessionStore {
         return loadHeader(sessionId).map(SessionHeader::timestamp);
     }
 
+    /**
+     * Whether this store can atomically append only when {@code expectedLeafId} is still the current
+     * leaf. Stores returning {@code false} must not be used for durable suspend/resume.
+     */
+    default boolean supportsConditionalAppend() {
+        return false;
+    }
+
+    /**
+     * Atomically appends {@code entries} only when {@code expectedLeafId} has no children.
+     *
+     * @return {@code true} when appended, {@code false} when the expected leaf is stale
+     * @throws UnsupportedOperationException when {@link #supportsConditionalAppend()} is false
+     */
+    default boolean appendIfLeaf(String sessionId, String expectedLeafId, List<? extends SessionEntry> entries) {
+        throw new UnsupportedOperationException("SessionStore does not support conditional append");
+    }
+
+    /** Whether this store can fence concurrent writers across hosts. JSONL is single-host only. */
+    default boolean leaseSupported() {
+        return false;
+    }
+
     static SessionStore inMemory() {
         return new SessionStore() {
             private final ConcurrentHashMap<String, SessionHeader> headers = new ConcurrentHashMap<>();
@@ -86,6 +109,30 @@ public interface SessionStore {
                     updatedAt.put(id, copy.getLast().timestamp());
                     return target;
                 });
+            }
+
+            @Override
+            public boolean supportsConditionalAppend() {
+                return true;
+            }
+
+            @Override
+            public boolean appendIfLeaf(String id, String expectedLeafId, List<? extends SessionEntry> entries) {
+                Objects.requireNonNull(id, "sessionId");
+                List<SessionEntry> copy = List.copyOf(Objects.requireNonNull(entries, "entries"));
+                boolean[] appended = {false};
+                data.compute(id, (k, list) -> {
+                    String leaf = list == null || list.isEmpty()
+                            ? null
+                            : list.getLast().id();
+                    if (!Objects.equals(expectedLeafId, leaf)) return list;
+                    List<SessionEntry> target = list != null ? list : new ArrayList<>();
+                    target.addAll(copy);
+                    if (!copy.isEmpty()) updatedAt.put(id, copy.getLast().timestamp());
+                    appended[0] = true;
+                    return target;
+                });
+                return appended[0];
             }
 
             @Override

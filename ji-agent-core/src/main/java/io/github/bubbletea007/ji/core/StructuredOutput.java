@@ -93,7 +93,14 @@ final class StructuredOutput {
         }));
 
         Run.Config effective = new Run.Config(
-                options, tools, interceptors, base.eventListeners(), base.cancellation(), base.parentToolCallId());
+                options,
+                tools,
+                interceptors,
+                base.eventListeners(),
+                base.cancellation(),
+                base.parentToolCallId(),
+                base.usageSink(),
+                base.sourcePrefix());
         AgentResponse response = stream.completeWith(effective);
         T value = captured.get();
         if (value == null) {
