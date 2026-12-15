@@ -201,7 +201,8 @@ class JiSessionTest {
                 List.of(
                         Message.user("A".repeat(200)),
                         Message.assistant("B".repeat(200)),
-                        Message.user("C".repeat(200))))) {
+                        Message.user("C".repeat(200)),
+                        Message.assistant("D".repeat(200))))) {
             assertThat(s.stream("next").onEvent(evs::add).complete().text()).isEqualTo("Recovered ok");
         }
         assertThat(evs)

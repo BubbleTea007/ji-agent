@@ -121,38 +121,54 @@ public final class JsonlSessionStore implements SessionStore {
 
     @Override
     public List<SessionEntry> load(String sessionId) {
-        return withLock(sessionId, "read", file -> {
-            ensureNoSymlink(file);
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return List.of();
-            List<SessionEntry> result = new ArrayList<>();
-            boolean truncatedTail = false;
-            try (var reader = new BufferedReader(new InputStreamReader(
-                    Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
-                String current = nextNonBlank(reader);
-                boolean first = true;
-                while (current != null) {
-                    String next = nextNonBlank(reader);
-                    try {
-                        SessionEntry entry = SessionEntry.fromJson(current);
-                        if (!(first
-                                && entry instanceof SessionEntry.Unknown u
-                                && SessionHeader.TYPE.equals(u.rawType()))) {
-                            result.add(entry);
-                        }
-                    } catch (JiException e) {
-                        if (next == null) {
-                            truncatedTail = true;
-                            break;
-                        }
-                        throw e;
-                    }
-                    first = false;
-                    current = next;
+        return withLock(sessionId, "read", file -> readSession(file).entries());
+    }
+
+    @Override
+    public SessionStore.SessionData loadSession(String sessionId) {
+        return withLock(sessionId, "read", this::readSession);
+    }
+
+    private SessionStore.SessionData readSession(Path file) throws IOException {
+        ensureNoSymlink(file);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            return new SessionStore.SessionData(Optional.empty(), List.of());
+        }
+        Optional<SessionHeader> header = Optional.empty();
+        List<SessionEntry> result = new ArrayList<>();
+        boolean truncatedTail = false;
+        try (var reader = new BufferedReader(
+                new InputStreamReader(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
+            String current = nextNonBlank(reader);
+            if (current != null) {
+                try {
+                    header = Optional.of(SessionHeader.fromJson(current));
+                    current = nextNonBlank(reader);
+                } catch (JiException headerError) {
+                    // Headerless or legacy first-entry line: parse it as an ordinary entry below.
                 }
             }
-            if (truncatedTail) truncateTrailingCorruptLine(file);
-            return List.copyOf(result);
-        });
+            while (current != null) {
+                String next = nextNonBlank(reader);
+                try {
+                    SessionEntry entry = SessionEntry.fromJson(current);
+                    if (!(header.isEmpty()
+                            && entry instanceof SessionEntry.Unknown u
+                            && SessionHeader.TYPE.equals(u.rawType()))) {
+                        result.add(entry);
+                    }
+                } catch (JiException e) {
+                    if (next == null) {
+                        truncatedTail = true;
+                        break;
+                    }
+                    throw e;
+                }
+                current = next;
+            }
+        }
+        if (truncatedTail) truncateTrailingCorruptLine(file);
+        return new SessionStore.SessionData(header, result);
     }
 
     @Override
@@ -369,25 +385,43 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
+    private static final int REVERSE_SCAN_BLOCK = 4096;
+
     /** Returns the offset of the last byte that is not JSONL-insignificant whitespace, or {@code -1}. */
     private static long lastContentByteOffset(FileChannel ch, long size) throws IOException {
-        ByteBuffer one = ByteBuffer.allocate(1);
-        for (long pos = size - 1; pos >= 0; pos--) {
-            one.clear();
-            ch.position(pos).read(one);
-            byte b = one.get(0);
-            if (b != '\n' && b != '\r' && b != ' ' && b != '\t') return pos;
-        }
-        return -1;
+        long found = scanBackward(ch, size - 1, b -> b != '\n' && b != '\r' && b != ' ' && b != '\t');
+        return found < 0 ? -1 : found;
     }
 
     /** Returns the offset of the newline terminating the previous line, or {@code -1} when absent. */
     private static long lastNewlineOffset(FileChannel ch, long contentEnd) throws IOException {
-        ByteBuffer one = ByteBuffer.allocate(1);
-        for (long pos = contentEnd - 1; pos >= 0; pos--) {
-            one.clear();
-            ch.position(pos).read(one);
-            if (one.get(0) == '\n') return pos;
+        return scanBackward(ch, contentEnd - 1, b -> b == '\n');
+    }
+
+    @FunctionalInterface
+    private interface BytePredicate {
+        boolean test(byte value);
+    }
+
+    private static long scanBackward(FileChannel ch, long endInclusive, BytePredicate predicate) throws IOException {
+        long pos = endInclusive;
+        ByteBuffer buf = ByteBuffer.allocate(REVERSE_SCAN_BLOCK);
+        while (pos >= 0) {
+            long start = Math.max(0, pos - REVERSE_SCAN_BLOCK + 1);
+            int len = (int) (pos - start + 1);
+            buf.clear();
+            buf.limit(len);
+            long readPos = start;
+            while (buf.hasRemaining()) {
+                int read = ch.read(buf, readPos);
+                if (read < 0) break;
+                readPos += read;
+            }
+            int filled = buf.position();
+            for (int i = filled - 1; i >= 0; i--) {
+                if (predicate.test(buf.get(i))) return start + i;
+            }
+            pos = start - 1;
         }
         return -1;
     }

@@ -168,7 +168,7 @@ final class AcpCodec {
                     sendUpdate.accept(toolCallUpdate(
                             tr.toolCallId(),
                             tr.isError() ? "failed" : "completed",
-                            new ToolResult(tr.content(), tr.isError(), false, null, null),
+                            new ToolResult(tr.content(), tr.isError(), new ToolResult.Effect.None(), null, null),
                             null));
             }
         }

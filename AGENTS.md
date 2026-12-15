@@ -53,6 +53,7 @@
    - `CassetteIo`（文件编解码）与 `VcrEngine`（回放状态机）分离；
    - `SessionEntry`（12 个强类型变体，含 `Checkpoint`）、`SessionLog`（锁边界）、`SessionManager.History`、`AgentRunner` 各自职责独立，不为了“减少文件/行数”强行揉成大类。
    - `SessionCheckpoint`（`ji.core` 值对象）与 `SessionEntry.Checkpoint`（`ji.session` 持久化）**组合而非字段复制**；`AgentSession` 只能通过 `History.checkpointView()/appendCheckpoint()` 访问，严禁 `ji.core` 依赖 `ji.session`。
+   - **唯一控制条目 `SessionEntry.Checkpoint`**：彻底禁止 `Custom("ji.*")` 魔法控制字符串与 `details instanceof` 控制流；恢复三态为 `IDLE / SUSPENDED / INTERRUPTED`，由 `SessionLog` raw-branch scanner 产出 `SessionCheckpoint.View`，`ji.core.RunRecovery` 做纯分类/续跑计划（禁止调用 `SessionTree.projectWithIds()`）。持久化是 best-effort 前缀，工具执行恢复语义是 **at-least-once**（可能重跑未配对调用），绝不承诺 exactly-once 或跨主机 fencing。
 4. **基础设施归属不变**：
    - `ToolSearch` 与高阶 `Interceptors` 留在 `ji-agent-core`；
    - `BoundedRegex` 留在 `ji.ai`（同时被 `Schema`、`StandardTools`、`Grader` 跨三模块复用）；

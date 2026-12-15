@@ -150,18 +150,7 @@ public final class AgentStream {
 
     public CompletableFuture<AgentResponse> completeAsync() {
         Run.Config base = buildConfig();
-        return runAsync(
-                base.cancellation(),
-                asyncCancel -> runner.apply(new Run.Config(
-                        base.options(),
-                        base.extraTools(),
-                        base.extraInterceptors(),
-                        base.eventListeners(),
-                        asyncCancel,
-                        base.parentToolCallId(),
-                        base.usageSink(),
-                        base.sourcePrefix(),
-                        base.resumeFrom())));
+        return runAsync(base.cancellation(), asyncCancel -> runner.apply(base.withCancellation(asyncCancel)));
     }
 
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(Class<T> type) {

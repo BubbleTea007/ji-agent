@@ -10,26 +10,57 @@ import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Usage;
 
 /** Immutable result returned by an {@link AgentTool}. */
-public record ToolResult(List<Content> content, boolean isError, boolean terminating, Usage usage, Object details) {
+public record ToolResult(List<Content> content, boolean isError, Effect effect, Usage usage, Object details) {
 
     public ToolResult {
         content = content == null ? List.of() : List.copyOf(content);
+        effect = effect == null ? new Effect.None() : effect;
+    }
+
+    /** Strongly typed control-plane effect carried by a tool result. */
+    public sealed interface Effect permits Effect.None, Effect.Suspend, Effect.Terminate, Effect.Handoff {
+        record None() implements Effect {}
+
+        record Suspend(Map<String, String> metadata) implements Effect {
+            public Suspend {
+                metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+            }
+        }
+
+        record Terminate() implements Effect {}
+
+        record Handoff(io.github.bubbletea007.ji.core.Handoff.Transfer transfer) implements Effect {
+            public Handoff {
+                Objects.requireNonNull(transfer, "transfer");
+            }
+        }
     }
 
     public static ToolResult text(String v) {
-        return new ToolResult(List.of(Content.text(v == null ? "" : v)), false, false, null, null);
+        return new ToolResult(List.of(Content.text(v == null ? "" : v)), false, new Effect.None(), null, null);
     }
 
     public static ToolResult error(String msg) {
-        return new ToolResult(List.of(Content.text(msg == null ? "Tool failed" : msg)), true, false, null, null);
+        return new ToolResult(
+                List.of(Content.text(msg == null ? "Tool failed" : msg)), true, new Effect.None(), null, null);
     }
 
     public static ToolResult structured(Object v) {
-        return new ToolResult(List.of(Content.text(JsonCodec.write(v))), false, false, null, v);
+        return new ToolResult(List.of(Content.text(JsonCodec.write(v))), false, new Effect.None(), null, v);
     }
 
     public static ToolResult terminating(String text, Object details) {
-        return new ToolResult(List.of(Content.text(text == null ? "" : text)), false, true, null, details);
+        return new ToolResult(
+                List.of(Content.text(text == null ? "" : text)), false, new Effect.Terminate(), null, details);
+    }
+
+    public static ToolResult terminating(String text) {
+        return terminating(text, null);
+    }
+
+    public static ToolResult handoff(String text, Handoff.Transfer transfer) {
+        return new ToolResult(
+                List.of(Content.text(text == null ? "" : text)), false, new Effect.Handoff(transfer), null, null);
     }
 
     /**
@@ -46,25 +77,18 @@ public record ToolResult(List<Content> content, boolean isError, boolean termina
         return new ToolResult(
                 text.isEmpty() ? List.of() : List.of(Content.text(text)),
                 false,
-                false,
+                new Effect.Suspend(metadata),
                 Usage.ZERO,
-                new SuspendSignal(text, metadata));
+                null);
     }
 
     /** True when this result is a suspension request rather than a completed tool execution. */
     public boolean isSuspended() {
-        return details instanceof SuspendSignal;
+        return effect instanceof Effect.Suspend;
     }
 
     Map<String, String> suspendMetadata() {
-        return details instanceof SuspendSignal signal ? signal.metadata() : Map.of();
-    }
-
-    record SuspendSignal(String reason, Map<String, String> metadata) {
-        SuspendSignal {
-            reason = reason == null ? "" : reason;
-            metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
-        }
+        return effect instanceof Effect.Suspend signal ? signal.metadata() : Map.of();
     }
 
     public String text() {
@@ -79,19 +103,19 @@ public record ToolResult(List<Content> content, boolean isError, boolean termina
     }
 
     public ToolResult withError(boolean v) {
-        return new ToolResult(content, v, terminating, usage, details);
+        return new ToolResult(content, v, effect, usage, details);
     }
 
-    public ToolResult withTerminating(boolean v) {
+    public ToolResult withEffect(Effect v) {
         return new ToolResult(content, isError, v, usage, details);
     }
 
     public ToolResult withUsage(Usage v) {
-        return new ToolResult(content, isError, terminating, v, details);
+        return new ToolResult(content, isError, effect, v, details);
     }
 
     public ToolResult withDetails(Object v) {
-        return new ToolResult(content, isError, terminating, usage, v);
+        return new ToolResult(content, isError, effect, usage, v);
     }
 
     public <T> Optional<T> detailsAs(Class<T> type) {

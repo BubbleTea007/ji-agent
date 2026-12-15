@@ -215,7 +215,7 @@ public final class AcpServer {
         private static String defaultVersion() {
             Package pkg = AcpServer.class.getPackage();
             String v = pkg != null ? pkg.getImplementationVersion() : null;
-            return (v == null || v.isBlank()) ? "0.3.0" : v;
+            return (v == null || v.isBlank()) ? "dev" : v;
         }
     }
 
@@ -342,15 +342,10 @@ public final class AcpServer {
             if (existing != null) {
                 session = existing.session();
             } else if (server.sessionManager != null) {
-                boolean exists = server.sessionManager
-                                .store()
-                                .loadHeader(sessionId)
-                                .isPresent()
-                        || !server.sessionManager.store().load(sessionId).isEmpty();
-                if (!exists) {
-                    throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
-                }
-                session = server.sessionManager.open(sessionId);
+                session = server.sessionManager
+                        .openExisting(sessionId)
+                        .orElseThrow(() -> new AcpRpc.RpcException(
+                                AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId));
                 registerSession(session);
             } else {
                 session = server.sessionFactory.open(

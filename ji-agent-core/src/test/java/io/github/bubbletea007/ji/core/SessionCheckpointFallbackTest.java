@@ -43,7 +43,7 @@ class SessionCheckpointFallbackTest {
 
         AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
 
-        assertThat(pending.phase()).isEqualTo(AgentSession.PendingPhase.CLAIMED);
+        assertThat(pending.phase()).isEqualTo(AgentSession.PendingPhase.INTERRUPTED);
         assertThat(pending.turn()).isEqualTo(3);
         assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
 
@@ -122,18 +122,34 @@ class SessionCheckpointFallbackTest {
 
         @Override
         public SessionCheckpoint.View checkpointView() {
+            SessionCheckpoint.View base = SessionCheckpoint.View.fromMessages(messages);
             if (appended != null) {
-                return new SessionCheckpoint.View(leafId, appended, List.of(), 0, false, false);
+                return new SessionCheckpoint.View(
+                        leafId,
+                        appended,
+                        base.tailKind(),
+                        false,
+                        base.unpairedToolCalls(),
+                        appended.turn(),
+                        appended.handoffs(),
+                        appended.runUsageByKey());
             }
-            return new SessionCheckpoint.View("leaf", claimed, List.of(assistant), 0, false, false);
+            Map<UsageKey, Usage> usage = new java.util.LinkedHashMap<>(claimed.runUsageByKey());
+            base.recoveredUsage().forEach((key, value) -> usage.merge(key, value, Usage::plus));
+            return new SessionCheckpoint.View(
+                    "leaf",
+                    claimed,
+                    base.tailKind(),
+                    false,
+                    base.unpairedToolCalls(),
+                    claimed.turn() + base.recoveredTurn(),
+                    claimed.handoffs(),
+                    usage);
         }
 
         @Override
         public Optional<String> appendCheckpoint(
-                String expectedLeafId,
-                SessionCheckpoint checkpoint,
-                List<Message.ToolResult> toolResults,
-                SessionState.Snapshot stateSnapshot) {
+                String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
             appended = checkpoint;
             leafId = "leaf-" + (++version);
             return Optional.of(leafId);

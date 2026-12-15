@@ -316,6 +316,11 @@ public interface AgentTool<I> {
         return withMetadata(new Metadata(cur.annotations(), cur.exposure(), List.of(guidelines)));
     }
 
+    /**
+     * Builds model tool declarations from an already-filtered visible tool set. Only HIDDEN is
+     * excluded defensively; exposure/filter projection (including explicit DEFERRED activation) is
+     * owned by {@link ToolCatalog}.
+     */
     static List<ToolDefinition> declarations(Collection<? extends AgentTool<?>> tools) {
         return tools.stream()
                 .filter(t -> t.metadata().exposure() != Exposure.HIDDEN)

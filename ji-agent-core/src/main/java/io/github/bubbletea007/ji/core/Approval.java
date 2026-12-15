@@ -104,7 +104,10 @@ public final class Approval implements AgentInterceptor {
             return switch (resumed) {
                 case Decision.Approved a ->
                     next.proceed(a.modifiedArguments() != null ? call.withArguments(a.modifiedArguments()) : call);
-                case Decision.Denied d -> ToolResult.error(d.reason()).withTerminating(d.terminate());
+                case Decision.Denied d ->
+                    ToolResult.error(d.reason())
+                            .withEffect(
+                                    d.terminate() ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None());
             };
         }
         if (!predicate.test(call)) return next.proceed(call);
@@ -132,7 +135,9 @@ public final class Approval implements AgentInterceptor {
         return switch (decision) {
             case Decision.Approved a ->
                 next.proceed(a.modifiedArguments() != null ? call.withArguments(a.modifiedArguments()) : call);
-            case Decision.Denied d -> ToolResult.error(d.reason()).withTerminating(d.terminate());
+            case Decision.Denied d ->
+                ToolResult.error(d.reason())
+                        .withEffect(d.terminate() ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None());
         };
     }
 

@@ -104,26 +104,7 @@ public final class StandardTools {
     }
 
     public static List<AgentTool<?>> all(Path workspace, boolean confine) {
-        return all(workspace, confine, false, Set.of());
-    }
-
-    public static List<AgentTool<?>> all(
-            Path workspace, boolean confine, boolean inheritFullBashEnv, Collection<String> bashEnvAllowlist) {
-        return all(workspace, confine, inheritFullBashEnv, bashEnvAllowlist, CommandRunner.host());
-    }
-
-    public static List<AgentTool<?>> all(
-            Path workspace,
-            boolean confine,
-            boolean inheritFullBashEnv,
-            Collection<String> bashEnvAllowlist,
-            CommandRunner commandRunner) {
-        Set<String> allow = bashEnvAllowlist == null ? Set.of() : Set.copyOf(bashEnvAllowlist);
-        return all(
-                workspace,
-                confine,
-                commandRunner,
-                SandboxPolicy.host(workspace).withEnvironment(inheritFullBashEnv, allow));
+        return all(workspace, confine, CommandRunner.host(), SandboxPolicy.host(workspace));
     }
 
     /**
@@ -248,7 +229,8 @@ public final class StandardTools {
                         return ToolResult.error("Image exceeds 10MB limit: " + path);
                     byte[] raw = confine ? WorkspaceFs.readBytesNoFollow(file) : Files.readAllBytes(file);
                     String b64 = Base64.getEncoder().encodeToString(raw);
-                    return new ToolResult(List.of(Content.image(b64, imageMime)), false, false, null, null);
+                    return new ToolResult(
+                            List.of(Content.image(b64, imageMime)), false, new ToolResult.Effect.None(), null, null);
                 }
                 int start = offset.map(v -> Math.max(0, v - 1)).orElse(0);
                 int maxLines = limit.map(v -> Math.max(1, v)).orElse(2000);
@@ -625,10 +607,6 @@ public final class StandardTools {
             long millis = duration.toMillis();
             if (millis < 1000) return millis + "ms";
             return BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString() + "s";
-        }
-
-        static void scrubSensitiveEnv(Map<String, String> env, Set<String> allowlist) {
-            HostCommandRunner.scrubSensitiveEnv(env, allowlist);
         }
     }
 }

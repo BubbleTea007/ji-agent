@@ -92,16 +92,7 @@ final class StructuredOutput {
             }
         }));
 
-        Run.Config effective = new Run.Config(
-                options,
-                tools,
-                interceptors,
-                base.eventListeners(),
-                base.cancellation(),
-                base.parentToolCallId(),
-                base.usageSink(),
-                base.sourcePrefix(),
-                base.resumeFrom());
+        Run.Config effective = base.withOptions(options).withTools(tools).withInterceptors(interceptors);
         AgentResponse response = stream.completeWith(effective);
         if (response.isSuspended()) {
             throw new JiException(

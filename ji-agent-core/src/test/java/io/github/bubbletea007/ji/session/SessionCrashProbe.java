@@ -1,12 +1,9 @@
 package io.github.bubbletea007.ji.session;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
-import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Message;
 
 /**
@@ -20,36 +17,30 @@ final class SessionCrashProbe {
     private SessionCrashProbe() {}
 
     static List<String> unpairedToolCallIds(List<SessionEntry> entries) {
-        List<SessionTree.Projected> projected = new SessionTree(entries).projectWithIds();
-        Set<String> committedResults = new HashSet<>();
-        for (SessionTree.Projected p : projected) {
-            if (p.message() instanceof Message.ToolResult result) committedResults.add(result.toolCallId());
-        }
-        for (int i = projected.size() - 1; i >= 0; i--) {
-            if (projected.get(i).message() instanceof Message.Assistant assistant) {
-                List<String> pending = new ArrayList<>();
-                for (Content.ToolCall call : assistant.toolCalls()) {
-                    if (!committedResults.contains(call.id())) pending.add(call.id());
-                }
-                return List.copyOf(pending);
-            }
-        }
-        return List.of();
+        return io.github.bubbletea007.ji.core.SessionCheckpoint.View.unpairedToolCalls(rawMessages(entries)).stream()
+                .map(io.github.bubbletea007.ji.ai.Content.ToolCall::id)
+                .toList();
     }
 
     static Optional<String> lastAssistantIdWithUnpaired(List<SessionEntry> entries) {
-        List<SessionTree.Projected> projected = new SessionTree(entries).projectWithIds();
-        Set<String> committedResults = new HashSet<>();
-        for (SessionTree.Projected p : projected) {
-            if (p.message() instanceof Message.ToolResult result) committedResults.add(result.toolCallId());
+        List<Message> messages = rawMessages(entries);
+        if (io.github.bubbletea007.ji.core.SessionCheckpoint.View.unpairedToolCalls(messages)
+                .isEmpty()) {
+            return Optional.empty();
         }
-        for (int i = projected.size() - 1; i >= 0; i--) {
-            if (projected.get(i).message() instanceof Message.Assistant assistant) {
-                boolean unpaired =
-                        assistant.toolCalls().stream().anyMatch(call -> !committedResults.contains(call.id()));
-                return unpaired ? Optional.of(projected.get(i).entryId()) : Optional.empty();
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (entries.get(i) instanceof SessionEntry.Message m && m.message() instanceof Message.Assistant) {
+                return Optional.of(entries.get(i).id());
             }
         }
         return Optional.empty();
+    }
+
+    private static List<Message> rawMessages(List<SessionEntry> entries) {
+        List<Message> messages = new ArrayList<>();
+        for (SessionEntry entry : entries) {
+            if (entry instanceof SessionEntry.Message m) messages.add(m.message());
+        }
+        return messages;
     }
 }

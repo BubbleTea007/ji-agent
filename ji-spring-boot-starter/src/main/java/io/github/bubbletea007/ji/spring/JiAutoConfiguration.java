@@ -84,10 +84,11 @@ public class JiAutoConfiguration {
     Compactor jiCompactor(
             JiProperties properties, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> models) {
         JiProperties.CompactionProps cfg = properties.session().compaction();
-        String targetModel = (cfg.model() != null && !cfg.model().isBlank())
-                ? cfg.model()
-                : properties.agent().model();
-        ChatModel summarizer = resolvePrimaryModel(targetModel, primaryModel, models);
+        boolean compactionModelConfigured = cfg.model() != null && !cfg.model().isBlank();
+        String targetModel =
+                compactionModelConfigured ? cfg.model() : properties.agent().model();
+        String property = compactionModelConfigured ? "ji.session.compaction.model" : "ji.agent.model";
+        ChatModel summarizer = resolvePrimaryModel(targetModel, property, primaryModel, models);
         Compactor compactor = Compactor.of(summarizer, cfg.reserveTokens(), cfg.keepRecentTokens());
         return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
     }
@@ -111,7 +112,7 @@ public class JiAutoConfiguration {
             ListableBeanFactory beanFactory,
             Environment environment) {
         JiProperties.AgentProps cfg = properties.agent();
-        ChatModel model = resolvePrimaryModel(cfg.model(), primaryModel, models);
+        ChatModel model = resolvePrimaryModel(cfg.model(), "ji.agent.model", primaryModel, models);
         ChatOptions.Builder options = ChatOptions.builder();
         if (cfg.thinkingLevel() != null) options.thinkingLevel(cfg.thinkingLevel());
         if (cfg.maxTokens() != null) options.maxTokens(cfg.maxTokens());
@@ -295,7 +296,10 @@ public class JiAutoConfiguration {
     }
 
     static ChatModel resolvePrimaryModel(
-            String configured, ObjectProvider<ChatModel> primaryModel, Map<String, ChatModel> candidates) {
+            String configured,
+            String property,
+            ObjectProvider<ChatModel> primaryModel,
+            Map<String, ChatModel> candidates) {
         if (candidates == null || candidates.isEmpty()) {
             throw new JiConfigurationException(
                     "No ChatModel beans found.", "Configure ji.models.<name>.* or declare a ChatModel @Bean.");
@@ -308,16 +312,16 @@ public class JiAutoConfiguration {
                         .equals(key)) return m;
             }
             throw new JiConfigurationException(
-                    "Configured ji.agent.model '" + key + "' was not found (available: " + describeModels(candidates)
+                    "Configured " + property + " '" + key + "' was not found (available: " + describeModels(candidates)
                             + ").",
-                    "Set ji.agent.model to one of the available bean names or canonical provider/modelId keys.");
+                    "Set " + property + " to one of the available bean names or canonical provider/modelId keys.");
         }
         if (candidates.size() == 1) return candidates.values().iterator().next();
         ChatModel primary = primaryModel.getIfUnique();
         if (primary != null) return primary;
         throw new JiConfigurationException(
                 "Multiple ChatModel beans found (" + describeModels(candidates) + ") and none is primary.",
-                "Set ji.agent.model=<beanName|provider/modelId> or mark one model primary.");
+                "Set " + property + "=<beanName|provider/modelId> or mark one model primary.");
     }
 
     private static String describeModels(Map<String, ChatModel> candidates) {

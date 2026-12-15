@@ -3,6 +3,7 @@ package io.github.bubbletea007.ji.core;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.RejectedExecutionException;
@@ -21,6 +22,7 @@ import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
 import io.github.bubbletea007.ji.core.AgentInterceptor.ToolCall;
+import io.github.bubbletea007.ji.core.ToolResult.Effect;
 
 /**
  * Package-private cohesive tool batch scheduler handling argument preparation and validation,
@@ -46,15 +48,39 @@ record ToolBatch(
 
     private static final int MAX_NESTING_DEPTH = 16;
 
-    record Batch(
-            Usage usage,
-            boolean terminated,
-            Handoff.Transfer handoff,
-            JiException terminalError,
-            boolean suspended,
-            Map<String, String> suspendMetadata) {
-        Batch {
-            suspendMetadata = suspendMetadata == null ? Map.of() : Map.copyOf(suspendMetadata);
+    record BatchResult(Usage usage, BatchOutcome outcome) {
+        BatchResult {
+            usage = usage == null ? Usage.ZERO : usage;
+            outcome = Objects.requireNonNull(outcome, "outcome");
+        }
+    }
+
+    sealed interface BatchOutcome
+            permits BatchOutcome.Completed,
+                    BatchOutcome.Suspended,
+                    BatchOutcome.Terminated,
+                    BatchOutcome.Handoff,
+                    BatchOutcome.Failed {
+        record Completed() implements BatchOutcome {}
+
+        record Suspended(Map<String, String> metadata) implements BatchOutcome {
+            public Suspended {
+                metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+            }
+        }
+
+        record Terminated() implements BatchOutcome {}
+
+        record Handoff(io.github.bubbletea007.ji.core.Handoff.Transfer transfer) implements BatchOutcome {
+            public Handoff {
+                Objects.requireNonNull(transfer, "transfer");
+            }
+        }
+
+        record Failed(JiException terminalError) implements BatchOutcome {
+            public Failed {
+                Objects.requireNonNull(terminalError, "terminalError");
+            }
         }
     }
 
@@ -62,12 +88,11 @@ record ToolBatch(
 
     private record IndexedEntry(int index, Content.ToolCall call, Entry entry) {}
 
-    Batch run(ToolExecutionMode mode, List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
+    BatchResult run(ToolExecutionMode mode, List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         if (mode == ToolExecutionMode.SEQUENTIAL || calls.size() <= 1) {
             return runSequential(calls, parentId, onResult);
         }
         Usage usage = Usage.ZERO;
-        boolean allTerminating = !calls.isEmpty();
         int i = 0;
         while (i < calls.size()) {
             boolean isBarrier = isSequentialTool(calls.get(i));
@@ -76,31 +101,31 @@ record ToolBatch(
                 while (end < calls.size() && !isSequentialTool(calls.get(end))) end++;
             }
             List<Content.ToolCall> segment = calls.subList(i, end);
-            Batch seg = segment.size() == 1
+            BatchResult seg = segment.size() == 1
                     ? runSequential(segment, parentId, onResult)
                     : runParallel(segment, parentId, onResult);
             usage = usage.plus(seg.usage());
-            if (seg.terminalError() != null || seg.terminated() || seg.suspended()) {
-                if (end < calls.size() && !seg.suspended()) {
-                    String skipReason = seg.terminalError() != null
-                            ? terminalReason(seg.terminalError())
-                            : (seg.handoff() != null
-                                    ? "Skipped after handoff transfer."
-                                    : "Skipped after terminating tool result.");
-                    skipRemaining(calls, end, skipReason, parentId, onResult);
+            BatchOutcome outcome = seg.outcome();
+            boolean stop = outcome instanceof BatchOutcome.Failed
+                    || outcome instanceof BatchOutcome.Handoff
+                    || outcome instanceof BatchOutcome.Terminated
+                    || outcome instanceof BatchOutcome.Suspended;
+            if (stop) {
+                if (end < calls.size() && !(outcome instanceof BatchOutcome.Suspended)) {
+                    skipRemaining(calls, end, skipReason(outcome), parentId, onResult);
                 }
-                return new Batch(
-                        usage,
-                        seg.terminalError() == null && seg.terminated(),
-                        seg.handoff(),
-                        seg.terminalError(),
-                        seg.suspended(),
-                        seg.suspendMetadata());
+                return new BatchResult(usage, outcome);
             }
-            allTerminating = false;
             i = end;
         }
-        return new Batch(usage, allTerminating, null, null, false, Map.of());
+        return new BatchResult(usage, new BatchOutcome.Completed());
+    }
+
+    private static String skipReason(BatchOutcome outcome) {
+        if (outcome instanceof BatchOutcome.Failed failed) return terminalReason(failed.terminalError());
+        return outcome instanceof BatchOutcome.Handoff
+                ? "Skipped after handoff transfer."
+                : "Skipped after terminating tool result.";
     }
 
     private void skipRemaining(
@@ -129,20 +154,22 @@ record ToolBatch(
 
         void record(Entry e) {
             usage = usage.plus(e.usage());
-            if (e.result().isSuspended()) {
+            Effect effect = e.result().effect();
+            if (effect instanceof Effect.Suspend signal) {
                 suspended = true;
                 String prefix = e.msg().toolCallId() + ".";
-                e.result().suspendMetadata().forEach((key, value) -> suspendMetadata.put(prefix + key, value));
+                signal.metadata().forEach((key, value) -> suspendMetadata.put(prefix + key, value));
                 allTerminating = false;
                 return;
             }
-            if (handoff == null) handoff = extractHandoff(e.result());
+            if (handoff == null && effect instanceof Effect.Handoff transfer) handoff = transfer.transfer();
             if (e.terminalError() != null) {
                 if (terminalError == null) terminalError = e.terminalError();
                 allTerminating = false;
+            } else if (effect instanceof Effect.Terminate) {
+                if (e.result().isError()) hardTerminated = true;
             } else {
-                if (e.result().isError() && e.result().terminating()) hardTerminated = true;
-                if (!e.result().terminating()) allTerminating = false;
+                allTerminating = false;
             }
         }
 
@@ -155,14 +182,18 @@ record ToolBatch(
             return handoff != null ? "Skipped after handoff transfer." : "Skipped after terminating tool result.";
         }
 
-        Batch finish() {
-            return new Batch(
-                    usage,
-                    (allTerminating || hardTerminated || handoff != null) && terminalError == null,
-                    handoff,
-                    terminalError,
-                    suspended,
-                    suspendMetadata);
+        boolean hasHigherPriorityThanSuspend() {
+            return terminalError != null || handoff != null || hardTerminated;
+        }
+
+        BatchResult finish() {
+            BatchOutcome outcome;
+            if (terminalError != null) outcome = new BatchOutcome.Failed(terminalError);
+            else if (handoff != null) outcome = new BatchOutcome.Handoff(handoff);
+            else if (hardTerminated || allTerminating) outcome = new BatchOutcome.Terminated();
+            else if (suspended) outcome = new BatchOutcome.Suspended(suspendMetadata);
+            else outcome = new BatchOutcome.Completed();
+            return new BatchResult(usage, outcome);
         }
     }
 
@@ -176,7 +207,7 @@ record ToolBatch(
         };
     }
 
-    private Batch runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
+    private BatchResult runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Settlement settlement = new Settlement(!calls.isEmpty());
         for (int i = 0; i < calls.size(); i++) {
             Content.ToolCall c = calls.get(i);
@@ -196,7 +227,7 @@ record ToolBatch(
         return settlement.finish();
     }
 
-    private Batch runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
+    private BatchResult runParallel(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Entry[] ordered = new Entry[calls.size()];
         boolean[] endEmitted = new boolean[calls.size()];
         ReentrantLock emitLock = new ReentrantLock();
@@ -259,8 +290,7 @@ record ToolBatch(
             }
             settlement.record(ordered[k]);
         }
-        if (settlement.suspended
-                && (settlement.terminalError != null || settlement.hardTerminated || settlement.handoff != null)) {
+        if (settlement.suspended && settlement.hasHigherPriorityThanSuspend()) {
             for (int k = 0; k < calls.size(); k++) {
                 if (ordered[k].result().isSuspended()) {
                     ordered[k] = skippedEntry(calls.get(k), settlement.skipReason(), 0, null);
@@ -294,7 +324,9 @@ record ToolBatch(
         long t0 = System.nanoTime();
         Approval.Decision resumed = resumedDecisions.get(call.id());
         if (resumed instanceof Approval.Decision.Denied denied) {
-            return entryOf(call, ToolResult.error(denied.reason()).withTerminating(denied.terminate()), Usage.ZERO, t0);
+            ToolResult deniedResult = ToolResult.error(denied.reason())
+                    .withEffect(denied.terminate() ? new Effect.Terminate() : new Effect.None());
+            return entryOf(call, deniedResult, Usage.ZERO, t0);
         }
         AtomicReference<Usage> nestedUsage = new AtomicReference<>(Usage.ZERO);
         try {
@@ -399,15 +431,6 @@ record ToolBatch(
         }
     }
 
-    static Handoff.Transfer extractHandoff(ToolResult result) {
-        return result != null
-                        && result.terminating()
-                        && !result.isError()
-                        && result.details() instanceof Handoff.Transfer t
-                ? t
-                : null;
-    }
-
     private static Entry entryOf(Content.ToolCall c, ToolResult r, Usage usage, long t0) {
         return new Entry(Message.toolResult(c.id(), c.name(), r.content(), r.isError()), r, usage, elapsedMs(t0), null);
     }
@@ -415,7 +438,11 @@ record ToolBatch(
     private static Entry skippedEntry(Content.ToolCall c, String reason, long ms, JiException terminalError) {
         Message.ToolResult message = Message.toolResult(c.id(), c.name(), reason, true);
         return new Entry(
-                message, new ToolResult(message.content(), true, false, null, null), Usage.ZERO, ms, terminalError);
+                message,
+                new ToolResult(message.content(), true, new Effect.None(), null, null),
+                Usage.ZERO,
+                ms,
+                terminalError);
     }
 
     private static long elapsedMs(long t0) {

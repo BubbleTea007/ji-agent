@@ -224,21 +224,15 @@ class SuspendResumeHardeningTest {
     }
 
     @Test
-    void handoffRecoveryPersistsTheResolvedStateAtomically() {
+    void handoffStateRestoresAcrossReopenAndRecovery() {
         SessionStore store = SessionStore.inMemory();
         SessionLog log = new SessionLog(
                 "sticky-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
         log.append(Message.user("go"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id,
-                parent,
-                ts,
-                "ji.handoff",
-                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "specialist")));
-
         FauxChatModel specialistModel = new FauxChatModel(ModelInfo.of("test", "specialist")).enqueueText("handled");
         Agent specialist = Agent.of(specialistModel, "Specialist");
         Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
+        log.persistState(SessionState.fromAgent(triage).withActiveAgent("specialist"));
 
         try (SessionManager manager = SessionManager.builder(triage, store)
                 .modelRegistry(ModelRegistry.of(specialistModel))
@@ -264,23 +258,33 @@ class SuspendResumeHardeningTest {
     }
 
     @Test
-    void unknownHandoffTargetFailsNavigateAndForkBeforeWriting() {
+    void forkRejectsUnstableBoundariesBeforeWriting() {
         Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
         SessionStore store = SessionStore.inMemory();
+        SessionLog seed =
+                new SessionLog("write-guard", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        seed.append(Message.user("go"));
+        seed.appendEntry((id, parent, ts) -> new SessionEntry.Message(
+                id,
+                parent,
+                ts,
+                new Message.Assistant(
+                        List.of(Content.toolCall("c1", "read", Map.of())),
+                        "test",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null)));
+        String unstable = seed.leafId();
         try (SessionManager manager = SessionManager.builder(agent, store).build()) {
             AgentSession session = manager.open("write-guard");
-            String marker = manager.appendCustom("write-guard", "ji.handoff", Map.of("count", 1, "target", "missing"));
             int before = manager.entries("write-guard").size();
 
-            assertThatThrownBy(() -> manager.navigate(session, marker))
+            assertThatThrownBy(() -> manager.fork(session, unstable, "fork-target"))
                     .isInstanceOf(JiException.class)
-                    .hasMessageContaining("Unknown pending handoff target");
-            assertThat(manager.entries("write-guard")).hasSize(before);
-
-            assertThatThrownBy(() -> manager.fork(session, marker, "fork-target"))
-                    .isInstanceOf(JiException.class)
-                    .hasMessageContaining("Unknown pending handoff target");
+                    .hasMessageContaining("unstable boundary");
             assertThat(store.load("fork-target")).isEmpty();
+            assertThat(manager.entries("write-guard")).hasSize(before);
         }
     }
 
@@ -301,7 +305,7 @@ class SuspendResumeHardeningTest {
     }
 
     @Test
-    void unknownPendingHandoffTargetFailsFastOnOpen() {
+    void legacyHandoffMarkerIsIgnoredOnOpen() {
         SessionStore store = SessionStore.inMemory();
         SessionLog log = new SessionLog(
                 "unknown-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
@@ -312,12 +316,13 @@ class SuspendResumeHardeningTest {
                 ts,
                 "ji.handoff",
                 io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "missing")));
-        Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
+        FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "triage")).enqueueText("done");
+        Agent triage = Agent.of(model, "Triage");
 
-        try (SessionManager manager = SessionManager.builder(triage, store).build()) {
-            assertThatThrownBy(() -> manager.open("unknown-handoff"))
-                    .isInstanceOf(JiException.class)
-                    .hasMessageContaining("Unknown pending handoff target");
+        try (SessionManager manager = SessionManager.builder(triage, store).build();
+                AgentSession session = manager.open("unknown-handoff")) {
+            assertThat(session.agent()).isSameAs(triage);
+            assertThat(session.recover().complete().text()).isEqualTo("done");
         }
     }
 
@@ -413,7 +418,7 @@ class SuspendResumeHardeningTest {
             session.submitActions(ResumeInput.empty());
 
             AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
-            assertThat(pending.phase()).isEqualTo(PendingPhase.CLAIMED);
+            assertThat(pending.phase()).isEqualTo(PendingPhase.INTERRUPTED);
             assertThat(pending.runUsageByKey())
                     .containsEntry(new io.github.bubbletea007.ji.core.UsageKey("external", "test", "m"), usage(4))
                     .containsEntry(new io.github.bubbletea007.ji.core.UsageKey("compaction", "test", "m"), usage(3));

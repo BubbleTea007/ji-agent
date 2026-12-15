@@ -6,7 +6,27 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Append-only persistent storage SPI for {@link SessionHeader}s and {@link SessionEntry} trees. */
 public interface SessionStore {
+    /** Header and entries loaded together so callers can avoid duplicate full scans. */
+    record SessionData(Optional<SessionHeader> header, List<SessionEntry> entries) {
+        public SessionData {
+            header = header == null ? Optional.empty() : header;
+            entries = entries == null ? List.of() : List.copyOf(entries);
+        }
+
+        public boolean exists() {
+            return header.isPresent() || !entries.isEmpty();
+        }
+    }
+
     List<SessionEntry> load(String sessionId);
+
+    /**
+     * Loads the header and entries in one logical read. Stores that can scan a single file should
+     * override this to avoid calling {@link #loadHeader(String)} and {@link #load(String)} twice.
+     */
+    default SessionData loadSession(String sessionId) {
+        return new SessionData(loadHeader(sessionId), load(sessionId));
+    }
 
     void append(String sessionId, SessionEntry entry);
 
@@ -105,6 +125,18 @@ public interface SessionStore {
                     return list;
                 });
                 return List.copyOf(copy);
+            }
+
+            @Override
+            public SessionData loadSession(String id) {
+                Objects.requireNonNull(id, "sessionId");
+                Optional<SessionHeader> header = Optional.ofNullable(headers.get(id));
+                List<SessionEntry> copy = new ArrayList<>();
+                data.computeIfPresent(id, (k, list) -> {
+                    copy.addAll(list);
+                    return list;
+                });
+                return new SessionData(header, copy);
             }
 
             @Override

@@ -25,6 +25,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
+import io.github.bubbletea007.ji.agent.CommandRunner;
+import io.github.bubbletea007.ji.agent.SandboxPolicy;
 import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -331,6 +333,50 @@ class JiAutoConfigurationTest {
                 .doesNotContain("secret-env")
                 .doesNotContain("secret-hdr")
                 .contains("X-Env=prod");
+    }
+
+    @Test
+    void customCommandRunnerAndSandboxPolicyBeansAreAppliedToWorkspace(@TempDir Path workspace) {
+        CommandRunner runnerBean = new CommandRunner() {
+            @Override
+            public Capabilities capabilities() {
+                return new Capabilities(true, true, true, true);
+            }
+
+            @Override
+            public Result run(
+                    Command command, SandboxPolicy policy, CancellationToken cancellation, Consumer<String> progress) {
+                return new Result(0, "custom-ok", false);
+            }
+        };
+        SandboxPolicy policyBean = SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY);
+
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("ready")))
+                .withBean(CommandRunner.class, () -> runnerBean)
+                .withBean(SandboxPolicy.class, () -> policyBean)
+                .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=all")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    Workspace workspaceBean = ctx.getBean(Workspace.class);
+                    assertThat(workspaceBean.commandRunner()).isSameAs(runnerBean);
+                    assertThat(workspaceBean.sandboxPolicy()).isSameAs(policyBean);
+                });
+    }
+
+    @Test
+    void compactionModelConfigurationErrorNamesCompactionProperty() {
+        runner.withPropertyValues(
+                        "ji.models.a.model=gpt-5-mini",
+                        "ji.models.b.type=anthropic",
+                        "ji.models.b.model=claude-sonnet-4-6",
+                        "ji.agent.model=a",
+                        "ji.session.compaction.enabled=true",
+                        "ji.session.compaction.model=missing")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.session.compaction.model");
+                });
     }
 
     private static Message.Assistant textReply(String text) {

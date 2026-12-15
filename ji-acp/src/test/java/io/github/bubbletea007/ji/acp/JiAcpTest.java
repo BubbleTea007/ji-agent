@@ -12,7 +12,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -44,6 +46,8 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Approval;
 import io.github.bubbletea007.ji.core.ToolResult;
+import io.github.bubbletea007.ji.session.SessionEntry;
+import io.github.bubbletea007.ji.session.SessionHeader;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
 
@@ -716,6 +720,99 @@ class JiAcpTest {
     // -------------------------------------------------------------------------
     // Minimal in-memory ACP test harness & scripted ChatModel
     // -------------------------------------------------------------------------
+
+    @Test
+    void sessionLoadColdOpenUsesOneLoadSessionReadAndDefaultVersionIsNotStale() throws Exception {
+        ScriptedModel model = new ScriptedModel("test", "m", List.of(Message.assistant("hello")));
+        SessionStore backing = SessionStore.inMemory();
+        CountingStore store = new CountingStore(backing);
+        Agent agent = Agent.of(model);
+        try (SessionManager manager =
+                SessionManager.builder(agent, store).cwd("/workspace/app").build()) {
+            try (var warm = manager.open("cold-load")) {
+                warm.run("seed");
+            }
+            store.reset();
+
+            AcpServer server = AcpServer.builder(manager).build();
+            try (Harness h = new Harness(server)) {
+                Map<String, Object> init = h.initialize(Map.of());
+                assertThat(asMap(init.get("agentInfo")).get("version")).isNotEqualTo("0.3.0");
+                store.reset();
+                h.call(
+                        "session/load",
+                        Map.of("sessionId", "cold-load", "cwd", "/workspace/app", "mcpServers", List.of()));
+                assertThat(store.loadSessionCalls).isEqualTo(1);
+                assertThat(store.loadCalls).isZero();
+                assertThat(store.loadHeaderCalls).isZero();
+            }
+        }
+    }
+
+    private static final class CountingStore implements SessionStore {
+        private final SessionStore delegate;
+        int loadSessionCalls;
+        int loadCalls;
+        int loadHeaderCalls;
+
+        CountingStore(SessionStore delegate) {
+            this.delegate = delegate;
+        }
+
+        void reset() {
+            loadSessionCalls = 0;
+            loadCalls = 0;
+            loadHeaderCalls = 0;
+        }
+
+        @Override
+        public List<SessionEntry> load(String sessionId) {
+            loadCalls++;
+            return delegate.load(sessionId);
+        }
+
+        @Override
+        public SessionData loadSession(String sessionId) {
+            loadSessionCalls++;
+            return delegate.loadSession(sessionId);
+        }
+
+        @Override
+        public Optional<SessionHeader> loadHeader(String sessionId) {
+            loadHeaderCalls++;
+            return delegate.loadHeader(sessionId);
+        }
+
+        @Override
+        public void writeHeader(String sessionId, SessionHeader header) {
+            delegate.writeHeader(sessionId, header);
+        }
+
+        @Override
+        public void append(String sessionId, SessionEntry entry) {
+            delegate.append(sessionId, entry);
+        }
+
+        @Override
+        public void delete(String sessionId) {
+            delegate.delete(sessionId);
+        }
+
+        @Override
+        public Set<String> listIds() {
+            return delegate.listIds();
+        }
+
+        @Override
+        public boolean supportsConditionalAppend() {
+            return delegate.supportsConditionalAppend();
+        }
+
+        @Override
+        public boolean appendIfLeaf(String sessionId, String expectedLeafId, List<? extends SessionEntry> entries) {
+            return delegate.appendIfLeaf(sessionId, expectedLeafId, entries);
+        }
+    }
 
     private static final class Harness implements AutoCloseable {
         private final BytePipe clientToServer = new BytePipe();

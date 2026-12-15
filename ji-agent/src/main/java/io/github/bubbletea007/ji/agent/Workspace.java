@@ -2,10 +2,6 @@ package io.github.bubbletea007.ji.agent;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -212,27 +208,6 @@ public final class Workspace implements AgentPlugin {
     public Workspace withSandboxPolicy(SandboxPolicy policy) {
         return new Workspace(
                 path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, commandRunner, policy);
-    }
-
-    /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
-    public Workspace withBashEnvAllowlist(String... variableNames) {
-        return withBashEnvAllowlist(variableNames == null ? List.of() : Arrays.asList(variableNames));
-    }
-
-    /** Explicitly allows specific sensitive environment variable names to pass through to {@code bash}. */
-    public Workspace withBashEnvAllowlist(Collection<String> variableNames) {
-        Set<String> merged = new LinkedHashSet<>(sandboxPolicy.environmentAllowlist());
-        if (variableNames != null) {
-            for (String v : variableNames) {
-                if (v != null && !v.isBlank()) merged.add(v);
-            }
-        }
-        return withSandboxPolicy(sandboxPolicy.withEnvironment(sandboxPolicy.inheritEnvironment(), merged));
-    }
-
-    /** Opts out of default secret environment scrubbing for {@code bash} (default {@code false}). */
-    public Workspace withInheritFullBashEnv(boolean inherit) {
-        return withSandboxPolicy(sandboxPolicy.withEnvironment(inherit, sandboxPolicy.environmentAllowlist()));
     }
 
     /**

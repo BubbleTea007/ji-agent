@@ -27,21 +27,58 @@ public interface HttpInterceptor extends Chain.Step<HttpInterceptor.Call, Messag
     }
 
     /** Immutable per-request transport context flowing through the {@link HttpInterceptor} chain. */
-    record Call(
-            ChatModel.Request request,
-            URI endpoint,
-            Map<String, String> headers,
-            Map<String, Object> body,
-            CancellationToken cancellation,
-            ResponseObserver responseObserver,
-            SseObserver sseObserver) {
+    final class Call {
+        private final ChatModel.Request request;
+        private final URI endpoint;
+        private final Map<String, String> headers;
+        private final Map<String, Object> body;
+        private final CancellationToken cancellation;
+        private final ResponseObserver responseObserver;
+        private final SseObserver sseObserver;
 
-        public Call {
-            Objects.requireNonNull(request, "request");
-            Objects.requireNonNull(endpoint, "endpoint");
-            headers = headers == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
-            body = JsonCodec.immutableMap(body);
-            cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+        public Call(
+                ChatModel.Request request,
+                URI endpoint,
+                Map<String, String> headers,
+                Map<String, Object> body,
+                CancellationToken cancellation,
+                ResponseObserver responseObserver,
+                SseObserver sseObserver) {
+            this.request = Objects.requireNonNull(request, "request");
+            this.endpoint = Objects.requireNonNull(endpoint, "endpoint");
+            this.headers = headers == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            this.body = JsonCodec.immutableMap(body);
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            this.responseObserver = responseObserver;
+            this.sseObserver = sseObserver;
+        }
+
+        public ChatModel.Request request() {
+            return request;
+        }
+
+        public URI endpoint() {
+            return endpoint;
+        }
+
+        public Map<String, String> headers() {
+            return headers;
+        }
+
+        public Map<String, Object> body() {
+            return body;
+        }
+
+        public CancellationToken cancellation() {
+            return cancellation;
+        }
+
+        public ResponseObserver responseObserver() {
+            return responseObserver;
+        }
+
+        public SseObserver sseObserver() {
+            return sseObserver;
         }
 
         public Call withEndpoint(URI updated) {
@@ -106,6 +143,13 @@ public interface HttpInterceptor extends Chain.Step<HttpInterceptor.Call, Messag
                         safe.onEvent(ev, data);
                     };
             return new Call(request, endpoint, headers, body, cancellation, responseObserver, merged);
+        }
+
+        @Override
+        public String toString() {
+            return "HttpInterceptor.Call[endpoint=" + endpoint + ", headers="
+                    + SecretRedactor.redactStringMap(headers) + ", bodyKeys=" + body.keySet()
+                    + ", cancelled=" + cancellation.isCancelled() + "]";
         }
     }
 

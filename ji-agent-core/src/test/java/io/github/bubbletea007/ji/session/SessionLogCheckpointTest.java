@@ -10,33 +10,34 @@ import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.StopReason;
-import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.RunRecovery;
 import io.github.bubbletea007.ji.core.SessionCheckpoint;
-import io.github.bubbletea007.ji.core.SessionState;
 import io.github.bubbletea007.ji.core.UsageKey;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SessionLogCheckpointTest {
 
     @Test
-    void checkpointViewDerivesPendingMessagesHandoffsAndTermination() {
+    void checkpointViewDerivesTailAndUnpairedCallsFromRawBranch() {
         SessionLog log = log();
         log.append(Message.user("start"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id, parent, ts, "ji.handoff", JsonCodec.obj("count", 2, "target", "specialist")));
-        log.appendEntry((id, parent, ts) ->
-                new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", "c1")));
 
         SessionCheckpoint.View view = log.checkpointView();
         assertThat(view.hasCheckpoint()).isFalse();
-        assertThat(view.messagesAfterCheckpoint()).hasSize(2);
-        assertThat(view.recoveredHandoffs()).isEqualTo(2);
-        assertThat(view.terminatedAfterAssistant()).isTrue();
+        assertThat(view.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.ASSISTANT);
+        assertThat(view.unpairedToolCalls()).extracting(Content.ToolCall::id).containsExactly("c1");
         assertThat(view.leafId()).isNotBlank();
+        assertThat(RunRecovery.state(view)).isEqualTo(RunRecovery.State.INTERRUPTED);
+
+        log.append(Message.toolResult("c1", "read", "ok", false));
+        SessionCheckpoint.View paired = log.checkpointView();
+        assertThat(paired.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.TOOL_RESULT);
+        assertThat(paired.unpairedToolCalls()).isEmpty();
+        assertThat(paired.sealedByCompletedCheckpoint()).isFalse();
+        assertThat(RunRecovery.state(paired)).isEqualTo(RunRecovery.State.INTERRUPTED);
     }
 
     @Test
@@ -54,16 +55,17 @@ class SessionLogCheckpointTest {
         SessionCheckpoint.View view = log.checkpointView();
         assertThat(view.checkpoint()).isEqualTo(suspended);
         assertThat(view.leafId()).isNotEqualTo(leaf);
-        assertThat(view.messagesAfterCheckpoint()).isEmpty();
+        assertThat(view.unpairedToolCalls()).extracting(Content.ToolCall::id).containsExactly("c1");
 
         log.append(Message.toolResult("c1", "read", "result", false));
         SessionCheckpoint.View withResult = log.checkpointView();
-        assertThat(withResult.messagesAfterCheckpoint()).singleElement().isInstanceOf(Message.ToolResult.class);
+        assertThat(withResult.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.TOOL_RESULT);
+        assertThat(withResult.unpairedToolCalls()).isEmpty();
         assertThat(withResult.checkpoint()).isEqualTo(suspended);
     }
 
     @Test
-    void conditionalBatchWritesClaimAndExternalResultsTogether() {
+    void conditionalBatchWritesToolResultsBeforeCheckpointTogether() {
         SessionLog log = log();
         log.append(Message.user("start"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
@@ -71,12 +73,17 @@ class SessionLogCheckpointTest {
         SessionCheckpoint suspended =
                 new SessionCheckpoint("run-1", SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of(), Map.of(), Map.of());
 
-        assertThat(log.appendCheckpoint(
-                        leaf, suspended, List.of(Message.toolResult("c1", "read", "client result", false))))
-                .isPresent();
-        assertThat(log.checkpointView().messagesAfterCheckpoint())
-                .singleElement()
-                .isInstanceOf(Message.ToolResult.class);
+        String lastId = log.appendCheckpoint(
+                        leaf, suspended, List.of(Message.toolResult("c1", "read", "client result", false)))
+                .orElseThrow();
+        List<SessionEntry> entries = log.entries();
+        assertThat(entries.get(entries.size() - 2))
+                .isInstanceOfSatisfying(
+                        SessionEntry.Message.class,
+                        message -> assertThat(message.message()).isInstanceOf(Message.ToolResult.class));
+        assertThat(entries.getLast()).isInstanceOf(SessionEntry.Checkpoint.class);
+        assertThat(lastId).isEqualTo(entries.getLast().id());
+        assertThat(log.checkpointView().sealedByCompletedCheckpoint()).isFalse();
 
         int size = log.entries().size();
         assertThat(log.appendCheckpoint(leaf, suspended, List.of(Message.toolResult("c2", "read", "stale", false))))
@@ -85,128 +92,76 @@ class SessionLogCheckpointTest {
     }
 
     @Test
+    void appendCheckpointFlushesPendingHeaderBeforeConditionalBatch() {
+        SessionStore store = SessionStore.inMemory();
+        SessionHeader pending = SessionHeader.create("fresh-header", "/workspace", null);
+        SessionLog log = new SessionLog(
+                "fresh-header", store, new ReentrantLock(), pending, List.of(), List.of(), null, null, null);
+        SessionCheckpoint checkpoint =
+                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.COMPLETED, 0, 0, Map.of(), Map.of(), Map.of());
+
+        log.appendCheckpoint(null, checkpoint, List.of(Message.toolResult("c1", "done", "ok", false)));
+
+        assertThat(store.loadHeader("fresh-header")).isPresent();
+        List<SessionEntry> entries = store.load("fresh-header");
+        assertThat(entries).hasSize(2);
+        assertThat(entries.get(0)).isInstanceOf(SessionEntry.Message.class);
+        assertThat(entries.get(1)).isInstanceOf(SessionEntry.Checkpoint.class);
+    }
+
+    @Test
     void completedCheckpointResetsRecoveredHandoffsForTheNextRun() {
         SessionLog log = log();
         log.append(Message.user("start"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id, parent, ts, "ji.handoff", JsonCodec.obj("count", 3, "target", "specialist")));
+        String leaf = log.checkpointView().leafId();
+        SessionCheckpoint claimed =
+                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.CLAIMED, 2, 3, Map.of(), Map.of(), Map.of());
+        assertThat(log.appendCheckpoint(leaf, claimed)).isPresent();
         assertThat(log.checkpointView().recoveredHandoffs()).isEqualTo(3);
 
-        String leaf = log.checkpointView().leafId();
-        SessionCheckpoint completed =
-                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.COMPLETED, 2, 3, Map.of(), Map.of(), Map.of());
-        assertThat(log.appendCheckpoint(leaf, completed)).isPresent();
+        SessionCheckpoint completed = claimed.withPhase(SessionCheckpoint.Phase.COMPLETED);
+        assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
         assertThat(log.checkpointView().recoveredHandoffs()).isZero();
         assertThat(log.checkpointView().checkpoint()).isEqualTo(completed);
     }
 
     @Test
-    void stateAndCheckpointAreAppendedInOneConditionalBatch() {
-        SessionLog log = log();
-        log.append(Message.user("start"));
-        String leaf = log.checkpointView().leafId();
-        SessionCheckpoint claimed =
-                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.CLAIMED, 1, 1, Map.of(), Map.of(), Map.of());
-        SessionState.Snapshot snapshot =
-                new SessionState.Snapshot("test", "m", ThinkingLevel.OFF, "prompt", null, "specialist");
-
-        String lastId = log.appendCheckpoint(leaf, claimed, List.of(), snapshot).orElseThrow();
-
-        List<SessionEntry> entries = log.entries();
-        assertThat(entries.get(entries.size() - 2))
-                .isInstanceOfSatisfying(
-                        SessionEntry.State.class,
-                        state -> assertThat(state.state().activeAgent()).isEqualTo("specialist"));
-        assertThat(entries.getLast()).isInstanceOf(SessionEntry.Checkpoint.class);
-        assertThat(log.checkpointView().leafId()).isEqualTo(lastId);
-    }
-
-    @Test
-    void pendingHandoffSurvivesUserButStopsAtCheckpoint() {
-        SessionLog log = log();
-        log.append(Message.user("start"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id, parent, ts, "ji.handoff", JsonCodec.obj("count", 1, "target", "specialist")));
-        log.append(Message.user("steering"));
-
-        assertThat(log.checkpointView().handoffPending()).isTrue();
-        assertThat(log.checkpointView().pendingHandoffTarget()).isEqualTo("specialist");
-        assertThat(log.pendingHandoffTarget()).isEqualTo("specialist");
-
-        String leaf = log.checkpointView().leafId();
-        SessionCheckpoint completed =
-                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.COMPLETED, 1, 1, Map.of(), Map.of(), Map.of());
-        assertThat(log.appendCheckpoint(leaf, completed)).isPresent();
-        log.append(Message.user("next"));
-
-        assertThat(log.checkpointView().handoffPending()).isFalse();
-        assertThat(log.checkpointView().pendingHandoffTarget()).isNull();
-    }
-
-    @Test
-    void targetlessPendingHandoffIsStillPending() {
-        SessionLog log = log();
-        log.append(Message.user("start"));
-        log.appendEntry(
-                (id, parent, ts) -> new SessionEntry.Custom(id, parent, ts, "ji.handoff", JsonCodec.obj("count", 1)));
-
-        assertThat(log.checkpointView().handoffPending()).isTrue();
-        assertThat(log.checkpointView().pendingHandoffTarget()).isNull();
-        assertThatThrownBy(() -> new SessionCheckpoint.View("leaf", null, List.of(), 0, false, false, "specialist"))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(new SessionCheckpoint.View("leaf", null, List.of(), 0, false, true, null).handoffPending())
-                .isTrue();
-    }
-
-    @Test
-    void recoveredHandoffsTakeTheMaximumAcrossCheckpointAndMarker() {
+    void completedCheckpointAfterToolResultSealsTheTail() {
         SessionLog log = log();
         log.append(Message.user("start"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
-        String leaf = log.checkpointView().leafId();
-        SessionCheckpoint claimed =
-                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.CLAIMED, 1, 1, Map.of(), Map.of(), Map.of());
-        assertThat(log.appendCheckpoint(leaf, claimed)).isPresent();
+        log.append(Message.toolResult("c1", "read", "ok", false));
+        SessionCheckpoint completed =
+                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of(), Map.of(), Map.of());
+        assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
+
+        SessionCheckpoint.View view = log.checkpointView();
+        assertThat(view.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.TOOL_RESULT);
+        assertThat(view.sealedByCompletedCheckpoint()).isTrue();
+        assertThat(RunRecovery.state(view)).isEqualTo(RunRecovery.State.IDLE);
+
+        log.append(Message.user("next"));
+        SessionCheckpoint.View next = log.checkpointView();
+        assertThat(next.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.USER);
+        assertThat(next.sealedByCompletedCheckpoint()).isFalse();
+        assertThat(RunRecovery.state(next)).isEqualTo(RunRecovery.State.INTERRUPTED);
+        assertThat(RunRecovery.resumeMode(next)).isEqualTo(RunRecovery.ResumeMode.DIRECT);
+    }
+
+    @Test
+    void legacyControlCustomEntriesAreIgnoredByRecoveryFacts() {
+        SessionLog log = log();
+        log.append(Message.user("start"));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
                 id, parent, ts, "ji.handoff", JsonCodec.obj("count", 2, "target", "specialist")));
-
-        assertThat(log.checkpointView().recoveredHandoffs()).isEqualTo(2);
-    }
-
-    @Test
-    void terminationSurvivesSuspendedAndClaimedUntilCompleted() {
-        SessionLog log = log();
-        log.append(Message.user("start"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
         log.appendEntry((id, parent, ts) ->
                 new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", "c1")));
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
 
-        SessionCheckpoint suspended =
-                new SessionCheckpoint("run-1", SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of(), Map.of(), Map.of());
-        assertThat(log.appendCheckpoint(log.leafId(), suspended)).isPresent();
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
-
-        SessionCheckpoint claimed = suspended.withPhase(SessionCheckpoint.Phase.CLAIMED);
-        assertThat(log.appendCheckpoint(log.leafId(), claimed)).isPresent();
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
-
-        SessionCheckpoint completed = claimed.withPhase(SessionCheckpoint.Phase.COMPLETED);
-        assertThat(log.appendCheckpoint(log.leafId(), completed)).isPresent();
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
-    }
-
-    @Test
-    void terminationAfterAssistantStopsAtAUserTurn() {
-        SessionLog log = log();
-        log.append(Message.user("start"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
-        log.appendEntry((id, parent, ts) ->
-                new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", "c1")));
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
-
-        log.append(Message.user("next"));
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
+        SessionCheckpoint.View view = log.checkpointView();
+        assertThat(view.recoveredHandoffs()).isZero();
+        assertThat(view.unpairedToolCalls()).extracting(Content.ToolCall::id).containsExactly("c1");
+        assertThat(view.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.ASSISTANT);
     }
 
     @Test
@@ -271,7 +226,6 @@ class SessionLogCheckpointTest {
         SessionCheckpoint.View view = log.checkpointView();
 
         assertThat(view.checkpoint()).isEqualTo(claimed);
-        assertThat(view.messagesAfterCheckpoint()).noneMatch(Message.Assistant.class::isInstance);
         assertThat(view.recoveredTurn()).isEqualTo(2);
         assertThat(view.recoveredUsage())
                 .containsEntry(new UsageKey("model", "test", "m"), usage(9))
@@ -326,36 +280,33 @@ class SessionLogCheckpointTest {
     }
 
     @Test
-    void convenienceViewDerivesTurnAndModelUsageFromVisibleMessages() {
+    void fromMessagesDerivesTurnUsageTailAndUnpairedConsistently() {
         Message.Assistant assistant = assistantWithUsage("visible", 6);
-        SessionCheckpoint claimed = new SessionCheckpoint(
-                "run-1",
-                SessionCheckpoint.Phase.CLAIMED,
-                2,
-                0,
-                Map.of(new UsageKey("model", "test", "m"), usage(5)),
-                Map.of(),
-                Map.of());
+        Message.Assistant withCall = assistantWithCall("c1");
 
-        SessionCheckpoint.View withoutCheckpoint =
-                new SessionCheckpoint.View("leaf", null, List.of(Message.user("start"), assistant), 0, false, false);
+        SessionCheckpoint.View simple =
+                SessionCheckpoint.View.fromMessages(List.of(Message.system("sys"), Message.user("start"), assistant));
         SessionCheckpoint.View withCheckpoint =
-                new SessionCheckpoint.View("leaf", claimed, List.of(assistant), 0, false, false);
+                SessionCheckpoint.View.fromMessages(List.of(Message.user("go"), withCall));
 
-        assertThat(withoutCheckpoint.recoveredTurn()).isEqualTo(1);
-        assertThat(withoutCheckpoint.recoveredUsage()).containsEntry(new UsageKey("model", "test", "m"), usage(6));
-        assertThat(withCheckpoint.recoveredTurn()).isEqualTo(3);
-        assertThat(withCheckpoint.recoveredUsage()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
+        assertThat(simple.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.ASSISTANT);
+        assertThat(simple.recoveredTurn()).isEqualTo(1);
+        assertThat(simple.recoveredUsage()).containsEntry(new UsageKey("model", "test", "m"), usage(6));
+        assertThat(simple.unpairedToolCalls()).isEmpty();
+        assertThat(withCheckpoint.tailKind()).isEqualTo(SessionCheckpoint.View.TailKind.ASSISTANT);
+        assertThat(withCheckpoint.unpairedToolCalls())
+                .extracting(Content.ToolCall::id)
+                .containsExactly("c1");
     }
 
     @Test
-    void convenienceViewTruncatesAtTheNearestProjectedUserMessage() {
+    void fromMessagesTruncatesProgressAtTheNearestUserMessage() {
         Message.Assistant before = assistantWithUsage("before", 1);
         Message.Assistant after = assistantWithUsage("after", 2);
-        List<Message> projected =
-                List.of(Message.user("start"), before, Message.user("[Conversation summary]\n..." + "summary"), after);
+        List<Message> messages =
+                List.of(Message.user("start"), before, Message.user("[Conversation summary]\n...summary"), after);
 
-        SessionCheckpoint.View view = new SessionCheckpoint.View("leaf", null, projected, 0, false, false);
+        SessionCheckpoint.View view = SessionCheckpoint.View.fromMessages(messages);
 
         assertThat(view.recoveredTurn()).isEqualTo(1);
         assertThat(view.recoveredUsage().values())

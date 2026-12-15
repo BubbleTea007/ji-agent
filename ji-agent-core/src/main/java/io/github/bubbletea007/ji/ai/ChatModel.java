@@ -51,11 +51,7 @@ public interface ChatModel {
     }
 
     default Message.Assistant complete(Prompt prompt) {
-        return chat(prompt, ChatOptions.defaults(), CancellationToken.none(), e -> {});
-    }
-
-    default Message.Assistant complete(Prompt prompt, ChatOptions options) {
-        return chat(prompt, options, CancellationToken.none(), e -> {});
+        return complete(prompt, ChatOptions.defaults(), CancellationToken.none());
     }
 
     default Message.Assistant complete(Prompt prompt, ChatOptions options, CancellationToken cancellation) {
@@ -63,19 +59,11 @@ public interface ChatModel {
     }
 
     default <T> T complete(Prompt prompt, Class<T> outputType) {
-        return complete(prompt, ChatOptions.defaults(), TypeToken.of(outputType));
+        return complete(prompt, TypeToken.of(outputType));
     }
 
     default <T> T complete(Prompt prompt, TypeToken<T> outputType) {
-        return complete(prompt, ChatOptions.defaults(), outputType);
-    }
-
-    default <T> T complete(Prompt prompt, ChatOptions options, Class<T> outputType) {
-        return complete(prompt, options, CancellationToken.none(), TypeToken.of(outputType));
-    }
-
-    default <T> T complete(Prompt prompt, ChatOptions options, TypeToken<T> outputType) {
-        return complete(prompt, options, CancellationToken.none(), outputType);
+        return complete(prompt, ChatOptions.defaults(), CancellationToken.none(), outputType);
     }
 
     default <T> T complete(Prompt prompt, ChatOptions options, CancellationToken cancellation, Class<T> outputType) {

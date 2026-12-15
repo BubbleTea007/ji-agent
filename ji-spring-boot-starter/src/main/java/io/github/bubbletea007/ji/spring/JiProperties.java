@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -12,6 +11,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Models;
+import io.github.bubbletea007.ji.ai.SecretRedactor;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
@@ -133,8 +133,8 @@ public record JiProperties(
                     + (apiKey == null || apiKey.isBlank() ? "null" : "***")
                     + ", baseUrl=" + baseUrl + ", model=" + model + ", apiMode=" + apiMode
                     + ", reasoning=" + reasoning + ", defaultMaxTokens=" + defaultMaxTokens
-                    + ", contextWindow=" + contextWindow + ", headers=" + redactStringMap(headers)
-                    + ", extraBody=" + redactObjectMap(extraBody) + ", ttfbTimeout=" + ttfbTimeout
+                    + ", contextWindow=" + contextWindow + ", headers=" + SecretRedactor.redactStringMap(headers)
+                    + ", extraBody=" + SecretRedactor.redactObjectMap(extraBody) + ", ttfbTimeout=" + ttfbTimeout
                     + ", idleTimeout=" + idleTimeout + ", totalTimeout=" + totalTimeout
                     + ", maxSseFrameBytes=" + maxSseFrameBytes + ", httpProxy=" + httpProxy
                     + ", maxRetries=" + maxRetries + ", primary=" + primary + "]";
@@ -246,7 +246,8 @@ public record JiProperties(
         @Override
         public String toString() {
             return "McpServerProps[transport=" + transport + ", command=" + command + ", args=" + args
-                    + ", env=" + redactStringMap(env) + ", url=" + url + ", headers=" + redactStringMap(headers)
+                    + ", env=" + SecretRedactor.redactStringMap(env) + ", url=" + url + ", headers="
+                    + SecretRedactor.redactStringMap(headers)
                     + ", timeout=" + timeout + ", protocol=" + protocol + "]";
         }
     }
@@ -330,45 +331,5 @@ public record JiProperties(
                     null,
                     true);
         }
-    }
-
-    private static Map<String, String> redactStringMap(Map<String, String> raw) {
-        if (raw == null || raw.isEmpty()) return Map.of();
-        Map<String, String> out = new LinkedHashMap<>(raw.size());
-        raw.forEach((k, v) -> out.put(k, isSensitiveKey(k) ? "***" : v));
-        return Collections.unmodifiableMap(out);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> redactObjectMap(Map<String, Object> raw) {
-        if (raw == null || raw.isEmpty()) return Map.of();
-        Map<String, Object> out = new LinkedHashMap<>(raw.size());
-        raw.forEach((k, v) -> {
-            if (isSensitiveKey(k)) {
-                out.put(k, "***");
-            } else if (v instanceof Map<?, ?> nested) {
-                out.put(k, redactObjectMap((Map<String, Object>) nested));
-            } else {
-                out.put(k, v);
-            }
-        });
-        return Collections.unmodifiableMap(out);
-    }
-
-    private static boolean isSensitiveKey(String key) {
-        if (key == null) return false;
-        String k = key.toLowerCase(Locale.ROOT);
-        return k.contains("authorization")
-                || k.contains("api_key")
-                || k.contains("api-key")
-                || k.contains("apikey")
-                || k.contains("token")
-                || k.contains("secret")
-                || k.contains("password")
-                || k.contains("passwd")
-                || k.contains("cookie")
-                || k.contains("credential")
-                || k.contains("private_key")
-                || k.contains("private-key");
     }
 }

@@ -64,9 +64,9 @@ class WorkspaceCommandRunnerTest {
     }
 
     @Test
-    void workspaceEnvironmentMutatorsUseTheSandboxPolicyAsSingleSource() {
-        Workspace bundle =
-                Workspace.allTools(workspace).withInheritFullBashEnv(true).withBashEnvAllowlist("CUSTOM_SECRET");
+    void workspaceEnvironmentSettingsComeOnlyFromSandboxPolicy() {
+        SandboxPolicy policy = SandboxPolicy.host(workspace).withEnvironment(true, List.of("CUSTOM_SECRET"));
+        Workspace bundle = Workspace.allTools(workspace).withSandboxPolicy(policy);
 
         assertThat(bundle.inheritFullBashEnv()).isTrue();
         assertThat(bundle.bashEnvAllowlist()).contains("CUSTOM_SECRET");

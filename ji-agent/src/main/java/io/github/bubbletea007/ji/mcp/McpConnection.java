@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -12,6 +11,7 @@ import java.util.function.Supplier;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.ai.SecretRedactor;
 import io.github.bubbletea007.ji.core.AgentTool;
 
 /**
@@ -75,7 +75,7 @@ public interface McpConnection extends AutoCloseable {
             @Override
             public String toString() {
                 return "Stdio[name=" + name + ", command=" + command + ", args=" + args + ", env="
-                        + redactSensitiveMap(env) + ", timeout=" + timeout + ", protocol=" + protocol + "]";
+                        + SecretRedactor.redactStringMap(env) + ", timeout=" + timeout + ", protocol=" + protocol + "]";
             }
         }
 
@@ -132,34 +132,10 @@ public interface McpConnection extends AutoCloseable {
 
             @Override
             public String toString() {
-                return "Http[name=" + name + ", url=" + url + ", headers=" + redactSensitiveMap(headers)
+                return "Http[name=" + name + ", url=" + url + ", headers=" + SecretRedactor.redactStringMap(headers)
                         + ", headerSupplier=" + (headerSupplier != null ? "<present>" : "null")
                         + ", timeout=" + timeout + ", protocol=" + protocol + "]";
             }
-        }
-
-        private static Map<String, String> redactSensitiveMap(Map<String, String> raw) {
-            if (raw == null || raw.isEmpty()) return Map.of();
-            Map<String, String> out = new LinkedHashMap<>(raw.size());
-            raw.forEach((k, v) -> out.put(k, isSensitiveKey(k) ? "***" : v));
-            return Collections.unmodifiableMap(out);
-        }
-
-        private static boolean isSensitiveKey(String key) {
-            if (key == null) return false;
-            String k = key.toLowerCase(Locale.ROOT);
-            return k.contains("authorization")
-                    || k.contains("api_key")
-                    || k.contains("api-key")
-                    || k.contains("apikey")
-                    || k.contains("token")
-                    || k.contains("secret")
-                    || k.contains("password")
-                    || k.contains("passwd")
-                    || k.contains("cookie")
-                    || k.contains("credential")
-                    || k.contains("private_key")
-                    || k.contains("private-key");
         }
     }
 

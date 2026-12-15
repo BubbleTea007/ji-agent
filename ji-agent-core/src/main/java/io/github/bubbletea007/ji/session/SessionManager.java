@@ -31,6 +31,7 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.Compaction;
+import io.github.bubbletea007.ji.core.RunRecovery;
 import io.github.bubbletea007.ji.core.SessionState;
 
 /**
@@ -164,12 +165,11 @@ public final class SessionManager implements AutoCloseable {
                 existing.touch();
                 return existing.session();
             }
-            List<SessionEntry> loaded = store.load(id);
-            boolean hasHeader = store.loadHeader(id).isPresent();
-            SessionHeader pendingHeader =
-                    (loaded.isEmpty() && !hasHeader) ? SessionHeader.create(id, effectiveCwd, null) : null;
+            SessionStore.SessionData data = store.loadSession(id);
+            List<SessionEntry> loaded = data.entries();
+            SessionHeader pendingHeader = data.exists() ? null : SessionHeader.create(id, effectiveCwd, null);
             SessionEvent.StartReason reason =
-                    (!loaded.isEmpty() || hasHeader) ? SessionEvent.StartReason.RESUME : SessionEvent.StartReason.NEW;
+                    data.exists() ? SessionEvent.StartReason.RESUME : SessionEvent.StartReason.NEW;
             activated = activate(id, pendingHeader, loaded, reason, onAgentEvent);
         } finally {
             lock.unlock();
@@ -177,6 +177,34 @@ public final class SessionManager implements AutoCloseable {
         emitActivated(activated);
         enforceCapacity(id);
         return activated.session();
+    }
+
+    /**
+     * Opens an existing session without creating a new one. Returns empty when neither a header nor
+     * any entries exist; storage and parse failures still propagate as exceptions.
+     */
+    public Optional<AgentSession> openExisting(String sessionId) {
+        ensureOpen();
+        if (sessionId == null || sessionId.isBlank()) return Optional.empty();
+        ReentrantLock lock = lockFor(sessionId);
+        Activated activated = null;
+        lock.lock();
+        try {
+            ensureOpen();
+            ActiveSession existing = active.get(sessionId);
+            if (existing != null) {
+                existing.touch();
+                return Optional.of(existing.session());
+            }
+            SessionStore.SessionData data = store.loadSession(sessionId);
+            if (!data.exists()) return Optional.empty();
+            activated = activate(sessionId, null, data.entries(), SessionEvent.StartReason.RESUME, null);
+        } finally {
+            lock.unlock();
+        }
+        emitActivated(activated);
+        enforceCapacity(sessionId);
+        return Optional.of(activated.session());
     }
 
     public AgentSession fork(AgentSession source, String fromEntryId, String newSessionId) {
@@ -199,15 +227,18 @@ public final class SessionManager implements AutoCloseable {
             if (secondLock != null) secondLock.lock();
             try {
                 ensureOpen();
-                if (active.containsKey(tid)
-                        || !store.load(tid).isEmpty()
-                        || store.loadHeader(tid).isPresent()) {
+                if (active.containsKey(tid) || store.loadSession(tid).exists()) {
                     throw new IllegalArgumentException("Target session already exists: " + tid);
                 }
                 SessionLog srcLog = resolveLog(srcId);
                 List<SessionEntry> path = srcLog.branch(call.fromEntryId());
                 if (path.isEmpty()) {
                     throw new IllegalArgumentException("Entry not found: " + call.fromEntryId());
+                }
+                if (!RunRecovery.isForkSafe(
+                        SessionLog.recoveryView(path, path.getLast().id()))) {
+                    throw new JiException(
+                            JiException.Code.SESSION, "Cannot fork at unstable boundary: " + call.fromEntryId());
                 }
                 resolveTarget(path, SessionState.fromAgent(agent));
                 List<SessionEntry> toWrite = new ArrayList<>(path);
@@ -604,13 +635,6 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private ResolvedTarget resolveTarget(List<SessionEntry> branch, SessionState fallback) {
-        String pendingHandoff = SessionLog.pendingHandoffTarget(branch);
-        if (pendingHandoff != null) {
-            Agent targetAgent = resolveAgentStrict(pendingHandoff, "pending");
-            SessionState state =
-                    SessionState.fromAgent(targetAgent).withActiveAgent(targetAgent == agent ? null : pendingHandoff);
-            return new ResolvedTarget(state, targetAgent);
-        }
         Optional<SessionState.Snapshot> snapOpt = SessionTree.restoredStateSnapshot(branch);
         if (snapOpt.isEmpty()) {
             return new ResolvedTarget(fallback, resolveAgentStrict(fallback.activeAgent(), "restored"));
@@ -661,12 +685,9 @@ public final class SessionManager implements AutoCloseable {
     private SessionLog resolveLog(String sessionId) {
         ActiveSession hit = active.get(sessionId);
         if (hit != null) return hit.log();
-        List<SessionEntry> loaded = store.load(sessionId);
-        SessionHeader pendingHeader =
-                (loaded.isEmpty() && store.loadHeader(sessionId).isEmpty())
-                        ? SessionHeader.create(sessionId, cwd, null)
-                        : null;
-        return newLog(sessionId, pendingHeader, loaded, new AtomicReference<>());
+        SessionStore.SessionData data = store.loadSession(sessionId);
+        SessionHeader pendingHeader = data.exists() ? null : SessionHeader.create(sessionId, cwd, null);
+        return newLog(sessionId, pendingHeader, data.entries(), new AtomicReference<>());
     }
 
     public static final class Builder {

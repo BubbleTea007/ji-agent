@@ -4,7 +4,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -174,6 +178,141 @@ public final class CancellationToken implements AutoCloseable {
 
     public void throwIfCancelled() {
         if (cancelled) throw new JiException(JiException.Code.ABORTED, "Operation aborted");
+    }
+
+    /**
+     * Waits for {@code future} to complete without cancelling it. Cancellation of this token stops
+     * waiting with {@link JiException.Code#ABORTED} while the shared future keeps running.
+     */
+    public <T> T await(CompletableFuture<T> future) {
+        return awaitFuture(future, false);
+    }
+
+    /**
+     * Waits for {@code future} to complete and cooperatively cancels it ({@code cancel(true)}) when
+     * this token is cancelled or the waiting thread is interrupted. The caller must own the future.
+     */
+    public <T> T awaitAndCancel(CompletableFuture<T> future) {
+        return awaitFuture(future, true);
+    }
+
+    private <T> T awaitFuture(CompletableFuture<T> future, boolean cancelOwned) {
+        Objects.requireNonNull(future, "future");
+        throwIfCancelled();
+        if (future.isDone()) return joinFuture(future);
+        CompletableFuture<T> gate = new CompletableFuture<>();
+        future.whenComplete((value, error) -> {
+            if (error == null) gate.complete(value);
+            else gate.completeExceptionally(error);
+        });
+        if (gate.isDone()) return joinFuture(gate);
+        try (Subscription ignored = onCancel(() -> {
+            if (cancelOwned) future.cancel(true);
+            gate.cancel(false);
+        })) {
+            if (isCancelled()) {
+                if (cancelOwned) future.cancel(true);
+                throw new JiException(JiException.Code.ABORTED, "Operation aborted");
+            }
+            try {
+                return gate.get();
+            } catch (CancellationException e) {
+                throw new JiException(JiException.Code.ABORTED, "Operation aborted", e);
+            } catch (InterruptedException e) {
+                if (cancelOwned) future.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new JiException(JiException.Code.ABORTED, "Operation interrupted", e);
+            } catch (ExecutionException e) {
+                throw propagateFutureFailure(e.getCause());
+            }
+        }
+    }
+
+    private static <T> T joinFuture(CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (CancellationException e) {
+            throw new JiException(JiException.Code.ABORTED, "Operation aborted", e);
+        } catch (java.util.concurrent.CompletionException e) {
+            throw propagateFutureFailure(e.getCause());
+        }
+    }
+
+    private static RuntimeException propagateFutureFailure(Throwable cause) {
+        if (cause instanceof RuntimeException re) return re;
+        if (cause instanceof Error error) throw error;
+        return new JiException(
+                JiException.Code.INTERNAL,
+                cause != null && cause.getMessage() != null ? cause.getMessage() : "Future failed",
+                cause);
+    }
+
+    /**
+     * Runs an interruptible action while translating cancellation of this token into an interrupt
+     * of the current thread. Self-induced interrupts are cleared and external interrupts preserved;
+     * a state lock prevents late cancellation from interrupting a reused thread.
+     */
+    public <T> T runInterruptibly(Callable<T> action) {
+        Objects.requireNonNull(action, "action");
+        throwIfCancelled();
+        Thread current = Thread.currentThread();
+        Object lock = new Object();
+        int[] state = {0}; // 0=RUNNING, 1=CANCELLED, 2=COMPLETED
+        Subscription subscription = onCancel(() -> {
+            synchronized (lock) {
+                if (state[0] == 0) {
+                    state[0] = 1;
+                    current.interrupt();
+                }
+            }
+        });
+        T result = null;
+        Throwable failure = null;
+        boolean cancelledByToken;
+        boolean interruptedExternal = false;
+        try {
+            synchronized (lock) {
+                cancelledByToken = state[0] == 1;
+            }
+            if (cancelledByToken) {
+                throw new JiException(JiException.Code.ABORTED, "Operation aborted");
+            }
+            try {
+                result = action.call();
+            } catch (InterruptedException e) {
+                failure = e;
+            } catch (Throwable t) {
+                failure = t;
+            }
+        } finally {
+            synchronized (lock) {
+                cancelledByToken = state[0] == 1;
+                state[0] = 2;
+            }
+            subscription.close();
+            if (cancelledByToken) {
+                Thread.interrupted();
+            } else if (failure instanceof InterruptedException) {
+                interruptedExternal = true;
+            }
+        }
+        if (interruptedExternal) Thread.currentThread().interrupt();
+        if (cancelledByToken || isCancelled()) {
+            if (failure instanceof JiException je && je.code() == JiException.Code.ABORTED) throw je;
+            throw new JiException(JiException.Code.ABORTED, "Operation aborted", failure);
+        }
+        if (failure != null) {
+            if (failure instanceof InterruptedException e) {
+                throw new JiException(JiException.Code.ABORTED, "Operation interrupted", e);
+            }
+            if (failure instanceof RuntimeException re) throw re;
+            if (failure instanceof Error error) throw error;
+            throw new JiException(
+                    JiException.Code.INTERNAL,
+                    failure.getMessage() != null ? failure.getMessage() : "Interruptible action failed",
+                    failure);
+        }
+        return result;
     }
 
     /** Sleeps for {@code duration}, aborting immediately with {@link JiException.Code#ABORTED} if cancelled. */

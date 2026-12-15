@@ -202,7 +202,8 @@ class ProvidersTest {
 
         Message.Assistant reply = model.complete(
                 Prompt.of("sys", List.of(Message.user("ping"))),
-                ChatOptions.builder().thinkingLevel(ThinkingLevel.MEDIUM).build());
+                ChatOptions.builder().thinkingLevel(ThinkingLevel.MEDIUM).build(),
+                CancellationToken.none());
         assertThat(reply.stopReason()).isEqualTo(StopReason.TOOL_USE);
         assertThat(reply.toolCalls()).singleElement().satisfies(tc -> {
             assertThat(tc.id()).isEqualTo("call_r1");
@@ -309,7 +310,8 @@ class ProvidersTest {
                         .thinkingLevel(ThinkingLevel.OFF)
                         .temperature(0.2)
                         .responseFormat(TypeToken.of(Summary.class).jsonSchema())
-                        .build());
+                        .build(),
+                CancellationToken.none());
 
         Content.Thinking th = (Content.Thinking) reply.content().getFirst();
         assertThat(th.signature()).isEqualTo("sig_part2");
@@ -569,6 +571,7 @@ class ProvidersTest {
         Summary parsed = model.complete(
                 Prompt.of("You are concise", turn2Msgs, List.of(lookup)),
                 ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build(),
+                CancellationToken.none(),
                 Summary.class);
         assertThat(parsed).isEqualTo(new Summary("HZ", 99));
 

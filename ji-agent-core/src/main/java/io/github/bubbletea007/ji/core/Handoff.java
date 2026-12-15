@@ -45,7 +45,7 @@ public final class Handoff {
         }
     }
 
-    /** Immutable handoff payload carried in {@link ToolResult#details()} when a handoff tool executes. */
+    /** Immutable handoff payload carried in {@link ToolResult.Effect.Handoff} when a handoff tool executes. */
     public record Transfer(
             Agent target, String toolName, String agentKey, String reason, UnaryOperator<List<Message>> inputFilter) {
         public Transfer(Agent target, String toolName, String reason, UnaryOperator<List<Message>> inputFilter) {
@@ -141,7 +141,7 @@ public final class Handoff {
                                 String ack = reason.isEmpty()
                                         ? "Transferred control via " + toolName + "."
                                         : "Transferred control via " + toolName + ": " + reason;
-                                return ToolResult.terminating(ack, transfer);
+                                return ToolResult.handoff(ack, transfer);
                             })
                     .sequential();
         }

@@ -28,7 +28,7 @@ public class JiMcpAutoConfiguration {
         mcp.servers().forEach((name, s) -> configs.add(toServerConfig(name, s)));
         McpPlugin plugin = McpPlugin.connect(configs.toArray(McpConnection.ServerConfig[]::new));
         if (mcp.prefixToolNames() != null) plugin = plugin.withPrefixToolNames(mcp.prefixToolNames());
-        if (mcp.maxOutputChars() > 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
+        if (mcp.maxOutputChars() >= 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
         if (mcp.trustAnnotations()) plugin = plugin.withTrustAnnotations(true);
         return plugin;
     }

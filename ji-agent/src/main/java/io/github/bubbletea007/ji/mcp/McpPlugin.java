@@ -188,7 +188,8 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                                 : "";
                         blocks.add(Content.text(fallback));
                     }
-                    return new ToolResult(blocks, result != null && result.isError(), false, null, structured);
+                    return new ToolResult(
+                            blocks, result != null && result.isError(), new ToolResult.Effect.None(), null, structured);
                 })
                 .withMetadata(metadata);
     }

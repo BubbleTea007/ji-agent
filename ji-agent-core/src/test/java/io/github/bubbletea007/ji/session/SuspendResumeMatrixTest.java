@@ -125,7 +125,7 @@ class SuspendResumeMatrixTest {
         assertThat(session.pendingExecution())
                 .get()
                 .extracting(AgentSession.PendingExecution::phase)
-                .isEqualTo(PendingPhase.CLAIMED);
+                .isEqualTo(PendingPhase.INTERRUPTED);
 
         AgentResponse response = session.recover().complete();
 
@@ -155,10 +155,11 @@ class SuspendResumeMatrixTest {
     void row7CompletedCheckpointIsIdempotentlyRejected() {
         newSession();
         user("go");
+        finalAssistant("done");
         log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
 
         assertThat(session.pendingExecution()).isEmpty();
-        assertThatThrownBy(session::recover).isInstanceOf(JiException.class).hasMessageContaining("completed");
+        assertThatThrownBy(session::recover).isInstanceOf(JiException.class).hasMessageContaining("idle");
     }
 
     @Test
@@ -209,8 +210,8 @@ class SuspendResumeMatrixTest {
     }
 
     @Test
-    void dirtyCompletedCheckpointWithTerminationCompletesWithoutModelCall() {
-        newSession();
+    void legacyTerminateMarkerIsIgnoredDuringRecovery() {
+        newSession("recovered");
         user("go");
         assistant("c1");
         log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
@@ -222,9 +223,11 @@ class SuspendResumeMatrixTest {
                 .extracting(AgentSession.PendingExecution::phase)
                 .isEqualTo(PendingPhase.INTERRUPTED);
 
-        session.recover().complete();
+        AgentResponse response = session.recover().complete();
 
-        assertThat(model.requests()).isEmpty();
+        assertThat(response.text()).isEqualTo("recovered");
+        assertThat(model.requests()).hasSize(1);
+        assertThat(session.messages()).anyMatch(Message.ToolResult.class::isInstance);
         assertThat(log.checkpointView().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
     }
 
@@ -235,12 +238,16 @@ class SuspendResumeMatrixTest {
         log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.COMPLETED, 1, 0, Map.of()));
         user("next");
 
-        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(session.pendingExecution())
+                .get()
+                .extracting(AgentSession.PendingExecution::phase)
+                .isEqualTo(PendingPhase.INTERRUPTED);
         assertThat(session.resume().text()).isEqualTo("done");
+        assertThat(session.pendingExecution()).isEmpty();
     }
 
     @Test
-    void row8HandoffMarkerSurvivesWithoutStateEntry() {
+    void legacyHandoffMarkerDoesNotRestoreAgentOrHandoffCount() {
         newSession("done");
         user("go");
         log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
@@ -255,12 +262,12 @@ class SuspendResumeMatrixTest {
 
         assertThat(response.text()).isEqualTo("done");
         assertThat(log.checkpointView().checkpoint()).isNotNull();
-        assertThat(log.checkpointView().checkpoint().handoffs()).isEqualTo(1);
+        assertThat(log.checkpointView().checkpoint().handoffs()).isZero();
     }
 
     @Test
-    void row9TerminateMarkerEndsWithoutModelCall() {
-        newSession();
+    void legacyTerminateMarkerIsIgnoredOnUnpairedToolCall() {
+        newSession("after");
         user("go");
         assistant("c1");
         log.appendEntry((id, parent, ts) ->
@@ -271,16 +278,19 @@ class SuspendResumeMatrixTest {
                 .extracting(AgentSession.PendingExecution::phase)
                 .isEqualTo(PendingPhase.INTERRUPTED);
 
-        session.recover().complete();
+        AgentResponse response = session.recover().complete();
 
+        assertThat(response.text()).isEqualTo("after");
         assertThat(log.checkpointView().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
-        assertThat(model.requests()).isEmpty();
+        assertThat(model.requests()).hasSize(1);
         assertThat(session.messages())
-                .anyMatch(message -> message instanceof Message.ToolResult result && result.isError());
+                .anyMatch(message -> message instanceof Message.ToolResult result
+                        && result.toolCallId().equals("c1")
+                        && !result.isError());
     }
 
     @Test
-    void handoffCrashRecoversTargetAgentThroughSessionManager() {
+    void persistedStateRestoresTargetAgentThroughSessionManager() {
         FauxChatModel triageModel = new FauxChatModel(ModelInfo.of("test", "triage"));
         FauxChatModel specialistModel = new FauxChatModel(ModelInfo.of("test", "specialist"));
         Agent specialist = Agent.of(specialistModel, "Specialist");
@@ -289,12 +299,7 @@ class SuspendResumeMatrixTest {
         SessionLog log = new SessionLog(
                 "handoff-agent", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
         log.append(Message.user("go"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id,
-                parent,
-                ts,
-                "ji.handoff",
-                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "specialist")));
+        log.persistState(SessionState.fromAgent(specialist).withActiveAgent("specialist"));
 
         try (SessionManager manager = SessionManager.builder(triage, store)
                         .modelRegistry(ModelRegistry.of(triageModel, specialistModel))
@@ -304,7 +309,6 @@ class SuspendResumeMatrixTest {
             assertThat(reopened.agent()).isSameAs(specialist);
             assertThat(reopened.model()).isSameAs(specialistModel);
             assertThat(reopened.state().activeAgent()).isEqualTo("specialist");
-            assertThat(log.checkpointView().recoveredHandoffs()).isEqualTo(1);
         }
     }
 
@@ -322,7 +326,7 @@ class SuspendResumeMatrixTest {
         usageRecord("tool:read", 3);
 
         AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
-        assertThat(pending.phase()).isEqualTo(PendingPhase.CLAIMED);
+        assertThat(pending.phase()).isEqualTo(PendingPhase.INTERRUPTED);
         assertThat(pending.turn()).isEqualTo(2);
         assertThat(pending.runUsageByKey())
                 .containsEntry(new UsageKey("model", "test", "m"), usage(5))
@@ -361,13 +365,7 @@ class SuspendResumeMatrixTest {
         Agent agent = Agent.builder(faux).maxHandoffs(0).build();
         newSession(agent, faux);
         user("go");
-        claim(checkpoint(SessionCheckpoint.Phase.CLAIMED, 1, 0, Map.of()));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id,
-                parent,
-                ts,
-                "ji.handoff",
-                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "specialist")));
+        claim(checkpoint(SessionCheckpoint.Phase.CLAIMED, 1, 1, Map.of()));
 
         assertThat(session.pendingExecution().orElseThrow().handoffs()).isEqualTo(1);
         assertThatThrownBy(() -> session.recover().complete())
@@ -530,43 +528,13 @@ class SuspendResumeMatrixTest {
         log.appendEntry((id, parent, ts) ->
                 new SessionEntry.Message(id, parent, ts, Message.toolResult("c2", "finish", "done", false)));
 
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isFalse();
+        assertThat(log.checkpointView().sealedByCompletedCheckpoint()).isFalse();
         AgentResponse response = session.recover().complete();
 
         assertThat(response.text()).isEqualTo("recovered");
         assertThat(faux.requests()).hasSize(1);
         assertThat(session.pendingExecution()).isEmpty();
         assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
-    }
-
-    @Test
-    void suspendedTerminationBeforeCheckpointCompletesDirectlyOnSubmitActions() {
-        newSession();
-        user("go");
-        assistantWithCalls("read", "c1", "c2");
-        log.appendEntry((id, parent, ts) ->
-                new SessionEntry.Custom(id, parent, ts, "ji.terminate", Map.of("toolCallId", "c2")));
-        result("c2");
-        log.appendCheckpoint(log.leafId(), checkpoint(SessionCheckpoint.Phase.SUSPENDED, 1, 0, Map.of()));
-
-        assertThat(log.checkpointView().terminatedAfterAssistant()).isTrue();
-
-        AgentResponse response = session.submitActions(
-                        new ResumeInput(List.of(Message.toolResult("c1", "read", "ignored", false)), Map.of()))
-                .complete();
-
-        assertThat(response.isSuspended()).isFalse();
-        assertThat(session.pendingExecution()).isEmpty();
-        assertThat(latestCheckpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
-        assertThat(session.messages())
-                .anyMatch(message -> message instanceof Message.ToolResult result
-                        && result.toolCallId().equals("c1")
-                        && result.isError()
-                        && result.text().contains("Skipped after terminating tool result."))
-                .noneMatch(message -> message instanceof Message.ToolResult result
-                        && result.toolCallId().equals("c1")
-                        && result.text().contains("ignored"));
-        assertThat(model.requests()).isEmpty();
     }
 
     @Test
@@ -604,11 +572,15 @@ class SuspendResumeMatrixTest {
         AgentResponse first = session.run("go");
 
         assertThat(first.isSuspended()).isFalse();
-        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(session.pendingExecution())
+                .get()
+                .extracting(AgentSession.PendingExecution::phase)
+                .isEqualTo(PendingPhase.INTERRUPTED);
         assertThat(log.entries())
                 .noneMatch(entry ->
                         entry instanceof SessionEntry.Custom custom && "ji.terminate".equals(custom.customType()));
-        assertThat(session.run("next").text()).isEqualTo("next");
+        assertThat(session.resume().text()).isEqualTo("next");
+        assertThat(session.pendingExecution()).isEmpty();
     }
 
     @Test
@@ -674,7 +646,10 @@ class SuspendResumeMatrixTest {
         assertThatThrownBy(() -> session.run("go"))
                 .isInstanceOfSatisfying(
                         JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
-        assertThat(session.pendingExecution()).isEmpty();
+        assertThat(session.pendingExecution())
+                .get()
+                .extracting(AgentSession.PendingExecution::phase)
+                .isEqualTo(PendingPhase.INTERRUPTED);
         assertThat(session.messages())
                 .anyMatch(message -> message instanceof Message.ToolResult result
                         && result.toolCallId().equals("c1")
@@ -754,7 +729,7 @@ class SuspendResumeMatrixTest {
                 "terminate",
                 "Terminate the run",
                 Schema.object().build(),
-                (args, ctx) -> ToolResult.error("stop").withTerminating(true));
+                (args, ctx) -> ToolResult.error("stop").withEffect(new ToolResult.Effect.Terminate()));
     }
 
     private static AgentTool<?> abortTool() {

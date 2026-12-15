@@ -11,7 +11,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 
+import io.github.bubbletea007.ji.agent.CommandRunner;
 import io.github.bubbletea007.ji.agent.JsonlSessionStore;
+import io.github.bubbletea007.ji.agent.SandboxPolicy;
 import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.session.SessionStore;
 
@@ -24,20 +26,29 @@ public class JiWorkspaceAutoConfiguration {
     @Bean
     @ConditionalOnProperty(prefix = "ji.workspace", name = "path")
     @ConditionalOnMissingBean
-    Workspace jiWorkspace(JiProperties properties) {
+    Workspace jiWorkspace(
+            JiProperties properties,
+            ObjectProvider<CommandRunner> commandRunner,
+            ObjectProvider<SandboxPolicy> sandboxPolicy) {
         JiProperties.WorkspaceProps ws = properties.workspace();
         Workspace.ToolsMode mode = switch (ws.tools()) {
             case ALL -> Workspace.ToolsMode.ALL;
             case READ_ONLY -> Workspace.ToolsMode.READ_ONLY;
             case NONE -> Workspace.ToolsMode.NONE;
         };
-        Workspace workspace = Workspace.of(Path.of(ws.path()))
+        Path path = Path.of(ws.path());
+        Workspace workspace = Workspace.of(path)
                 .withTools(mode)
                 .withConfine(ws.confine())
                 .withLoadResources(ws.loadResources())
-                .withFsyncSessions(properties.session().fsync())
-                .withInheritFullBashEnv(ws.inheritFullBashEnv())
-                .withBashEnvAllowlist(ws.bashEnvAllowlist());
+                .withFsyncSessions(properties.session().fsync());
+        SandboxPolicy policy = sandboxPolicy.getIfAvailable();
+        if (policy == null) {
+            policy = SandboxPolicy.host(path).withEnvironment(ws.inheritFullBashEnv(), ws.bashEnvAllowlist());
+        }
+        workspace = workspace.withSandboxPolicy(policy);
+        CommandRunner runner = commandRunner.getIfAvailable();
+        if (runner != null) workspace = workspace.withCommandRunner(runner);
         String sessDir = properties.session().dir();
         if (sessDir != null && !sessDir.isBlank()) {
             workspace = workspace.withSessionsDirectory(Path.of(sessDir));

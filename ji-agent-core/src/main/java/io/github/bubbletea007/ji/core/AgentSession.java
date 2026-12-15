@@ -57,7 +57,6 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     /** Read-only classification of a recoverable session state. */
     public enum PendingPhase {
         SUSPENDED,
-        CLAIMED,
         INTERRUPTED
     }
 
@@ -132,34 +131,11 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
 
         /**
-         * Persists a handoff control-plane marker so {@code maxHandoffs} survives a crash.
-         * Implementations returning {@code true} from {@link #supportsCheckpoint()} must override
-         * this method; the default is fail-closed for them.
-         */
-        default void recordHandoff(String targetAgentKey, String toolName, String reason, int count) {
-            if (supportsCheckpoint()) {
-                throw new UnsupportedOperationException("History supporting checkpoints must implement recordHandoff");
-            }
-        }
-
-        /**
-         * Persists a tool-level termination marker so a resumed run does not re-enter the model loop.
-         * Implementations returning {@code true} from {@link #supportsCheckpoint()} must override
-         * this method; the default is fail-closed for them.
-         */
-        default void recordTermination(String toolCallId) {
-            if (supportsCheckpoint()) {
-                throw new UnsupportedOperationException(
-                        "History supporting checkpoints must implement recordTermination");
-            }
-        }
-
-        /**
-         * Single-lock read of the leaf, the latest durable checkpoint, the projected messages after
-         * it, and the tree-derived handoff/termination facts. The default is a checkpoint-less view.
+         * Single-lock read of the raw-branch recovery facts. Defaults to a checkpoint-less view
+         * derived from the message snapshot for in-memory and custom histories.
          */
         default SessionCheckpoint.View checkpointView() {
-            return new SessionCheckpoint.View(null, null, snapshot(), 0, false, false, null);
+            return SessionCheckpoint.View.fromMessages(snapshot());
         }
 
         /**
@@ -170,31 +146,19 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
          * @throws UnsupportedOperationException when checkpointing is not supported
          */
         default Optional<String> appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
-            return appendCheckpoint(expectedLeafId, checkpoint, List.of(), null);
+            return appendCheckpoint(expectedLeafId, checkpoint, List.of());
         }
 
         /**
-         * Atomically appends a checkpoint and externally completed tool results in one conditional
-         * batch. Conditional-capable histories should override the state-aware overload.
-         */
-        default Optional<String> appendCheckpoint(
-                String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
-            return appendCheckpoint(expectedLeafId, checkpoint, toolResults, null);
-        }
-
-        /**
-         * Atomically appends an optional state snapshot, the checkpoint, and externally completed
-         * tool results in one conditional batch.
+         * Atomically appends tool results followed by a checkpoint in one conditional batch. The
+         * results precede the checkpoint so a completed seal is always the last persisted entry.
          *
-         * @return the id of the last appended entry when written, or {@link Optional#empty()} when
-         *     the expected leaf is stale
+         * @return the id of the checkpoint entry when written, or {@link Optional#empty()} when the
+         *     expected leaf is stale
          * @throws UnsupportedOperationException when checkpointing is not supported
          */
         default Optional<String> appendCheckpoint(
-                String expectedLeafId,
-                SessionCheckpoint checkpoint,
-                List<Message.ToolResult> toolResults,
-                SessionState.Snapshot stateSnapshot) {
+                String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
             throw new UnsupportedOperationException("History does not support checkpoints");
         }
 
@@ -401,15 +365,11 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     public Set<String> activeToolNames() {
-        Set<String> filter = state.get().activeTools();
         Set<String> active = new LinkedHashSet<>();
-        for (AgentTool<?> t : currentAgent.get().tools()) {
-            AgentTool.Exposure exp = t.metadata().exposure();
-            boolean visible = filter != null
-                    ? (filter.contains(t.name()) && exp != AgentTool.Exposure.HIDDEN)
-                    : exp.isModelVisible();
-            if (visible) active.add(t.name());
-        }
+        active.addAll(ToolCatalog.resolve(
+                        currentAgent.get().tools(), List.of(), state.get().activeTools())
+                .modelTools()
+                .keySet());
         return Set.copyOf(active);
     }
 
@@ -558,30 +518,38 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     /**
-     * Returns empty for a cleanly finished session or an intentionally non-checkpointed
-     * continuation after COMPLETED. Such a continuation is not reported as pending and may be
-     * continued with {@code run()/resume()}.
+     * Returns empty for a cleanly finished session. A trailing unsealed user message, unpaired tool
+     * call, claimed checkpoint, or unsealed paired tool result is reported as recoverable.
      */
     public Optional<PendingExecution> pendingExecution() {
         ensureOpen();
         SessionCheckpoint.View view = history.checkpointView();
-        List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
+        RunRecovery.State state = RunRecovery.state(view);
+        if (state == RunRecovery.State.IDLE) return Optional.empty();
         SessionCheckpoint checkpoint = view.checkpoint();
-        boolean dirtyCompleted = checkpoint != null
-                && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED
-                && (!unpaired.isEmpty() || view.terminatedAfterAssistant() || view.handoffPending());
-        if (checkpoint != null) {
-            if (checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
-                if (!dirtyCompleted) return Optional.empty();
-            } else {
-                PendingPhase phase = checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED
-                        ? PendingPhase.SUSPENDED
-                        : PendingPhase.CLAIMED;
-                return Optional.of(pending(phase, checkpoint, view, unpaired));
-            }
+        if (state == RunRecovery.State.SUSPENDED) {
+            SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
+            return Optional.of(new PendingExecution(
+                    PendingPhase.SUSPENDED,
+                    checkpoint.logicalRunId(),
+                    view.leafId(),
+                    recovered.turn(),
+                    recovered.handoffs(),
+                    recovered.runUsageByKey(),
+                    pendingToolCalls(view.unpairedToolCalls()),
+                    checkpoint.approvalDecisions()));
         }
-        if (checkpoint == null && unpaired.isEmpty() && !view.terminatedAfterAssistant() && !view.handoffPending()) {
-            return Optional.empty();
+        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.CLAIMED) {
+            SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
+            return Optional.of(new PendingExecution(
+                    PendingPhase.INTERRUPTED,
+                    checkpoint.logicalRunId(),
+                    view.leafId(),
+                    recovered.turn(),
+                    recovered.handoffs(),
+                    recovered.runUsageByKey(),
+                    pendingToolCalls(view.unpairedToolCalls()),
+                    checkpoint.approvalDecisions()));
         }
         return Optional.of(new PendingExecution(
                 PendingPhase.INTERRUPTED,
@@ -590,21 +558,18 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 view.recoveredTurn(),
                 view.recoveredHandoffs(),
                 view.recoveredUsage(),
-                pendingToolCalls(unpaired),
+                pendingToolCalls(view.unpairedToolCalls()),
                 Map.of()));
     }
 
     /**
      * Claims a {@link SessionCheckpoint.Phase#SUSPENDED} checkpoint and atomically appends the
-     * caller's decisions, externally completed tool results, and any skipped result required by a
-     * terminating decision. When the suspended batch was already terminated before the checkpoint
-     * (including a checkpoint that hides an earlier {@code ji.terminate}), the batch is closed
-     * directly with a {@code COMPLETED} checkpoint and a terminal stream instead of claiming it.
-     * A pending handoff cannot coexist with a suspended checkpoint under the run state machine, so
-     * this path never needs to persist a resolved handoff state. Results for calls outside the
-     * current unpaired set are ignored; a result and a {@link Approval.Decision.Denied} for the same
-     * call are rejected as conflicting input. The returned continuation stream's leaf check is a
-     * local stale-stream guard, not a cross-host execution lease.
+     * caller's decisions and externally completed tool results before the claim. A terminating denial
+     * closes the batch with a {@code COMPLETED} checkpoint and terminal stream instead of claiming
+     * it. Results for calls outside the current unpaired set are ignored; a result and a
+     * {@link Approval.Decision.Denied} for the same call are rejected as conflicting input. The
+     * returned continuation stream's leaf check is a local stale-stream guard, not a cross-host
+     * execution lease.
      */
     public AgentStream submitActions(ResumeInput input) {
         Objects.requireNonNull(input, "input");
@@ -612,21 +577,13 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         ensureIdle();
         ensureCheckpointSupport();
         SessionCheckpoint.View view = history.checkpointView();
-        SessionCheckpoint checkpoint = view.checkpoint();
-        if (checkpoint == null || checkpoint.phase() != SessionCheckpoint.Phase.SUSPENDED) {
+        if (RunRecovery.state(view) != RunRecovery.State.SUSPENDED) {
             throw new JiException(JiException.Code.SESSION, "No suspended checkpoint to submit actions for");
         }
+        SessionCheckpoint checkpoint = view.checkpoint();
         Map<String, Approval.Decision> merged = new LinkedHashMap<>(checkpoint.approvalDecisions());
         merged.putAll(input.decisions());
-        List<Content.ToolCall> unpairedBefore = unpairedToolCalls(history.snapshot());
-
-        if (view.terminatedAfterAssistant()) {
-            SessionCheckpoint completed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view)
-                    .withDecisions(merged);
-            List<Message.ToolResult> skipped = skippedResults(unpairedBefore, "Skipped after terminating tool result.");
-            appendCheckpoint(view.leafId(), completed, skipped, null, "Checkpoint completion rejected: stale leaf");
-            return terminalStream(completed);
-        }
+        List<Content.ToolCall> unpairedBefore = view.unpairedToolCalls();
 
         Set<String> pendingIds = new HashSet<>();
         for (Content.ToolCall call : unpairedBefore) pendingIds.add(call.id());
@@ -652,57 +609,51 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             allResults.addAll(denialSkippedResults(remainingUnpaired, merged));
             SessionCheckpoint completed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view)
                     .withDecisions(merged);
-            appendCheckpoint(view.leafId(), completed, allResults, null, "Checkpoint completion rejected: stale leaf");
+            appendCheckpoint(view.leafId(), completed, allResults, "Checkpoint completion rejected: stale leaf");
             return terminalStream(completed);
         }
 
         SessionCheckpoint claimed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view)
                 .withDecisions(merged);
         String claimedLeafId =
-                appendCheckpoint(view.leafId(), claimed, newResults, null, "Checkpoint claim rejected: stale leaf");
+                appendCheckpoint(view.leafId(), claimed, newResults, "Checkpoint claim rejected: stale leaf");
         return continuationStream(claimed, claimedLeafId);
     }
 
     /**
-     * Reconciles a {@link SessionCheckpoint.Phase#CLAIMED} checkpoint or an interrupted tree.
-     * Never accepts a {@code SUSPENDED} checkpoint (use {@link #submitActions(ResumeInput)}).
-     * A {@code COMPLETED} checkpoint is accepted only when the tree has an unpaired tool call,
-     * termination marker, or pending handoff; otherwise it is already finished.
-     * A resolved pending handoff state and skipped terminal results are appended atomically with
-     * the next checkpoint. The returned stream is one-shot and performs only a local leaf check,
-     * not cross-host fencing.
+     * Claims an {@code INTERRUPTED} tree (claimed checkpoint, unpaired tool call, or unsealed trailing
+     * user/tool-result) and returns a one-shot continuation stream. Never accepts a
+     * {@code SUSPENDED} checkpoint (use {@link #submitActions(ResumeInput)}) or an idle/empty
+     * session. The returned stream performs only a local leaf check, not cross-host fencing.
      */
     public AgentStream recover() {
         ensureOpen();
         ensureIdle();
         ensureCheckpointSupport();
         SessionCheckpoint.View view = history.checkpointView();
-        SessionCheckpoint checkpoint = view.checkpoint();
-        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.SUSPENDED) {
+        RunRecovery.State state = RunRecovery.state(view);
+        if (state == RunRecovery.State.SUSPENDED) {
             throw new JiException(JiException.Code.SESSION, "Suspended checkpoint requires submitActions()");
         }
-        List<Content.ToolCall> unpaired = unpairedToolCalls(history.snapshot());
-        boolean dirtyCompleted = checkpoint != null
-                && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED
-                && (!unpaired.isEmpty() || view.terminatedAfterAssistant() || view.handoffPending());
+        if (state == RunRecovery.State.IDLE) {
+            throw new JiException(
+                    JiException.Code.SESSION,
+                    view.hasConversation()
+                            ? "Session is already idle; no recovery needed"
+                            : "Session has no persisted conversation to recover");
+        }
+        SessionCheckpoint checkpoint = view.checkpoint();
         if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
-            if (!dirtyCompleted) throw new JiException(JiException.Code.SESSION, "Checkpoint already completed");
             checkpoint = null;
         }
+        List<Content.ToolCall> unpaired = view.unpairedToolCalls();
         Map<String, Approval.Decision> decisions = checkpoint == null ? Map.of() : checkpoint.approvalDecisions();
-        SessionState.Snapshot pendingState = view.handoffPending() && view.pendingHandoffTarget() != null
-                ? state.get().snapshot()
-                : null;
 
-        if (view.terminatedAfterAssistant()) {
-            return completeTerminal(
-                    checkpoint, pendingState, skippedResults(unpaired, "Skipped after terminating tool result."));
-        }
         if (hasTerminatingDenial(unpaired, decisions)) {
-            return completeTerminal(checkpoint, pendingState, denialSkippedResults(unpaired, decisions));
+            return completeTerminal(checkpoint, view, denialSkippedResults(unpaired, decisions));
         }
-        if (unpaired.isEmpty() && lastMessageIsFinalAssistant(history.snapshot())) {
-            return completeTerminal(checkpoint, pendingState, List.of());
+        if (unpaired.isEmpty() && view.tailKind() == SessionCheckpoint.View.TailKind.ASSISTANT) {
+            return completeTerminal(checkpoint, view, List.of());
         }
         SessionCheckpoint active = checkpoint == null
                 ? new SessionCheckpoint(
@@ -714,19 +665,15 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                         Map.of(),
                         Map.of())
                 : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view);
-        String claimedLeafId = appendCheckpoint(
-                view.leafId(), active, List.of(), pendingState, "Checkpoint claim rejected: stale leaf");
+        String claimedLeafId =
+                appendCheckpoint(view.leafId(), active, List.of(), "Checkpoint claim rejected: stale leaf");
         return continuationStream(active, claimedLeafId);
     }
 
     private String appendCheckpoint(
-            String leafId,
-            SessionCheckpoint checkpoint,
-            List<Message.ToolResult> results,
-            SessionState.Snapshot stateSnapshot,
-            String staleMessage) {
+            String leafId, SessionCheckpoint checkpoint, List<Message.ToolResult> results, String staleMessage) {
         try {
-            return history.appendCheckpoint(leafId, checkpoint, results, stateSnapshot)
+            return history.appendCheckpoint(leafId, checkpoint, results)
                     .orElseThrow(() -> new JiException(JiException.Code.SESSION, staleMessage));
         } catch (UnsupportedOperationException e) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
@@ -761,46 +708,18 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
     }
 
-    /**
-     * Rejects a normal {@code run()/stream()/resume()} when the session still has a pending
-     * checkpoint, unpaired tool calls, a termination marker, or an uncommitted handoff. Recovery
-     * must go through {@link #submitActions(ResumeInput)} or {@link #recover()}.
-     */
-    private void rejectPendingState() {
-        SessionCheckpoint.View view = history.checkpointView();
-        SessionCheckpoint checkpoint = view.checkpoint();
-        if (checkpoint != null && checkpoint.phase() != SessionCheckpoint.Phase.COMPLETED) {
-            throw new JiException(
-                    JiException.Code.SESSION, "Session has a pending checkpoint; use submitActions() or recover()");
+    private static JiException pendingStateError(RunRecovery.State state) {
+        if (state == RunRecovery.State.SUSPENDED) {
+            return new JiException(JiException.Code.SESSION, "Session has a pending checkpoint; use submitActions()");
         }
-        if (!unpairedToolCalls(history.snapshot()).isEmpty()) {
-            throw new JiException(JiException.Code.SESSION, "Session has unpaired tool calls; use recover()");
-        }
-        if (view.terminatedAfterAssistant()) {
-            throw new JiException(JiException.Code.SESSION, "Session has a pending termination; call recover()");
-        }
-        if (view.handoffPending()) {
-            throw new JiException(
-                    JiException.Code.SESSION,
-                    "Session has a pending handoff; reopen via SessionManager or call recover()");
-        }
+        return new JiException(JiException.Code.SESSION, "Session has pending work; use recover()");
     }
 
-    private static PendingExecution pending(
-            PendingPhase phase,
-            SessionCheckpoint checkpoint,
-            SessionCheckpoint.View view,
-            List<Content.ToolCall> unpaired) {
-        SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
-        return new PendingExecution(
-                phase,
-                checkpoint.logicalRunId(),
-                view.leafId(),
-                recovered.turn(),
-                recovered.handoffs(),
-                recovered.runUsageByKey(),
-                pendingToolCalls(unpaired),
-                checkpoint.approvalDecisions());
+    private static RuntimeException resumeRejected(SessionCheckpoint.View view) {
+        RunRecovery.State state = RunRecovery.state(view);
+        if (!view.hasConversation()) return new IllegalStateException("No messages to continue from");
+        if (state != RunRecovery.State.IDLE) return pendingStateError(state);
+        return new IllegalStateException("No messages to continue from");
     }
 
     private static SessionCheckpoint withRecoveredProgress(
@@ -819,30 +738,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     static List<Content.ToolCall> unpairedToolCalls(List<Message> messages) {
-        int lastAssistant = -1;
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            if (messages.get(i) instanceof Message.Assistant) {
-                lastAssistant = i;
-                break;
-            }
-        }
-        if (lastAssistant < 0) return List.of();
-        Message.Assistant assistant = (Message.Assistant) messages.get(lastAssistant);
-        Set<String> results = new HashSet<>();
-        for (int i = lastAssistant + 1; i < messages.size(); i++) {
-            if (messages.get(i) instanceof Message.ToolResult result) results.add(result.toolCallId());
-        }
-        List<Content.ToolCall> pending = new ArrayList<>();
-        for (Content.ToolCall call : assistant.toolCalls()) {
-            if (!results.contains(call.id())) pending.add(call);
-        }
-        return List.copyOf(pending);
-    }
-
-    private static boolean lastMessageIsFinalAssistant(List<Message> messages) {
-        if (messages.isEmpty()) return false;
-        return messages.getLast() instanceof Message.Assistant assistant
-                && assistant.toolCalls().isEmpty();
+        return SessionCheckpoint.View.unpairedToolCalls(messages);
     }
 
     private static boolean hasTerminatingDenial(
@@ -856,26 +752,18 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     private AgentStream completeTerminal(
-            SessionCheckpoint checkpoint,
-            SessionState.Snapshot pendingState,
-            List<Message.ToolResult> terminalResults) {
-        SessionCheckpoint.View current = history.checkpointView();
+            SessionCheckpoint checkpoint, SessionCheckpoint.View view, List<Message.ToolResult> terminalResults) {
         SessionCheckpoint completed = checkpoint == null
                 ? new SessionCheckpoint(
                         UUID.randomUUID().toString(),
                         SessionCheckpoint.Phase.COMPLETED,
-                        current.recoveredTurn(),
-                        current.recoveredHandoffs(),
-                        current.recoveredUsage(),
+                        view.recoveredTurn(),
+                        view.recoveredHandoffs(),
+                        view.recoveredUsage(),
                         Map.of(),
                         Map.of())
-                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, current);
-        appendCheckpoint(
-                current.leafId(),
-                completed,
-                terminalResults,
-                pendingState,
-                "Checkpoint completion rejected: stale leaf");
+                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view);
+        appendCheckpoint(view.leafId(), completed, terminalResults, "Checkpoint completion rejected: stale leaf");
         return terminalStream(completed);
     }
 
@@ -944,9 +832,6 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
         ensureOpen();
-        if (config.resumeFrom() == null) {
-            rejectPendingState();
-        }
         Run run = new Run(this, config);
         if (!lifecycle.compareAndSet(IDLE, run)) {
             run.finish();
@@ -957,23 +842,32 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         try {
             List<Message> effectiveInput = input;
             boolean skipSteering = skipInitialSteeringPoll;
-            if (effectiveInput == null) {
-                List<Message> current = history.snapshot();
-                if (current.isEmpty() || current.stream().allMatch(Message.System.class::isInstance)) {
-                    throw new IllegalStateException("No messages to continue from");
-                }
-                effectiveInput = List.of();
-                if (current.getLast() instanceof Message.Assistant) {
-                    List<Message> queuedSteering = steering.drain();
-                    if (!queuedSteering.isEmpty()) {
-                        effectiveInput = queuedSteering;
-                        skipSteering = true;
-                    } else {
-                        List<Message> queuedFollowUp = followUp.drain();
-                        if (!queuedFollowUp.isEmpty()) {
-                            effectiveInput = queuedFollowUp;
-                        } else {
-                            throw new IllegalStateException("Cannot continue from message role: assistant");
+            if (config.resumeFrom() == null) {
+                SessionCheckpoint.View view = history.checkpointView();
+                if (input != null) {
+                    RunRecovery.State state = RunRecovery.state(view);
+                    if (state != RunRecovery.State.IDLE) throw pendingStateError(state);
+                } else {
+                    switch (RunRecovery.resumeMode(view)) {
+                        case REJECT -> throw resumeRejected(view);
+                        case DIRECT -> effectiveInput = List.of();
+                        case DRAIN_QUEUED -> {
+                            List<Message> queuedSteering = steering.drain();
+                            if (!queuedSteering.isEmpty()) {
+                                effectiveInput = queuedSteering;
+                                skipSteering = true;
+                            } else {
+                                List<Message> queuedFollowUp = followUp.drain();
+                                if (!queuedFollowUp.isEmpty()) {
+                                    effectiveInput = queuedFollowUp;
+                                } else if (!view.hasConversation()) {
+                                    throw new IllegalStateException("No messages to continue from");
+                                } else if (view.tailKind() == SessionCheckpoint.View.TailKind.ASSISTANT) {
+                                    throw new IllegalStateException("Cannot continue from message role: assistant");
+                                } else {
+                                    throw new IllegalStateException("No queued messages to continue from");
+                                }
+                            }
                         }
                     }
                 }

@@ -610,7 +610,7 @@ Workspace ws = Workspace.allTools(Path.of("./repo"))
 
 `StandardTools` 工具清单：
 * **只读工具（`READ_ONLY`，默认）**：路径受限的 `read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
-* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及由配置的 `CommandRunner` 驱动的 `bash`（默认 `/bin/sh -c`，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，可通过 `Workspace.withBashEnvAllowlist(...)` 放行具体变量，仅通过 `withInheritFullBashEnv(true)` 恢复全量继承；**默认 host runner 不是 OS 级沙箱**，不可信场景请配合 `Approval` 或隔离的 `CommandRunner` + `SandboxPolicy` 使用）。
+* **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及由配置的 `CommandRunner` 驱动的 `bash`（默认 `/bin/sh -c`，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，仅通过给 `Workspace` 配置 `SandboxPolicy.withEnvironment(inherit, allowlist)` 放行或恢复全量继承；**默认 host runner 不是 OS 级沙箱**，不可信场景请配合 `Approval` 或隔离的 `CommandRunner` + `SandboxPolicy` 使用）。
 
 ### 8.2 MCP 协议桥接（`McpPlugin`）
 

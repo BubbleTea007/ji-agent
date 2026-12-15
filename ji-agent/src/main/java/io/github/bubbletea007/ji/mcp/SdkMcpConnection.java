@@ -173,12 +173,6 @@ final class SdkMcpConnection {
         void run() throws Exception;
     }
 
-    private enum CallState {
-        RUNNING,
-        CANCELLED,
-        COMPLETED
-    }
-
     private static final class Adapter implements McpConnection {
         private final String serverName;
         private final Function<String, Page> pageFetcher;
@@ -222,54 +216,26 @@ final class SdkMcpConnection {
                         serverName, toolName, () -> caller.call(toolName, arguments == null ? Map.of() : arguments));
             }
             signal.throwIfCancelled();
-
-            Thread callerThread = Thread.currentThread();
-            Object lock = new Object();
-            CallState[] state = {CallState.RUNNING};
-            CancellationToken.Subscription subscription = null;
-            CallResult result = null;
-            RuntimeException failure = null;
-            boolean cancelledByUs = false;
-
             try {
-                subscription = signal.onCancel(() -> {
-                    synchronized (lock) {
-                        if (state[0] == CallState.RUNNING) {
-                            state[0] = CallState.CANCELLED;
-                            callerThread.interrupt();
-                        }
+                return signal.runInterruptibly(() -> caller.call(toolName, arguments == null ? Map.of() : arguments));
+            } catch (JiException je) {
+                if (signal.isCancelled() && je.code() == JiException.Code.ABORTED) {
+                    Throwable cause = je.getCause() != null ? je.getCause() : je;
+                    if (cause instanceof JiException nested && nested.code() == JiException.Code.ABORTED) {
+                        throw nested;
                     }
-                });
-                // Re-check after registration: onCancel runs immediately for an already-cancelled token.
-                if (!signal.isCancelled()) {
-                    result = caller.call(toolName, arguments == null ? Map.of() : arguments);
+                    throw new JiException(
+                            JiException.Code.ABORTED,
+                            "MCP tool '" + toolName + "' on server '" + serverName + "' was cancelled",
+                            cause);
                 }
+                throw je;
             } catch (RuntimeException error) {
-                failure = error;
-            } finally {
-                synchronized (lock) {
-                    cancelledByUs = state[0] == CallState.CANCELLED;
-                    if (state[0] == CallState.RUNNING) state[0] = CallState.COMPLETED;
-                }
-                if (subscription != null) subscription.close();
-                if (cancelledByUs) Thread.interrupted();
-            }
-
-            if (cancelledByUs || signal.isCancelled()) {
-                if (failure instanceof JiException je && je.code() == JiException.Code.ABORTED) throw je;
-                throw new JiException(
-                        JiException.Code.ABORTED,
-                        "MCP tool '" + toolName + "' on server '" + serverName + "' was cancelled",
-                        failure);
-            }
-            if (failure != null) {
-                if (failure instanceof JiException je) throw je;
                 throw new JiException(
                         JiException.Code.TOOL,
-                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + failure.getMessage(),
-                        failure);
+                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + error.getMessage(),
+                        error);
             }
-            return result;
         }
 
         @Override

@@ -306,7 +306,7 @@ class JiAgentTest {
         env.put("CUSTOM_DB_PASSWORD", "pw");
         env.put("MY_APP_TOKEN", "tok");
         env.put("ALLOWED_TOKEN", "keep-me");
-        StandardTools.WriteToolset.scrubSensitiveEnv(env, java.util.Set.of("ALLOWED_TOKEN"));
+        io.github.bubbletea007.ji.ai.SecretRedactor.scrubEnvironment(env, java.util.Set.of("ALLOWED_TOKEN"));
         assertThat(env).containsEntry("PATH", "/usr/bin").containsEntry("ALLOWED_TOKEN", "keep-me");
         assertThat(env).doesNotContainKeys("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_DB_PASSWORD", "MY_APP_TOKEN");
     }

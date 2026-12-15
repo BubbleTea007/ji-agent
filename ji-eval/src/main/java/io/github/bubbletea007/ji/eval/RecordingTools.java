@@ -29,7 +29,12 @@ public final class RecordingTools implements AgentInterceptor {
             boolean terminating,
             Usage usage) {
         ToolResult toResult() {
-            return new ToolResult(content, isError, terminating, usage, null);
+            return new ToolResult(
+                    content,
+                    isError,
+                    terminating ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None(),
+                    usage,
+                    null);
         }
 
         Map<String, Object> toMap() {
@@ -159,7 +164,7 @@ public final class RecordingTools implements AgentInterceptor {
                 call.arguments(),
                 effective.content(),
                 effective.isError(),
-                effective.terminating(),
+                effective.effect() instanceof ToolResult.Effect.Terminate,
                 effective.usage()));
         return effective;
     }

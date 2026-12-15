@@ -126,6 +126,17 @@ class JiMcpTest {
                 .contains("remaining output truncated")
                 .doesNotContain("B".repeat(50));
         assertThat(res.detailsAs(LogStats.class)).contains(new LogStats(806, "ok"));
+
+        @SuppressWarnings("unchecked")
+        AgentTool<Map<String, Object>> unlimitedDump = (AgentTool<Map<String, Object>>)
+                McpPlugin.of(true, fakeConn).withMaxOutputChars(0).discoverTools().stream()
+                        .filter(t -> "ops__dump".equals(t.name()))
+                        .findFirst()
+                        .orElseThrow();
+        ToolResult unlimited = unlimitedDump.execute(
+                Map.of(),
+                AgentTool.Context.builder("c3", "ops__dump").sessionId("s1").build());
+        assertThat(unlimited.text()).isEqualTo(hugeText + "\n" + "B".repeat(500));
     }
 
     @Test

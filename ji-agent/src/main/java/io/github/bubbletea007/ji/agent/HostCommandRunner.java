@@ -3,16 +3,14 @@ package io.github.bubbletea007.ji.agent;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.HashSet;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.SecretRedactor;
 
 /**
  * Default {@link CommandRunner}: executes {@code /bin/sh -c} (or {@code cmd.exe /c}) as the current
@@ -25,10 +23,6 @@ final class HostCommandRunner implements CommandRunner {
     private static final int MAX_OUTPUT_CHARS = 50_000;
     private static final boolean IS_WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-    private static final Set<String> SENSITIVE_ENV_PREFIXES =
-            Set.of("OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API_", "AWS_", "AZURE_", "GCP_");
-    private static final Set<String> SENSITIVE_ENV_SUBSTRINGS =
-            Set.of("API_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE_KEY", "CREDENTIAL");
 
     private HostCommandRunner() {}
 
@@ -46,7 +40,7 @@ final class HostCommandRunner implements CommandRunner {
                 : new ProcessBuilder("/bin/sh", "-c", command.commandLine());
         builder.directory(command.workingDirectory().toFile()).redirectErrorStream(true);
         if (!policy.inheritEnvironment()) {
-            scrubSensitiveEnv(builder.environment(), policy.environmentAllowlist());
+            SecretRedactor.scrubEnvironment(builder.environment(), policy.environmentAllowlist());
         }
 
         Process process = null;
@@ -117,26 +111,5 @@ final class HostCommandRunner implements CommandRunner {
             // Best effort.
         }
         process.destroyForcibly();
-    }
-
-    static void scrubSensitiveEnv(Map<String, String> env, Set<String> allowlist) {
-        Set<String> allowedUpper = new HashSet<>();
-        if (allowlist != null) {
-            for (String allowed : allowlist) {
-                if (allowed != null) allowedUpper.add(allowed.toUpperCase(Locale.ROOT));
-            }
-        }
-        env.keySet().removeIf(name -> {
-            if (name == null) return false;
-            String upper = name.toUpperCase(Locale.ROOT);
-            if (allowedUpper.contains(upper)) return false;
-            for (String prefix : SENSITIVE_ENV_PREFIXES) {
-                if (upper.startsWith(prefix)) return true;
-            }
-            for (String substring : SENSITIVE_ENV_SUBSTRINGS) {
-                if (upper.contains(substring)) return true;
-            }
-            return false;
-        });
     }
 }

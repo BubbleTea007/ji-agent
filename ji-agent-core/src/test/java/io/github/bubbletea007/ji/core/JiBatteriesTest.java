@@ -43,7 +43,11 @@ class JiBatteriesTest {
                 "Big",
                 Empty.class,
                 (in, ctx) -> new ToolResult(
-                        List.of(Content.text(giant), Content.image("aW1n", "image/png")), false, false, null, null));
+                        List.of(Content.text(giant), Content.image("aW1n", "image/png")),
+                        false,
+                        new ToolResult.Effect.None(),
+                        null,
+                        null));
         Agent truncAgent = Agent.builder(
                         new ScriptedModel().toolCall("c1", "big", Map.of()).text("done"))
                 .tool(bigTool)

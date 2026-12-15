@@ -500,43 +500,17 @@ public final class Interceptors {
             if (call.parentToolCallId() != null) return next.proceed(call);
             CancellationToken cancel = call.cancellation();
             cancel.throwIfCancelled();
-            Object waitLock = new Object();
-            boolean[] waiting = {true};
-            boolean[] interruptedByCancel = {false};
-            Thread waiter = Thread.currentThread();
-            try (CancellationToken.Subscription ignored = cancel.onCancel(() -> {
-                synchronized (waitLock) {
-                    if (waiting[0]) {
-                        interruptedByCancel[0] = true;
-                        waiter.interrupt();
-                    }
-                }
-            })) {
-                permits.acquire();
-            } catch (InterruptedException e) {
-                boolean fromCancel;
-                synchronized (waitLock) {
-                    waiting[0] = false;
-                    fromCancel = interruptedByCancel[0];
-                }
-                if (fromCancel || cancel.isCancelled()) {
-                    throw new JiException(JiException.Code.ABORTED, "Aborted waiting for tool concurrency permit", e);
-                }
-                Thread.currentThread().interrupt();
-                throw new JiException(JiException.Code.ABORTED, "Interrupted waiting for tool concurrency permit", e);
-            } finally {
-                boolean fromCancel;
-                synchronized (waitLock) {
-                    waiting[0] = false;
-                    fromCancel = interruptedByCancel[0];
-                }
-                if (fromCancel) Thread.interrupted();
-            }
+            boolean[] acquired = {false};
             try {
+                cancel.runInterruptibly(() -> {
+                    permits.acquire();
+                    acquired[0] = true;
+                    return null;
+                });
                 cancel.throwIfCancelled();
                 return next.proceed(call);
             } finally {
-                permits.release();
+                if (acquired[0]) permits.release();
             }
         });
     }
@@ -564,7 +538,7 @@ public final class Interceptors {
             }
         }
         return changed
-                ? new ToolResult(rewritten, result.isError(), result.terminating(), result.usage(), result.details())
+                ? new ToolResult(rewritten, result.isError(), result.effect(), result.usage(), result.details())
                 : result;
     }
 

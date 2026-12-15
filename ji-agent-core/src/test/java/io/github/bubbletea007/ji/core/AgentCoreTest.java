@@ -549,7 +549,7 @@ class AgentCoreTest {
         FauxChatModel loopModel = new FauxChatModel()
                 .onRequest((c, o) -> new FauxChatModel()
                         .enqueueToolCall("c", "noop", Map.of())
-                        .complete(c, o));
+                        .complete(c, o, io.github.bubbletea007.ji.ai.CancellationToken.none()));
         Agent capped = Agent.builder(loopModel)
                 .tool(AgentTool.of("noop", "Noop", Empty.class, (in, ctx) -> ToolResult.text("ok")))
                 .maxTurns(2)
@@ -717,11 +717,11 @@ class AgentCoreTest {
         FauxChatModel pingA = new FauxChatModel()
                 .onRequest((c, o) -> new FauxChatModel()
                         .enqueueToolCall("a", "to_b", Map.of())
-                        .complete(c, o));
+                        .complete(c, o, io.github.bubbletea007.ji.ai.CancellationToken.none()));
         FauxChatModel pingB = new FauxChatModel()
                 .onRequest((c, o) -> new FauxChatModel()
                         .enqueueToolCall("b", "to_a", Map.of())
-                        .complete(c, o));
+                        .complete(c, o, io.github.bubbletea007.ji.ai.CancellationToken.none()));
         AtomicReference<Agent> aRef = new AtomicReference<>();
         Agent agentB =
                 Agent.builder(pingB).tool(Handoff.to("to_a", "To A", aRef::get)).build();
@@ -887,7 +887,7 @@ class AgentCoreTest {
             assertThat(session.hasQueuedMessages()).isFalse();
 
             // Session remains cleanly reusable after an aborted run with queued messages.
-            AgentResponse next = session.run("fresh turn");
+            AgentResponse next = session.resume();
             assertThat(next.text()).isEqualTo("Recovered cleanly");
         }
     }
