@@ -8,6 +8,7 @@ import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.util.unit.DataSize;
 
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Models;
@@ -15,17 +16,17 @@ import io.github.bubbletea007.ji.ai.SecretRedactor;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
-import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Handoff;
+import io.github.bubbletea007.ji.middleware.Compactor;
 
 /**
- * Immutable Java 21 {@code record} configuration properties for {@code ji-agent}.
+ * Immutable Java 21 record configuration properties for ji-agent.
  *
- * @param models Named {@code ChatModel} definitions bound under {@code ji.models.<name>.*}.
- * @param agent Global singleton {@code Agent} runtime defaults and guardrails.
- * @param session Persistent session directory, working-directory, and compaction settings.
- * @param workspace Optional {@code Workspace} plugin configuration (active when {@code ji-agent} is on the classpath).
- * @param mcp Optional declarative MCP client servers (active when {@code ji-agent} and MCP SDK are on the classpath).
+ * @param models Named ChatModel definitions bound under ji.models.&lt;name&gt;.*.
+ * @param agent Global Agent runtime defaults and guardrails.
+ * @param session Persistent session directory, working-directory, capacity, and compaction settings.
+ * @param workspace Optional Workspace plugin configuration (active when ji-agent is on the classpath).
+ * @param mcp Optional declarative MCP client servers (active when ji-mcp is on the classpath).
  */
 @ConfigurationProperties(prefix = "ji")
 public record JiProperties(
@@ -58,45 +59,67 @@ public record JiProperties(
         STATELESS
     }
 
-    /** Source of the executor used by {@code Agent} for async runs and parallel tool batches. */
+    /** Source of the executor used by Agent for async runs and parallel tool batches. */
     public enum ExecutorMode {
-        /** Use Boot's applicationTaskExecutor only when virtual threads are enabled; otherwise core virtual threads. */
+        /** Use Boot's applicationTaskExecutor only when virtual threads are active; otherwise core virtual threads. */
         AUTO,
-        /** Require an unambiguous Spring Executor bean (applicationTaskExecutor, or unique/@Primary). */
+        /** Require an unambiguous Spring Executor bean (unique/@Primary or applicationTaskExecutor). */
         SPRING,
         /** Always use the core virtual-thread executor. */
         VIRTUAL
     }
 
     public JiProperties {
-        models = models == null ? Map.of() : Map.copyOf(models);
-        agent = agent == null ? AgentProps.defaults() : agent;
-        session = session == null ? SessionProps.defaults() : session;
-        workspace = workspace == null ? WorkspaceProps.defaults() : workspace;
-        mcp = mcp == null ? McpProps.defaults() : mcp;
+        models = copyOrdered(models);
+        agent = agent == null
+                ? new AgentProps(
+                        null,
+                        "",
+                        null,
+                        ToolExecutionMode.PARALLEL,
+                        ExecutorMode.AUTO,
+                        Agent.DEFAULT_MAX_TURNS,
+                        Handoff.DEFAULT_MAX_HANDOFFS,
+                        null,
+                        0,
+                        null,
+                        null,
+                        true)
+                : agent;
+        session = session == null ? new SessionProps(null, null, false, 0, null) : session;
+        workspace = workspace == null
+                ? new WorkspaceProps(null, WorkspaceToolsMode.NONE, true, true, List.of(), false)
+                : workspace;
+        mcp = mcp == null ? new McpProps(Map.of(), null, 20_000, false) : mcp;
+    }
+
+    private static <V> Map<String, V> copyOrdered(Map<String, V> source) {
+        return (source == null || source.isEmpty())
+                ? Map.of()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(source));
     }
 
     /**
-     * Configuration for a single named {@code ChatModel} bean.
+     * Configuration for a single named ChatModel bean.
      *
-     * @param type Wire protocol family ({@code OPENAI}, {@code ANTHROPIC}, or {@code GEMINI}).
-     * @param provider Logical provider identifier used in {@code ModelRegistry} keys (e.g. {@code deepseek}).
-     * @param apiKey Explicit API key; falls back to provider env var only for official OpenAI/Anthropic/Gemini hosts.
+     * @param type Wire protocol family (OPENAI, ANTHROPIC, or GEMINI).
+     * @param provider Logical provider identifier used in ModelRegistry keys (e.g. deepseek).
+     * @param apiKey Explicit API key; falls back to provider env var only for official hosts.
      * @param baseUrl Custom endpoint base URL for proxies or OpenAI-compatible vendors.
      * @param model Provider model identifier (required).
-     * @param apiMode Optional OpenAI wire API mode ({@code RESPONSES} default on official OpenAI host; {@code CHAT_COMPLETIONS} default on custom/compatible hosts).
+     * @param apiMode Optional OpenAI wire API mode (RESPONSES default on official OpenAI; CHAT_COMPLETIONS on custom hosts).
      * @param reasoning Whether the model supports reasoning/thinking blocks.
      * @param defaultMaxTokens Fallback max output tokens when not set per request.
      * @param contextWindow Model context window size in tokens.
      * @param headers Optional static HTTP headers sent with every provider request.
-     * @param extraBody Optional model-level top-level JSON request fields merged before per-request {@code ChatOptions.extraBody}.
-     * @param ttfbTimeout Optional response-header (TTFB) timeout (default 60s; {@code 0s} disables).
-     * @param idleTimeout Optional SSE stream idle read timeout (default 120s; {@code 0s} disables).
+     * @param extraBody Optional model-level top-level JSON request fields merged before per-request ChatOptions.extraBody.
+     * @param ttfbTimeout Optional response-header (TTFB) timeout (default 60s; 0s disables).
+     * @param idleTimeout Optional SSE stream idle read timeout (default 120s; 0s disables).
      * @param totalTimeout Optional end-to-end request timeout (disabled by default).
-     * @param maxSseFrameBytes Optional maximum SSE line/frame buffer size in bytes (default 4 MiB).
-     * @param httpProxy Optional HTTP proxy URL (e.g. {@code http://proxy:8080}).
-     * @param maxRetries Maximum stream-safe retry attempts ({@code 0} disables retries).
-     * @param primary Marks this {@code ChatModel} bean as {@code @Primary}.
+     * @param maxSseFrameBytes Optional maximum SSE line/frame buffer size (e.g. 4MB or 4194304; minimum 1KB).
+     * @param httpProxy Optional HTTP proxy URL (e.g. http://proxy:8080).
+     * @param maxRetries Maximum stream-safe retry attempts (0 disables retries).
+     * @param primary Marks this ChatModel bean as Primary.
      */
     public record ModelProps(
             @DefaultValue("OPENAI") ModelType type,
@@ -113,17 +136,24 @@ public record JiProperties(
             Duration ttfbTimeout,
             Duration idleTimeout,
             Duration totalTimeout,
-            Integer maxSseFrameBytes,
+            DataSize maxSseFrameBytes,
             String httpProxy,
             @DefaultValue("0") int maxRetries,
             @DefaultValue("false") boolean primary) {
         public ModelProps {
             type = type == null ? ModelType.OPENAI : type;
-            headers = headers == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            headers = copyOrdered(headers);
             extraBody = JsonCodec.deepCopyMap(extraBody);
-            if (maxRetries < 0) throw new IllegalArgumentException("ji.models.*.max-retries must be >= 0");
-            if (maxSseFrameBytes != null && maxSseFrameBytes < 1024) {
-                throw new IllegalArgumentException("ji.models.*.max-sse-frame-bytes must be >= 1024");
+            if (maxRetries < 0) {
+                throw new JiConfigurationException(
+                        "ji.models.*.max-retries must be >= 0 (was " + maxRetries + ").",
+                        "Set ji.models.<name>.max-retries to 0 or a positive integer.");
+            }
+            if (maxSseFrameBytes != null
+                    && (maxSseFrameBytes.toBytes() < 1024 || maxSseFrameBytes.toBytes() > Integer.MAX_VALUE)) {
+                throw new JiConfigurationException(
+                        "ji.models.*.max-sse-frame-bytes must be between 1KB and 2GB (was " + maxSseFrameBytes + ").",
+                        "Set ji.models.<name>.max-sse-frame-bytes to at least 1KB (e.g. 4MB).");
             }
         }
 
@@ -131,43 +161,49 @@ public record JiProperties(
         public String toString() {
             return "ModelProps[type=" + type + ", provider=" + provider + ", apiKey="
                     + (apiKey == null || apiKey.isBlank() ? "null" : "***")
-                    + ", baseUrl=" + baseUrl + ", model=" + model + ", apiMode=" + apiMode
+                    + ", baseUrl=" + SecretRedactor.redactUrl(baseUrl) + ", model=" + model + ", apiMode=" + apiMode
                     + ", reasoning=" + reasoning + ", defaultMaxTokens=" + defaultMaxTokens
                     + ", contextWindow=" + contextWindow + ", headers=" + SecretRedactor.redactStringMap(headers)
                     + ", extraBody=" + SecretRedactor.redactObjectMap(extraBody) + ", ttfbTimeout=" + ttfbTimeout
                     + ", idleTimeout=" + idleTimeout + ", totalTimeout=" + totalTimeout
-                    + ", maxSseFrameBytes=" + maxSseFrameBytes + ", httpProxy=" + httpProxy
+                    + ", maxSseFrameBytes=" + maxSseFrameBytes + ", httpProxy=" + SecretRedactor.redactUrl(httpProxy)
                     + ", maxRetries=" + maxRetries + ", primary=" + primary + "]";
         }
     }
 
     /**
-     * Session persistence and compaction overrides.
+     * Session persistence, capacity, and compaction overrides.
      *
-     * @param cwd Working directory recorded in {@code SessionHeader}; defaults to {@code ji.workspace.path}.
-     * @param dir Directory for {@code JsonlSessionStore}; when omitted, defaults to {@code <workspace>/.ji/sessions}.
-     * @param fsync Enables {@code fsync} after each JSONL append for power-loss durability (default {@code false}).
-     * @param compaction Optional automatic context compaction settings ({@link Compactor}).
+     * @param cwd Working directory recorded in SessionHeader; defaults to ji.workspace.path.
+     * @param dir Directory for JsonlSessionStore; when omitted, defaults to workspace/.ji/sessions.
+     * @param fsync Enables fsync after each JSONL append for power-loss durability (default false).
+     * @param maxActiveSessions Maximum number of active in-memory sessions retained by SessionManager (0 = unlimited).
+     * @param compaction Optional automatic context compaction settings.
      */
     public record SessionProps(
             String cwd,
             String dir,
             @DefaultValue("false") boolean fsync,
+            @DefaultValue("0") int maxActiveSessions,
             @DefaultValue CompactionProps compaction) {
         public SessionProps {
-            compaction = compaction == null ? CompactionProps.defaults() : compaction;
-        }
-
-        static SessionProps defaults() {
-            return new SessionProps(null, null, false, CompactionProps.defaults());
+            if (maxActiveSessions < 0) {
+                throw new JiConfigurationException(
+                        "ji.session.max-active-sessions must be >= 0 (was " + maxActiveSessions + ").",
+                        "Set ji.session.max-active-sessions to 0 (unlimited) or a positive integer.");
+            }
+            compaction = compaction == null
+                    ? new CompactionProps(
+                            false, null, Compactor.DEFAULT_RESERVE_TOKENS, Compactor.DEFAULT_KEEP_RECENT_TOKENS, null)
+                    : compaction;
         }
     }
 
     /**
-     * Automatic non-destructive context compaction settings ({@link Compactor}).
+     * Automatic non-destructive context compaction settings.
      *
-     * @param enabled Enables auto-configuration of a {@link Compactor} interceptor bean.
-     * @param model Optional summarizer {@code ChatModel} bean name or {@code provider/modelId}; defaults to the primary model.
+     * @param enabled Enables auto-configuration of a Compactor interceptor bean.
+     * @param model Optional summarizer ChatModel bean name or provider/modelId; defaults to the primary model.
      * @param reserveTokens Tokens reserved below the context window before triggering compaction.
      * @param keepRecentTokens Approximate token budget of recent turns preserved verbatim.
      * @param contextWindow Optional context window override in tokens.
@@ -179,26 +215,26 @@ public record JiProperties(
             @DefaultValue("20000") int keepRecentTokens,
             Integer contextWindow) {
         public CompactionProps {
-            if (reserveTokens < 0)
-                throw new IllegalArgumentException("ji.session.compaction.reserve-tokens must be >= 0");
-            if (keepRecentTokens < 0) {
-                throw new IllegalArgumentException("ji.session.compaction.keep-recent-tokens must be >= 0");
+            if (reserveTokens < 0) {
+                throw new JiConfigurationException(
+                        "ji.session.compaction.reserve-tokens must be >= 0 (was " + reserveTokens + ").",
+                        "Set ji.session.compaction.reserve-tokens to 0 or a positive integer.");
             }
-        }
-
-        static CompactionProps defaults() {
-            return new CompactionProps(
-                    false, null, Compactor.DEFAULT_RESERVE_TOKENS, Compactor.DEFAULT_KEEP_RECENT_TOKENS, null);
+            if (keepRecentTokens < 0) {
+                throw new JiConfigurationException(
+                        "ji.session.compaction.keep-recent-tokens must be >= 0 (was " + keepRecentTokens + ").",
+                        "Set ji.session.compaction.keep-recent-tokens to 0 or a positive integer.");
+            }
         }
     }
 
     /**
-     * Optional declarative MCP client plugin settings ({@code ji.mcp.*}).
+     * Optional declarative MCP client plugin settings (ji.mcp.*).
      *
-     * @param servers Named MCP servers to connect and expose as tools on the auto-configured {@link Agent}.
-     * @param prefixToolNames Whether to prefix tool names with {@code <server>__}; defaults to {@code true} when multiple servers are configured.
-     * @param maxOutputChars Maximum characters retained per MCP tool output (default {@code 20000}).
-     * @param trustAnnotations Explicit opt-in to trust remote MCP annotations for approval and scheduling decisions (default {@code false}).
+     * @param servers Named MCP servers to connect and expose as tools on the auto-configured Agent.
+     * @param prefixToolNames Whether to prefix tool names with server__; defaults to true when multiple servers are configured.
+     * @param maxOutputChars Maximum characters retained per MCP tool output (default 20000).
+     * @param trustAnnotations Explicit opt-in to trust remote MCP annotations for approval and scheduling decisions (default false).
      */
     public record McpProps(
             Map<String, McpServerProps> servers,
@@ -206,26 +242,26 @@ public record JiProperties(
             @DefaultValue("20000") int maxOutputChars,
             @DefaultValue("false") boolean trustAnnotations) {
         public McpProps {
-            servers = servers == null ? Map.of() : Map.copyOf(servers);
-            if (maxOutputChars < 0) throw new IllegalArgumentException("ji.mcp.max-output-chars must be >= 0");
-        }
-
-        static McpProps defaults() {
-            return new McpProps(Map.of(), null, 20_000, false);
+            servers = copyOrdered(servers);
+            if (maxOutputChars < 0) {
+                throw new JiConfigurationException(
+                        "ji.mcp.max-output-chars must be >= 0 (was " + maxOutputChars + ").",
+                        "Set ji.mcp.max-output-chars to 0 (unlimited) or a positive integer.");
+            }
         }
     }
 
     /**
-     * Configuration for a single MCP server under {@code ji.mcp.servers.<name>.*}.
+     * Configuration for a single MCP server under ji.mcp.servers.&lt;name&gt;.*.
      *
-     * @param transport Transport type ({@code STDIO} or {@code HTTP}); auto-inferred from {@code url} vs {@code command} when omitted.
-     * @param command Executable path for {@code STDIO} servers.
-     * @param args Command-line arguments for {@code STDIO} servers.
-     * @param env Environment variables for {@code STDIO} servers.
-     * @param url Endpoint URL for {@code HTTP} servers.
-     * @param headers Static HTTP headers for {@code HTTP} servers.
+     * @param transport Transport type (STDIO or HTTP); auto-inferred from url vs command when omitted.
+     * @param command Executable path for STDIO servers.
+     * @param args Command-line arguments for STDIO servers.
+     * @param env Environment variables for STDIO servers.
+     * @param url Endpoint URL for HTTP servers.
+     * @param headers Static HTTP headers for HTTP servers.
      * @param timeout Request/connect timeout (default 30s).
-     * @param protocol MCP wire protocol ({@code AUTO}, {@code SESSION}, or {@code STATELESS}).
+     * @param protocol MCP wire protocol (AUTO, SESSION, or STATELESS).
      */
     public record McpServerProps(
             McpTransport transport,
@@ -238,29 +274,29 @@ public record JiProperties(
             @DefaultValue("AUTO") McpProtocol protocol) {
         public McpServerProps {
             args = args == null ? List.of() : List.copyOf(args);
-            env = env == null ? Map.of() : Map.copyOf(env);
-            headers = headers == null ? Map.of() : Map.copyOf(headers);
+            env = copyOrdered(env);
+            headers = copyOrdered(headers);
             protocol = protocol == null ? McpProtocol.AUTO : protocol;
         }
 
         @Override
         public String toString() {
             return "McpServerProps[transport=" + transport + ", command=" + command + ", args=" + args
-                    + ", env=" + SecretRedactor.redactStringMap(env) + ", url=" + url + ", headers="
-                    + SecretRedactor.redactStringMap(headers)
+                    + ", env=" + SecretRedactor.redactStringMap(env) + ", url=" + SecretRedactor.redactUrl(url)
+                    + ", headers=" + SecretRedactor.redactStringMap(headers)
                     + ", timeout=" + timeout + ", protocol=" + protocol + "]";
         }
     }
 
     /**
-     * Optional {@code Workspace} plugin settings.
+     * Optional Workspace plugin settings.
      *
-     * @param path Root directory of the workspace; enables auto-configuration of the {@code Workspace} bean.
-     * @param tools Standard tool exposure ({@code NONE}, {@code READ_ONLY}, or {@code ALL}); defaults to {@code NONE}.
-     * @param confine Confines file tools strictly inside {@code path}, blocking traversal and symlink escapes.
-     * @param loadResources Discovers {@code AGENTS.md}/{@code CLAUDE.md} and {@code SKILL.md} inside {@code path}.
-     * @param bashEnvAllowlist Optional sensitive environment variable names explicitly allowed through to {@code bash}.
-     * @param inheritFullBashEnv Opts out of default secret environment scrubbing for {@code bash} (default {@code false}).
+     * @param path Root directory of the workspace; enables auto-configuration of the Workspace bean.
+     * @param tools Standard tool exposure (NONE, READ_ONLY, or ALL); defaults to NONE.
+     * @param confine Confines file tools strictly inside path, blocking traversal and symlink escapes.
+     * @param loadResources Discovers AGENTS.md/CLAUDE.md and SKILL.md inside path.
+     * @param bashEnvAllowlist Optional sensitive environment variable names explicitly allowed through to bash.
+     * @param inheritFullBashEnv Opts out of default secret environment scrubbing for bash (default false).
      */
     public record WorkspaceProps(
             String path,
@@ -273,26 +309,23 @@ public record JiProperties(
             tools = tools == null ? WorkspaceToolsMode.NONE : tools;
             bashEnvAllowlist = bashEnvAllowlist == null ? List.of() : List.copyOf(bashEnvAllowlist);
         }
-
-        static WorkspaceProps defaults() {
-            return new WorkspaceProps(null, WorkspaceToolsMode.NONE, true, true, List.of(), false);
-        }
     }
 
     /**
-     * Singleton {@code Agent} blueprint defaults.
+     * Agent blueprint defaults.
      *
-     * @param model Target {@code ChatModel} bean name or canonical {@code provider/modelId} key.
+     * @param model Target ChatModel bean name or canonical provider/modelId key.
      * @param systemPrompt Base system prompt prepended before workspace resources and tool guidelines.
      * @param thinkingLevel Default reasoning effort level.
      * @param toolExecutionMode Parallel or sequential tool batch execution.
-     * @param maxTurns Maximum turns per run ({@code 0} = unlimited).
-     * @param maxHandoffs Maximum specialist handoff hops per run ({@code 0} = unlimited).
+     * @param executorMode Executor selection policy (AUTO, SPRING, or VIRTUAL).
+     * @param maxTurns Maximum turns per run (0 = unlimited).
+     * @param maxHandoffs Maximum specialist handoff hops per run (0 = unlimited).
      * @param runTimeout Optional wall-clock timeout per run.
-     * @param maxTotalTokens Cumulative token budget per run ({@code 0} = unlimited).
+     * @param maxTotalTokens Cumulative token budget per run (0 = unlimited).
      * @param maxTokens Optional per-turn max output tokens.
      * @param temperature Optional sampling temperature.
-     * @param scanToolBeans Auto-discovers singleton Spring beans declaring {@code @Tool} methods.
+     * @param scanToolBeans Auto-discovers singleton Spring beans declaring Tool methods.
      */
     public record AgentProps(
             String model,
@@ -311,25 +344,21 @@ public record JiProperties(
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             toolExecutionMode = toolExecutionMode == null ? ToolExecutionMode.PARALLEL : toolExecutionMode;
             executorMode = executorMode == null ? ExecutorMode.AUTO : executorMode;
-            if (maxTurns < 0) throw new IllegalArgumentException("ji.agent.max-turns must be >= 0");
-            if (maxHandoffs < 0) throw new IllegalArgumentException("ji.agent.max-handoffs must be >= 0");
-            if (maxTotalTokens < 0) throw new IllegalArgumentException("ji.agent.max-total-tokens must be >= 0");
-        }
-
-        static AgentProps defaults() {
-            return new AgentProps(
-                    null,
-                    "",
-                    null,
-                    ToolExecutionMode.PARALLEL,
-                    ExecutorMode.AUTO,
-                    Agent.DEFAULT_MAX_TURNS,
-                    Handoff.DEFAULT_MAX_HANDOFFS,
-                    null,
-                    0,
-                    null,
-                    null,
-                    true);
+            if (maxTurns < 0) {
+                throw new JiConfigurationException(
+                        "ji.agent.max-turns must be >= 0 (was " + maxTurns + ").",
+                        "Set ji.agent.max-turns to 0 (unlimited) or a positive integer.");
+            }
+            if (maxHandoffs < 0) {
+                throw new JiConfigurationException(
+                        "ji.agent.max-handoffs must be >= 0 (was " + maxHandoffs + ").",
+                        "Set ji.agent.max-handoffs to 0 (unlimited) or a positive integer.");
+            }
+            if (maxTotalTokens < 0) {
+                throw new JiConfigurationException(
+                        "ji.agent.max-total-tokens must be >= 0 (was " + maxTotalTokens + ").",
+                        "Set ji.agent.max-total-tokens to 0 (unlimited) or a positive integer.");
+            }
         }
     }
 }

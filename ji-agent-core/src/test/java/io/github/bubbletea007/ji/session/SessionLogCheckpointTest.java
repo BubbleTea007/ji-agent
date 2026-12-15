@@ -96,7 +96,7 @@ class SessionLogCheckpointTest {
         SessionStore store = SessionStore.inMemory();
         SessionHeader pending = SessionHeader.create("fresh-header", "/workspace", null);
         SessionLog log = new SessionLog(
-                "fresh-header", store, new ReentrantLock(), pending, List.of(), List.of(), null, null, null);
+                "fresh-header", store, new ReentrantLock(), null, pending, List.of(), null, null, null, null);
         SessionCheckpoint checkpoint =
                 new SessionCheckpoint("run-1", SessionCheckpoint.Phase.COMPLETED, 0, 0, Map.of(), Map.of(), Map.of());
 
@@ -149,14 +149,14 @@ class SessionLogCheckpointTest {
     }
 
     @Test
-    void legacyControlCustomEntriesAreIgnoredByRecoveryFacts() {
+    void legacyControlUnknownEntriesAreIgnoredByRecoveryFacts() {
         SessionLog log = log();
         log.append(Message.user("start"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithCall("c1")));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
-                id, parent, ts, "ji.handoff", JsonCodec.obj("count", 2, "target", "specialist")));
-        log.appendEntry((id, parent, ts) ->
-                new SessionEntry.Custom(id, parent, ts, "ji.terminate", JsonCodec.obj("toolCallId", "c1")));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Unknown(
+                "custom", id, parent, ts, JsonCodec.obj("customType", "ji.handoff", "count", 2)));
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Unknown(
+                "custom", id, parent, ts, JsonCodec.obj("customType", "ji.terminate", "toolCallId", "c1")));
 
         SessionCheckpoint.View view = log.checkpointView();
         assertThat(view.recoveredHandoffs()).isZero();
@@ -170,16 +170,7 @@ class SessionLogCheckpointTest {
         log.append(Message.user("start"));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("first", 10)));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Compaction(
-                id,
-                parent,
-                ts,
-                "summary",
-                null,
-                0,
-                usage(2),
-                JsonCodec.obj("provider", "test", "modelId", "m"),
-                null,
-                false));
+                id, parent, ts, "summary", null, 0, usage(2), JsonCodec.obj("provider", "test", "modelId", "m"), null));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("second", 3)));
 
         SessionCheckpoint.View view = log.checkpointView();
@@ -210,16 +201,7 @@ class SessionLogCheckpointTest {
 
         log.appendEntry((id, parent, ts) -> new SessionEntry.Message(id, parent, ts, assistantWithUsage("removed", 4)));
         log.appendEntry((id, parent, ts) -> new SessionEntry.Compaction(
-                id,
-                parent,
-                ts,
-                "summary",
-                null,
-                0,
-                usage(2),
-                JsonCodec.obj("provider", "test", "modelId", "m"),
-                null,
-                false));
+                id, parent, ts, "summary", null, 0, usage(2), JsonCodec.obj("provider", "test", "modelId", "m"), null));
         log.appendEntry(
                 (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, "tool:read", "test", "m", usage(3)));
 
@@ -267,16 +249,16 @@ class SessionLogCheckpointTest {
     }
 
     @Test
-    void branchSummaryUsageIsExcludedFromRecoveredUsage() {
+    void unknownEntriesAreIgnoredByRecoveredUsageAndTotalUsage() {
         SessionLog log = log();
         log.append(Message.user("start"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.BranchSummary(
-                id, parent, ts, null, "branch summary", usage(7), JsonCodec.obj("provider", "test"), false));
+        log.appendEntry(
+                (id, parent, ts) -> new SessionEntry.Unknown("future_note", id, parent, ts, Map.of("tokens", 7)));
 
         SessionCheckpoint.View view = log.checkpointView();
 
         assertThat(view.recoveredUsage()).isEmpty();
-        assertThat(log.totalUsage().totalTokens()).isEqualTo(7);
+        assertThat(log.totalUsage().totalTokens()).isZero();
     }
 
     @Test
@@ -329,8 +311,9 @@ class SessionLogCheckpointTest {
                 SessionStore.inMemory(),
                 new ReentrantLock(),
                 null,
+                null,
                 List.of(),
-                List.of(),
+                null,
                 null,
                 null,
                 null);

@@ -11,7 +11,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
@@ -23,7 +22,7 @@ import io.github.bubbletea007.ji.core.UsageKey;
 
 /**
  * Package-private, zero-reflection, zero-Jackson-annotation JSON codec for {@link SessionHeader}
- * and {@link SessionEntry} using exhaustive Java 21 pattern matching over {@link JsonCodec}.
+ * and {@link SessionEntry}.
  */
 final class SessionCodec {
     private SessionCodec() {}
@@ -37,6 +36,9 @@ final class SessionCodec {
         m.put("timestamp", h.timestamp().toString());
         putNonNull(m, "cwd", h.cwd());
         putNonNull(m, "parentSession", h.parentSession());
+        putNonNull(m, "parentEntryId", h.parentEntryId());
+        putNonNull(m, "title", h.title());
+        putNonEmpty(m, "metadata", h.metadata());
         return JsonCodec.write(m);
     }
 
@@ -48,7 +50,14 @@ final class SessionCodec {
         int version = m.get("version") instanceof Number n ? n.intValue() : SessionHeader.CURRENT_VERSION;
         String id = requireString(m, "id");
         return new SessionHeader(
-                version, id, parseInstant(m.get("timestamp")), str(m.get("cwd")), str(m.get("parentSession")));
+                version,
+                id,
+                parseInstant(m.get("timestamp")),
+                str(m.get("cwd")),
+                str(m.get("parentSession")),
+                str(m.get("parentEntryId")),
+                str(m.get("title")),
+                asMap(m.get("metadata")));
     }
 
     static String writeEntry(SessionEntry entry) {
@@ -58,13 +67,7 @@ final class SessionCodec {
             case SessionEntry.Message ignored -> "message";
             case SessionEntry.Checkpoint ignored -> "checkpoint";
             case SessionEntry.Compaction ignored -> "compaction";
-            case SessionEntry.BranchSummary ignored -> "branch_summary";
-            case SessionEntry.ContextEdit ignored -> "context_edit";
-            case SessionEntry.Custom ignored -> "custom";
-            case SessionEntry.CustomMessage ignored -> "custom_message";
             case SessionEntry.State ignored -> "state";
-            case SessionEntry.Label ignored -> "label";
-            case SessionEntry.Info ignored -> "session_info";
             case SessionEntry.UsageRecord ignored -> "usage";
             case SessionEntry.Unknown u -> u.rawType();
         };
@@ -82,36 +85,8 @@ final class SessionCodec {
                 putNonNull(m, "usage", JsonCodec.encodeUsage(e.usage()));
                 putNonEmpty(m, "details", e.details());
                 putNonNull(m, "state", encodeSnapshot(e.state()));
-                m.put("fromInterceptor", e.fromInterceptor());
-            }
-            case SessionEntry.BranchSummary e -> {
-                putNonNull(m, "fromId", e.fromId());
-                m.put("summary", e.summary());
-                putNonNull(m, "usage", JsonCodec.encodeUsage(e.usage()));
-                putNonEmpty(m, "details", e.details());
-                m.put("fromInterceptor", e.fromInterceptor());
-            }
-            case SessionEntry.ContextEdit e -> {
-                m.put("targetId", e.targetId());
-                // Explicit null tombstone omits the target entry from projected model context.
-                m.put("replacement", JsonCodec.encodeContentList(e.replacement()));
-            }
-            case SessionEntry.Custom e -> {
-                m.put("customType", e.customType());
-                putNonEmpty(m, "data", e.data());
-            }
-            case SessionEntry.CustomMessage e -> {
-                m.put("customType", e.customType());
-                m.put("content", JsonCodec.encodeContentList(e.content()));
-                putNonEmpty(m, "details", e.details());
             }
             case SessionEntry.State e -> m.put("state", encodeSnapshot(e.state()));
-            case SessionEntry.Label e -> {
-                m.put("targetId", e.targetId());
-                // Explicit null tombstone clears any prior label on targetId.
-                m.put("label", e.label());
-            }
-            case SessionEntry.Info e -> putNonNull(m, "name", e.name());
             case SessionEntry.UsageRecord e -> {
                 m.put("source", e.source());
                 putNonNull(m, "provider", e.provider());
@@ -156,37 +131,7 @@ final class SessionCodec {
                             m.get("tokensBefore") instanceof Number n ? n.intValue() : 0,
                             JsonCodec.decodeUsage(m.get("usage")),
                             asMap(m.get("details")),
-                            decodeSnapshot(m.get("state")),
-                            Boolean.TRUE.equals(m.get("fromInterceptor")));
-                case "branch_summary" ->
-                    new SessionEntry.BranchSummary(
-                            id,
-                            parentId,
-                            ts,
-                            str(m.get("fromId")),
-                            str(m.get("summary")),
-                            JsonCodec.decodeUsage(m.get("usage")),
-                            asMap(m.get("details")),
-                            Boolean.TRUE.equals(m.get("fromInterceptor")));
-                case "context_edit" ->
-                    new SessionEntry.ContextEdit(
-                            id,
-                            parentId,
-                            ts,
-                            requireString(m, "targetId"),
-                            JsonCodec.decodeContentList(m.get("replacement")));
-                case "custom" ->
-                    new SessionEntry.Custom(id, parentId, ts, requireString(m, "customType"), asMap(m.get("data")));
-                case "custom_message" -> {
-                    List<Content> blocks = JsonCodec.decodeContentList(m.get("content"));
-                    yield new SessionEntry.CustomMessage(
-                            id,
-                            parentId,
-                            ts,
-                            requireString(m, "customType"),
-                            blocks == null ? List.of() : blocks,
-                            asMap(m.get("details")));
-                }
+                            decodeSnapshot(m.get("state")));
                 case "state" -> {
                     SessionState.Snapshot snap = decodeSnapshot(m.get("state"));
                     if (snap == null) {
@@ -194,9 +139,6 @@ final class SessionCodec {
                     }
                     yield new SessionEntry.State(id, parentId, ts, snap);
                 }
-                case "label" ->
-                    new SessionEntry.Label(id, parentId, ts, requireString(m, "targetId"), str(m.get("label")));
-                case "session_info" -> new SessionEntry.Info(id, parentId, ts, str(m.get("name")));
                 case "usage" -> {
                     var usage = JsonCodec.decodeUsage(m.get("usage"));
                     if (usage == null) {
@@ -263,11 +205,12 @@ final class SessionCodec {
             throw new JiException(JiException.Code.INVALID_JSON, "Missing required object: checkpoint");
         }
         String phase = str(m.get("phase"));
+        if (phase == null || phase.isBlank()) {
+            throw new JiException(JiException.Code.INVALID_JSON, "Missing required checkpoint field: phase");
+        }
         SessionCheckpoint.Phase parsedPhase;
         try {
-            parsedPhase = phase == null
-                    ? SessionCheckpoint.Phase.SUSPENDED
-                    : SessionCheckpoint.Phase.valueOf(phase.toUpperCase(Locale.ROOT));
+            parsedPhase = SessionCheckpoint.Phase.valueOf(phase.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new JiException(JiException.Code.INVALID_JSON, "Unknown checkpoint phase: " + phase, e);
         }

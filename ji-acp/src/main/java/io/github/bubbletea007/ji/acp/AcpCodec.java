@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.AssistantEvent;
@@ -279,24 +280,46 @@ final class AcpCodec {
     }
 
     static String inferToolKind(String toolName, AgentTool.Annotations annotations) {
-        String n = toolName == null ? "" : toolName.toLowerCase(Locale.ROOT);
-        if (n.contains("bash") || n.contains("exec") || n.contains("shell") || n.contains("run") || n.contains("cmd")) {
-            return "execute";
-        }
-        if (n.contains("delete") || n.contains("remove") || n.contains("rm")) return "delete";
-        if (n.contains("move") || n.contains("rename")) return "move";
-        if (n.contains("grep") || n.contains("find") || n.contains("search") || n.contains("glob") || n.equals("ls")) {
-            return "search";
-        }
-        if (n.contains("fetch") || n.contains("http") || n.contains("web") || n.contains("curl")) return "fetch";
-        if (n.contains("edit") || n.contains("write") || n.contains("patch") || n.contains("create")) return "edit";
-        if (n.contains("read") || n.contains("view") || n.contains("cat") || n.contains("get")) return "read";
+        Set<String> tokens = splitNameTokens(toolName);
+        if (containsAny(tokens, "bash", "exec", "execute", "shell", "run", "cmd", "terminal")) return "execute";
+        if (containsAny(tokens, "grep", "find", "search", "glob", "ls", "list")) return "search";
+        if (containsAny(tokens, "fetch", "http", "web", "curl")) return "fetch";
+        if (annotations != null && annotations.readOnly()) return "read";
+        if (containsAny(tokens, "delete", "remove", "rm", "unlink")) return "delete";
+        if (containsAny(tokens, "move", "mv", "rename")) return "move";
+        if (containsAny(tokens, "edit", "write", "patch", "create", "update")) return "edit";
+        if (containsAny(tokens, "read", "view", "cat", "get")) return "read";
         if (annotations != null) {
-            if (annotations.readOnly()) return "read";
             if (annotations.destructive()) return "edit";
             if (annotations.openWorld()) return "fetch";
         }
         return "other";
+    }
+
+    private static java.util.Set<String> splitNameTokens(String name) {
+        if (name == null || name.isBlank()) return java.util.Set.of();
+        String spaced = name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase(Locale.ROOT);
+        String[] parts = spaced.split("[^a-z0-9]+");
+        java.util.Set<String> set = new java.util.HashSet<>();
+        for (String p : parts) if (!p.isEmpty()) set.add(p);
+        return set;
+    }
+
+    private static boolean containsAny(java.util.Set<String> tokens, String... candidates) {
+        for (String c : candidates) {
+            if (tokens.contains(c)) return true;
+        }
+        return false;
+    }
+
+    static long lastTurnContextTokens(List<Message> newMessages) {
+        if (newMessages == null) return 0;
+        for (int i = newMessages.size() - 1; i >= 0; i--) {
+            if (newMessages.get(i) instanceof Message.Assistant a && a.usage().totalTokens() > 0) {
+                return a.usage().totalTokens();
+            }
+        }
+        return 0;
     }
 
     static String formatToolTitle(String toolName, Map<String, Object> args) {

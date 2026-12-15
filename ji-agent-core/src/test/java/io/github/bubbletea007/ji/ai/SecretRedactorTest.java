@@ -19,6 +19,25 @@ class SecretRedactorTest {
         assertThat(SecretRedactor.isSensitiveKey("OPENAI_API_KEY")).isTrue();
         assertThat(SecretRedactor.isSensitiveKey("CUSTOM_DB_PASSWORD")).isTrue();
         assertThat(SecretRedactor.isSensitiveKey("X-Tenant")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("max_tokens")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("max_output_tokens")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("prompt_tokens")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("total_tokens")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("TOKENIZERS_PARALLELISM")).isFalse();
+        assertThat(SecretRedactor.isSensitiveKey("access_token")).isTrue();
+        assertThat(SecretRedactor.isSensitiveKey("token")).isTrue();
+
+        ChatOptions opts = ChatOptions.builder()
+                .extraBody("api_key", "sk-hidden")
+                .extraBody("max_tokens", 512)
+                .build();
+        assertThat(opts.toString())
+                .contains("api_key=***")
+                .contains("max_tokens=512")
+                .doesNotContain("sk-hidden");
+
+        assertThat(SecretRedactor.redactUrl("http://user:pass@proxy.local:8080/mcp?api_key=sk-1&foo=bar"))
+                .isEqualTo("http://***@proxy.local:8080/mcp?api_key=***&foo=bar");
     }
 
     @Test

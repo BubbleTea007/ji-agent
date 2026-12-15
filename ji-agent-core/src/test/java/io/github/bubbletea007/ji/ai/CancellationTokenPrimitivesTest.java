@@ -152,4 +152,19 @@ class CancellationTokenPrimitivesTest {
         assertThat(aborted).isTrue();
         assertThat(interruptedAfter).isTrue();
     }
+
+    @Test
+    void subscriptionCloseIsIdempotentEvenWhenSameRunnableRegisteredTwice() {
+        CancellationToken token = new CancellationToken();
+        AtomicInteger count = new AtomicInteger();
+        Runnable listener = count::incrementAndGet;
+        CancellationToken.Subscription s1 = token.onCancel(listener);
+        CancellationToken.Subscription s2 = token.onCancel(listener);
+
+        s1.close();
+        s1.close(); // must not unregister s2
+        token.cancel();
+        s2.close();
+        assertThat(count).hasValue(1);
+    }
 }

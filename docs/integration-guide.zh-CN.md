@@ -2,7 +2,7 @@
 
 [English](integration-guide.md) | **简体中文** | [返回 README](../README.zh-CN.md)
 
-> `ji-agent` 的 Agent 执行循环、追加式树形会话、无损压缩与拦截器体系设计灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)，本文档所有接口、配置项与行为均严格对应当前仓库的实际实现。
+> `ji-agent` 的 Agent 执行循环、追加式 JSONL 会话、无损压缩与拦截器体系设计灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)，本文档所有接口、配置项与行为均严格对应当前仓库的实际实现。
 
 ---
 
@@ -14,8 +14,8 @@
 4. [构建 Agent、工具开发与结构化输出 (`ji.core`)](#4-构建-agent工具开发与结构化输出-jicore)
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
-7. [多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话树形存储与无损压缩-agentsession--jisession)
-8. [Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)](#8-workspace-工作区工具mcpacp-与评估套件-ji-agentji-acpji-eval)
+7. [多轮会话、追加式持久化与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话追加式持久化与无损压缩-agentsession--jisession)
+8. [Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-mcp`、`ji-acp`、`ji-eval`)](#8-workspace-工作区工具mcpacp-与评估套件-ji-agentji-mcpji-acpji-eval)
 9. [Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)](#9-spring-boot-4-自动装配接入-ji-spring-boot-starter)
 10. [错误码体系 (`JiException`) 与架构边界](#10-错误码体系-jiexception-与架构边界)
 11. [生产可观测性与多租户安全实践](#11-生产可观测性与多租户安全实践)
@@ -29,21 +29,23 @@
 
 | 接入场景 | 需要引入的模块 |
 |---|---|
-| 纯内存 / 服务端无文件 I/O Agent（内置 `Interceptors` 与 `ToolSearch`） | `ji-agent-core` |
+| 纯内存 / 服务端无文件 I/O Agent（内置 `ji.middleware`：`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`） | `ji-agent-core` |
 | 路径受限工作区文件工具（`read`/`write`/`edit`/`ls`/`find`/`grep`）及显式开启的非 OS 沙箱 `bash`、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
-| 需要连接 MCP Server | `ji-agent` + `io.modelcontextprotocol.sdk:mcp`（`ji-agent` 中声明为 `<optional>true</optional>`） |
+| 需要连接 MCP Server | `ji-mcp`（显式依赖 `ji-agent-core` 与官方 `io.modelcontextprotocol.sdk:mcp`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
 | Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |
-| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（`Workspace`、`JsonlSessionStore` 与声明式 MCP 需显式引入 `ji-agent`；已配置 `ji.workspace.path` 或 `ji.session.dir` 但缺 `ji-agent` 时启动期 fail-fast） |
+| Spring Boot 4 应用自动装配 | `ji-spring-boot-starter`（`Workspace`/`JsonlSessionStore` 需显式引入 `ji-agent`，声明式 MCP 需显式引入 `ji-mcp`；已配置但缺对应模块时启动期 fail-fast） |
 
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、`Chain`、Schema、流式事件、取消令牌与异常。
-* `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 的 `AgentSession`、`RunContext`、`AgentTool`、`ToolSearch`、`AgentInterceptor`、`Interceptors`、`Approval`、`SignalBus`。
-* `ji.session`：追加式树形 `SessionManager`、`SessionStore`、`SessionInterceptor`；`Compactor` 位于 `ji.core`，与 `Compaction` 同包。
-* `ji.agent` / `ji.mcp`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`JsonlSessionStore` 与 `McpPlugin`。
+* `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 与对称持久化恢复 `resume()` / `resume(ResumeInput)` 的 `AgentSession`、`RunContext`、`AgentTool`、`AgentInterceptor`、`Approval`、`SessionCheckpoint`。
+* `ji.middleware`：严格基于 `ji.ai` + `ji.core` 公开 API 构建的内置中间件（`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`），与用户代码完全平权。
+* `ji.session`：线性追加式 `SessionManager`、`SessionStore`、`SessionHeader`、`SessionEntry`（6 个核心变体）、`SessionEvent` 与前缀 `fork()`。
+* `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
+* `ji.mcp`：独立 MCP 客户端模块（`McpPlugin`、`McpConnection`）。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
-* `ji.spring`：Spring Boot 4 自动配置、`AgentBuilderCustomizer`、`SessionManagerBuilderCustomizer` 与 `@ConfigurationProperties`。
+* `ji.spring`：Spring Boot 4 自动配置、`ModelsBuilderCustomizer`、prototype `Agent.Builder`、`AgentBuilderCustomizer`、`SessionManagerBuilderCustomizer`、零额外依赖 Micrometer `Observation` 拦截器与 `@ConfigurationProperties`。
 
 ---
 
@@ -69,17 +71,16 @@
     <artifactId>ji-agent-core</artifactId>
   </dependency>
 
-  <!-- 可选：Workspace 工具集、JsonlSessionStore 与 MCP 桥接 -->
+  <!-- 可选：Workspace 工具集与 JsonlSessionStore -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
   </dependency>
 
-  <!-- 可选：仅当使用 McpPlugin 连接真实 MCP Server 时显式添加 -->
+  <!-- 可选：独立 MCP 客户端桥接（自带官方 io.modelcontextprotocol.sdk:mcp） -->
   <dependency>
-    <groupId>io.modelcontextprotocol.sdk</groupId>
-    <artifactId>mcp</artifactId>
-    <version>2.2.0</version>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-mcp</artifactId>
   </dependency>
 
   <!-- 可选：Agent Client Protocol（ACP v1）IDE stdio 服务端 -->
@@ -446,7 +447,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
         // 之后在任意共享同一 SessionStore 的 Pod 上：
         AgentSession resumed = sessions.open("deploy-1");
-        resumed.submitActions(new ResumeInput(
+        resumed.resume(new ResumeInput(
                         List.of(), // 外部已完成的 ToolResult（可选）
                         Map.of(pending.toolCalls().get(0).toolCallId(),
                                 Approval.Decision.approved())))
@@ -457,14 +458,15 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
 恢复契约：
 
-* `run()/stream()/resume()` 在 checkpoint 为 `SUSPENDED`/`CLAIMED`、存在未配对 toolCall、termination 未结算、或 handoff 未落 `State` 时抛 `JiException(SESSION)`；必须走 `submitActions(...)` 或 `recover()`。
-* `submitActions(...)` 通过 `SessionStore.appendIfLeaf(...)` 原子追加 `CLAIMED` 与外部 `ToolResult`；`recover()` 处理 `CLAIMED` 之后或孤儿 assistant 的崩溃，把已解析的 handoff `State` 与下一次 `CLAIMED`/`COMPLETED` 原子落盘，**绝不接受 `SUSPENDED`**。
+* `run()/stream()` 在会话处于 `SUSPENDED` 或 `INTERRUPTED`（如未配对 toolCall、未结算终止、未完成 handoff）时 fail-fast 抛 `JiException(SESSION)`。
+* `resume(ResumeInput)` 用于恢复 `SUSPENDED` 会话，通过 `SessionStore.appendIfLeaf(...)` 原子追加 `CLAIMED` 与外部 `ToolResult`。
+* 无参 `resume()` 同时负责 `IDLE` 态普通续跑与 `INTERRUPTED` 态崩溃恢复（未配对 toolCall 按 at-least-once 重跑，或收尾未完成 handoff/termination）；在 `SUSPENDED` 态调用无参 `resume()` 会 fail-fast，确保不绕过外部审批决策。
 * 外部工具可直接返回 `ToolResult.suspended(...)`，客户端结果通过 `ResumeInput.toolResults()` 回填，不重复执行。
-* `AgentResponse.isSuspended()` + `pendingExecution()` 是唯一状态面；`pendingExecution()` 只报告 checkpoint/unpaired/termination/handoff 状态。`COMPLETED` 后的普通非 checkpointed run 用 `run()/resume()` 续跑，不走 `recover()`；不伪造 provider `StopReason`。
+* `AgentResponse.isSuspended()` + `pendingExecution()` 是唯一状态面；`pendingExecution()` 只报告 `SUSPENDED`/`INTERRUPTED` 状态，不伪造底层 provider `StopReason`。
 
 ---
 
-## 7. 多轮会话、树形存储与无损压缩 (`AgentSession` & `ji.session`)
+## 7. 多轮会话、追加式持久化与无损压缩 (`AgentSession` & `ji.session`)
 
 ### 7.1 有状态会话与实时转向
 
@@ -482,15 +484,15 @@ try (AgentSession session = agent.newSession("chat-1")) {
     session.setSystemPrompt("新的系统提示词");
     session.setActiveTools(List.of("read", "grep"));
 
-    // 取消当前执行 / 重置历史 / 内存分叉
+    // 取消当前执行 / 等待空闲
     session.abort();
     session.waitForIdle();
 }
 ```
 
-### 7.2 追加式树形持久化（`SessionManager` + `JsonlSessionStore`）
+### 7.2 线性追加式持久化与前缀分叉（`SessionManager` + `JsonlSessionStore`）
 
-所有会话事件仅以追加方式写入 JSONL 文件（不会破坏历史分支），单条记录支持未知条目类型前向兼容（`SessionEntry.Unknown`），并在进程异常退出残留尾部半行时自动截断自愈：
+所有会话事件仅以线性追加方式写入 JSONL 文件（`SessionEntry` 精简为 6 个核心变体：`Message`、`Compaction`、`State`、`Checkpoint`、`UsageRecord` 与前向兼容的 `Unknown`）。`JsonlSessionStore` 会在进程异常退出残留尾部半行时自动截断自愈，并对 `SessionHeader`（`title`、`parentSessionId`、`parentEntryId`、`metadata`）提供原子更新：
 
 ```java
 SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
@@ -498,14 +500,9 @@ SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
 try (SessionManager sessions = SessionManager.builder(agent, store)
                 .cwd(Path.of(".").toAbsolutePath().toString())
                 .modelRegistry(ModelRegistry.of(primaryModel, fastModel))
-                .interceptor(SessionInterceptor.aroundCompact((call, next) -> {
-                    // 在调用摘要模型之前触发：返回 Optional.empty() 可取消压缩，
-                    // 或通过 call.withCompaction(custom) 替换自定义摘要
-                    return next.proceed(call);
-                }))
                 .onEvent(ev -> {
                     // 监听 Started / StateChanged / Compacted / CompactFailed /
-                    // TreeNavigated / Forked / Renamed / Reset / Closed
+                    // Forked / Renamed / Reset / Evicted / Closed
                 })
                 .onError(err -> log.warn("session listener failed", err)) // 显式 handler 会替代 agent.errorHandler()
                 .build();
@@ -515,23 +512,16 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     String checkpoint = sessions.leafId("session-1");
     session.run("沿着方案 A 继续细化。");
 
-    // 1) 无损回到检查点，可选记录分支摘要
-    sessions.navigateWithSummary(session, checkpoint, "已评估方案 A。", null);
-    session.run("改为方案 B。");
-
-    // 2) 从任意节点分叉为独立新会话
+    // 1) 从任意前缀条目分叉为独立新会话（替代原地树跳转）
     try (AgentSession forked = sessions.fork(session, checkpoint, "session-1-fork")) {
-        forked.run("在分叉会话中探索方案 C。");
+        forked.run("在分叉会话中探索方案 B。");
     }
 
-    // 3) 标签、重命名、非破坏性上下文编辑、辅助用量记账与树查看
-    sessions.appendLabel("session-1", checkpoint, "auth-checkpoint");
+    // 2) 重命名（原子更新 Header）、辅助用量记账与历史读取
     sessions.rename(session, "认证模块设计讨论");
-    sessions.appendContextEdit("session-1", checkpoint, null); // null 表示在后续上下文中隐藏该条
-    sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
-    sessions.appendUsage("session-1", "classifier", "openai", "gpt-6-luna", new Usage(120, 20, 0, 0, 0, 140));
-    Usage total = sessions.totalUsage("session-1"); // 自动汇总主对话、压缩、分支摘要、子代理及 appendUsage 用量
-    List<SessionManager.TreeNode> tree = sessions.tree("session-1");
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5.4-mini", new Usage(120, 20, 0, 0, 0, 140));
+    Usage total = sessions.totalUsage("session-1"); // 自动汇总主对话、压缩与 appendUsage 用量
+    List<SessionEntry> entries = sessions.entries("session-1");
 }
 ```
 
@@ -548,7 +538,7 @@ SessionManager sessions = SessionManager.builder(agent, store)
 sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // 宿主定时调用，内核不启动后台线程
 ```
 
-* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` / `supportsConditionalAppend()` 提供**分支局部**条件追加：`expectedLeafId` 必须无子节点，`null` 仅适用于空会话；`leaseSupported()` 表示 Store 能否跨主机 fence（`JsonlSessionStore` 返回 `false`）。
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` / `supportsConditionalAppend()` 提供 O(1) 尾部条件追加：`expectedLeafId` 必须等于当前尾部条目 ID（`null` 仅适用于空会话）。`JsonlSessionStore` 通过单 JVM 分段锁 + `FileChannel.lock()` 保证单写主机互斥，不提供跨主机分布式 fence。
 * 空闲淘汰发 `SessionEvent.Evicted`（不是 `Closed`）；`SessionManager.Builder.onError(...)` 仍负责监听器异常隔离。
 
 ### 7.3 自动与手动无损上下文压缩（`Compactor`）
@@ -573,7 +563,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 
 ---
 
-## 8. Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-acp`、`ji-eval`)
+## 8. Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-mcp`、`ji-acp`、`ji-eval`)
 
 ### 8.1 `Workspace` 插件
 
@@ -601,7 +591,7 @@ try (SessionManager sessions = ws.sessions(agent).build()) {
 ```java
 Workspace ws = Workspace.allTools(Path.of("./repo"))
         .withCommandRunner(new MyContainerRunner())     // 实现 CommandRunner
-        .withSandboxPolicy(SandboxPolicy.host(Path.of("./repo"))
+        .withSandboxPolicy(SandboxPolicy.host()
                 .withNetwork(SandboxPolicy.NetworkAccess.DENY)
                 .withWritableRoots(List.of(Path.of("./repo"))));
 ```
@@ -612,17 +602,18 @@ Workspace ws = Workspace.allTools(Path.of("./repo"))
 * **只读工具（`READ_ONLY`，默认）**：路径受限的 `read`（支持文本行范围切片与图片 Base64 多模态读取）、`ls`、`find`（glob 过滤并自动遵循层级 `.gitignore`/`.ignore`）、`grep`（正则搜索，自动遵循层级 `.gitignore`/`.ignore`，支持 `glob` 过滤、`contextLines` 上下文行与上限保护）。
 * **读写与命令工具（`ALL`，需通过 `Workspace.allTools(path)` 或 `.allTools()` 显式开启）**：额外包含路径受限的 `write`、`edit`（精确匹配 + 唯一行级空白容错回退、保留 CRLF 并回显 Unified Diff），以及由配置的 `CommandRunner` 驱动的 `bash`（默认 `/bin/sh -c`，支持流式进度回传、超时终止与取消强杀；默认从子进程环境中剥离敏感变量——`OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` 前缀及名称含 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL` 的变量，仅通过给 `Workspace` 配置 `SandboxPolicy.withEnvironment(inherit, allowlist)` 放行或恢复全量继承；**默认 host runner 不是 OS 级沙箱**，不可信场景请配合 `Approval` 或隔离的 `CommandRunner` + `SandboxPolicy` 使用）。
 
-### 8.2 MCP 协议桥接（`McpPlugin`）
+### 8.2 MCP 协议桥接（`ji-mcp` / `McpPlugin`）
 
-需在项目中显式引入 `io.modelcontextprotocol.sdk:mcp` 依赖。支持 Stdio 与 Streamable HTTP 两种传输方式，支持传统有状态协议与无状态 `2026-07-28` 协议（`Protocol.AUTO` 自动回退协商，或 `.stateless()` 直连 `server/discover`），自动处理 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`、对含非法入参名（如 `$vectorSearch`）的工具自动降级为 `Exposure.DEFERRED` 避免触发模型 400 拒绝，并对超长输出执行总量截断保护（默认 20,000 字符）：
+直接引入独立模块 `io.github.bubbletea007:ji-mcp`（显式传递官方 `io.modelcontextprotocol.sdk:mcp`）。支持 Stdio 与 Streamable HTTP 两种传输方式，支持传统有状态协议与无状态 `2026-07-28` 协议（`Protocol.AUTO` 精准协商回退，或 `.stateless()` 直连 `server/discover`），自动处理带上限与环检测的 `listTools` 分页、透传 MCP `ToolAnnotations` 到 `AgentTool.Annotations`、对含非法入参名（如 `$vectorSearch`）的工具自动降级为 `Exposure.DEFERRED`、重复工具名 fail-fast，并对超长输出执行总量截断保护（默认 20,000 字符）：
 
 ```java
-try (McpPlugin mcp = McpPlugin.connect(
-                McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
-                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
-                        .stateless()) // 可选：直连无状态 MCP 2026-07-28（默认 AUTO 自动协商）
-        .withPrefixToolNames(true)
-        .withMaxOutputChars(20_000)) {
+try (McpPlugin mcp = McpPlugin.builder()
+        .server(McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."))
+        .server(McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
+                .stateless()) // 可选：直连无状态 MCP 2026-07-28（默认 AUTO 自动协商）
+        .prefixToolNames(true)
+        .maxOutputChars(20_000)
+        .connect()) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -708,7 +699,7 @@ ji:
       ttfb-timeout: 60s                  # 可选；响应头超时（默认 60s）
       idle-timeout: 120s                 # 可选；SSE 块间空闲超时（默认 2m）
       # total-timeout: 10m               # 可选；端到端总预算（不设则不限）
-      max-sse-frame-bytes: 4194304       # 可选；SSE 帧/行上限（默认 4 MiB，最小 1024）
+      max-sse-frame-bytes: 4MB             # 可选；DataSize SSE 帧/行上限（默认 4 MiB，最小 1 KiB）
       http-proxy: ""                       # 可选 HTTP 代理，如 http://127.0.0.1:7890
       max-retries: 2                       # 最大重试次数（0 表示不重试）
       primary: true                        # 多模型时标记主模型
@@ -769,11 +760,11 @@ ji:
 
 ### 9.2 自动装配与扩展点说明
 
-1. **多模型 Bean 与 `ModelRegistry`**：`ji.models.<name>` 会注册名为 `<name>` 的 `ChatModel` Bean，并自动汇聚到 `ModelRegistry` Bean；全局 `HttpInterceptor` Bean 会自动按 `@Order` 注入所有托管模型。
-2. **`Agent` 自动汇聚**：自动装配所有 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时自动注册的 `Compactor`）、`AgentPlugin`（含自动创建的 `Workspace` 与配置 `ji.mcp.servers.*` 时自动连接的 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理）。
+1. **多模型 Bean、`ModelsBuilderCustomizer` 与 `ModelRegistry`**：`ji.models.<name>` 会注册名为 `<name>` 的 `ChatModel` Bean（Bean 名冲突或多个 `primary: true` 时启动期 fail-fast；用户自定义 `@Bean ChatModel` 时自动让位），执行所有 `ModelsBuilderCustomizer` Bean（可定制 `HttpClient`/`RetryPolicy`），汇总所有 `ChatModel` Bean 到 `ModelRegistry`，并按 `@Order` 注入 `HttpInterceptor` Bean。
+2. **Prototype `Agent.Builder`、单例 `Agent` 与 Micrometer `Observation`**：同时暴露 `@Scope("prototype") Agent.Builder`（便于按请求/租户派生）与单例 `Agent`，自动汇聚 `AgentTool<?>`、`AgentInterceptor`（含开启 `ji.session.compaction.enabled=true` 时注册的 `Compactor`，以及类路径存在 `ObservationRegistry` 时自动注册的 `ji.agent.run`/`ji.agent.model`/`ji.agent.tool` 观测拦截器）、`AgentPlugin`（含 `Workspace` 与声明式 `McpPlugin`）、`AgentEvent.Listener` Bean，并扫描非 `@Lazy` 单例服务上的 `@Tool` 方法（兼容 CGLIB 与 JDK 动态代理，跳过 `ScopedProxyFactoryBean`，重复工具名 fail-fast）。
    * **避免循环依赖**：如果一个声明了 `@Tool` 的 Spring Bean 同时需要注入 `Agent`，请对该依赖添加 `@Lazy Agent`，或关闭 `ji.agent.scan-tool-beans=false` 改为显式注册 `@Bean AgentTool<?>`。
-3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionInterceptor` 与 `SessionEvent.Listener` Bean。
-4. **条件装配**：`ji-agent` 是可选 Starter 依赖。`Workspace` 由 `ji.workspace.path` 触发；配置 `ji.workspace.path` 或 `ji.session.dir` 但缺 `ji-agent` 时启动期 **fail-fast** 并给出可执行提示。MCP 分两种情形：未配置任何 `ji.mcp.servers.*` 时跳过装配；**已配置 servers 但缺 MCP SDK 或 `ji-agent` 任一依赖时，启动期直接 fail-fast 并同时提示两个可选模块**。
+3. **`SessionManager` 自动装配**：当容器中存在唯一 `Agent` 与 `SessionStore` 时自动装配 `SessionManager`（容器关闭时自动调用 `close()`），并自动挂载所有 `SessionEvent.Listener` 与 `SessionManagerBuilderCustomizer` Bean。
+4. **条件装配与 fail-fast 诊断**：`ji-agent` 与 `ji-mcp` 均为可选 Starter 依赖。`Workspace` 由非空 `ji.workspace.path` 触发（`JsonlSessionStore` 由非空 `ji.session.dir` 触发）；配置任一项但缺 `ji-agent` 时启动期抛 `JiConfigurationException`（经 `JiFailureAnalyzer` 渲染可执行指引）。MCP 在未配置 `ji.mcp.servers.*` 时跳过装配；**已配置 servers 但缺 `ji-mcp`（或 MCP SDK）时启动期直接 fail-fast**。
 5. **运行环境说明**：`ji-spring-boot-starter` 当前面向标准 JVM 运行时（Java 21+ 虚拟线程），暂未内置 GraalVM Native Image / Spring AOT 反射提示。
 
 ---
@@ -798,10 +789,10 @@ ji:
 
 ### 10.2 ArchUnit 强制架构守卫
 
-可通过 `./mvnw clean verify` 运行全部测试与 11 条 ArchUnit 架构测试（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
-* `ji-agent-core` 禁止依赖 `java.nio.file`、`java.io.File`、`ProcessBuilder`、`Runtime`、Spring、MCP SDK、`ji.acp`、`ji.eval`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji.agent`、`ji.mcp`、`ji.acp`、`ji.eval`）彼此严格独立。
-* 全 SDK 公共 API（含方法参数、返回值、字段及递归泛型参数）禁止暴露 `tools.jackson.*` 或 `io.modelcontextprotocol.*`。
-* 禁止存在 `internal` 包，禁止包间循环依赖，禁止生产代码直接调用 `System.out` / `System.err`。
+可通过 `./mvnw clean verify` 运行全部测试与 14 条 ArchUnit 架构守卫（位于 [ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)）：
+* `ji-agent-core` 强制执行 4 包单向 DAG（`ji.ai -> ji.core -> {ji.session, ji.middleware}`）与零后门约束（`ji.middleware` 仅能使用 `ji.ai`/`ji.core` 的 `public` API），严禁文件系统/子进程 I/O（`java.nio.file`、`java.io.File`、`FileInputStream/OutputStream/Reader/Writer`、`RandomAccessFile`、`ProcessBuilder`、`Runtime`、`Process`、`ProcessHandle`）、Spring、MCP SDK、`ji.acp`、`ji.eval`、OkHttp、Kotlin、SLF4J、Jackson 2；可选扩展模块（`ji-agent`、`ji-mcp`、`ji-acp`、`ji-eval`）彼此严格独立。
+* 全 SDK 公共 API（含数组、父类、接口、递归泛型参数、`throws` 与注解）禁止暴露 `tools.jackson.*`、`com.fasterxml.jackson.*` 或 `io.modelcontextprotocol.*`。
+* 核心与扩展模块公开具象类默认 `final`，禁止存在 `internal` 包，禁止包间循环依赖，禁止生产代码直接调用 `System.out` / `System.err`。
 
 ---
 
@@ -857,7 +848,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 
 ### 11.3 已知边界与限制（0.4.0）
 
-* **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。`leaseSupported()` 为 `false`（单写主机）；`appendIfLeaf(...)` 仅提供本地条件追加，不提供跨主机 fence。
+* **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 全路径互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。`appendIfLeaf(...)` 仅提供单写主机 O(1) 尾部条件追加，不提供跨主机分布式 fence。
 * **MCP 能力范围**：`McpPlugin` 目前聚焦于 MCP **Tools**（`listTools`/`callTool`、annotations、分页及无状态 `2026-07-28` 回退），暂未集成 MCP resources、prompts、roots、sampling、elicitation。
 * **ACP 能力范围**：`AcpServer` 支持 ACP v1 核心会话/流式/审批/配置/计划/Diff/客户端文件读写流程；`session/list` 暂不支持游标分页，且未实现服务端主动调用客户端 terminal API。
 * **`@Tool` 扫描边界**：仅扫描 `public` 方法（兼容 JDK / CGLIB 代理后的公开接口/父类方法），且带参方法需开启 `-parameters` 编译参数。如需零反射注册，请使用 `AgentTool.of(name, desc, Schema, decoder, handler)` 或 `AgentTool.ofMap(...)`。
@@ -865,4 +856,4 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 * **`AgentSession` 生命周期**：`Agent` 不可变且线程安全，可全局单例共享；`AgentSession` 面向单所有权会话使用，`close()` 会优雅中止并阻塞等待在途 run 退出（自定义工具应尊重 `ctx.cancellation()`）。
 * **持久化恢复范围**：仅顶层 toolCall 参与 checkpoint 状态机；嵌套 `ctx.callTool(...)` 返回 `ToolResult.suspended(...)` 会 fail-closed 转为 `ToolResult.error`。`AgentResponse` 新增 `logicalRunId` / `usageBreakdown` / `suspended`；迁移说明见 `CHANGELOG.md` 0.4.0。
 * **会话淘汰**：`evictIdleOlderThan(...)` 与 `maxActiveSessions(...)` 均为拉式；内核不启动后台调度线程，且当所有活跃会话都在运行时，容量上限可能被短暂突破。
-* **Spring Boot Starter 范围**：不内置 GraalVM Native/AOT hints 与 Micrometer/Observation 自动装配（可按 11.1 节的 `AgentInterceptor` 桥接模板接入）。
+* **Spring Boot Starter 范围**：类路径存在 `ObservationRegistry` 时自动装配 Micrometer `Observation` 观测拦截器（`ji.agent.run`/`model`/`tool`），暂未内置 GraalVM Native/AOT 运行时提示。

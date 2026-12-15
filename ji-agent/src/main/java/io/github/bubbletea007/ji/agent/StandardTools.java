@@ -46,8 +46,10 @@ import io.github.bubbletea007.ji.core.ToolResult;
  * {@code docs/security-model.md} before enabling {@link #all(Path, boolean)} in production.
  */
 public final class StandardTools {
-    private static final int MAX_OUTPUT_CHARS = 50_000;
+    private static final int MAX_OUTPUT_CHARS = HostCommandRunner.MAX_OUTPUT_CHARS;
     private static final int MAX_EDIT_DIFF_CHARS = 4_000;
+    private static final long MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    private static final long MAX_EDIT_FILE_BYTES = 10 * 1024 * 1024;
     private static final long MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
     private static final int MAX_FIND_RESULTS = 500;
     private static final int MAX_GREP_HITS = 200;
@@ -104,7 +106,7 @@ public final class StandardTools {
     }
 
     public static List<AgentTool<?>> all(Path workspace, boolean confine) {
-        return all(workspace, confine, CommandRunner.host(), SandboxPolicy.host(workspace));
+        return all(workspace, confine, CommandRunner.host(), SandboxPolicy.host());
     }
 
     /**
@@ -120,15 +122,18 @@ public final class StandardTools {
                         "write",
                         "Create or overwrite a UTF-8 text file.",
                         WRITE_SCHEMA,
-                        (args, ctx) -> writer.write(strArg(args, "path"), strArg(args, "content")))
+                        (args, ctx) -> writer.write(strArg(args, "path"), strArg(args, "content"), ctx.cancellation()))
                 .sequential()
                 .withMetadata(WRITE_META));
         tools.add(AgentTool.ofMap(
                         "edit",
                         "Replace a unique text snippet inside a file (falls back to unique line-trimmed match) and return a unified diff.",
                         EDIT_SCHEMA,
-                        (args, ctx) ->
-                                writer.edit(strArg(args, "path"), strArg(args, "oldText"), strArg(args, "newText")))
+                        (args, ctx) -> writer.edit(
+                                strArg(args, "path"),
+                                strArg(args, "oldText"),
+                                strArg(args, "newText"),
+                                ctx.cancellation()))
                 .sequential()
                 .withMetadata(EDIT_META));
         tools.add(AgentTool.ofMap(
@@ -153,19 +158,23 @@ public final class StandardTools {
                                 "Read text or image content of a file with optional 1-based line offset and limit.",
                                 READ_SCHEMA,
                                 (args, ctx) -> reader.read(
-                                        strArg(args, "path"), intArg(args, "offset"), intArg(args, "limit")))
+                                        strArg(args, "path"),
+                                        intArg(args, "offset"),
+                                        intArg(args, "limit"),
+                                        ctx.cancellation()))
                         .withMetadata(READ_ONLY_META),
                 AgentTool.ofMap(
                                 "ls",
                                 "List entries in a directory.",
                                 LS_SCHEMA,
-                                (args, ctx) -> reader.ls(optStrArg(args, "path")))
+                                (args, ctx) -> reader.ls(optStrArg(args, "path"), ctx.cancellation()))
                         .withMetadata(READ_ONLY_META),
                 AgentTool.ofMap(
                                 "find",
                                 "Find files under a directory matching an optional glob pattern.",
                                 FIND_SCHEMA,
-                                (args, ctx) -> reader.find(optStrArg(args, "path"), optStrArg(args, "glob")))
+                                (args, ctx) -> reader.find(
+                                        optStrArg(args, "path"), optStrArg(args, "glob"), ctx.cancellation()))
                         .withMetadata(READ_ONLY_META),
                 AgentTool.ofMap(
                                 "grep",
@@ -220,17 +229,24 @@ public final class StandardTools {
         }
 
         public ToolResult read(String path, Optional<Integer> offset, Optional<Integer> limit) {
+            return read(path, offset, limit, CancellationToken.none());
+        }
+
+        public ToolResult read(
+                String path, Optional<Integer> offset, Optional<Integer> limit, CancellationToken cancel) {
+            CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
+            effectiveCancel.throwIfCancelled();
             Path file = WorkspaceFs.resolve(workspace, path, confine);
             if (!Files.isRegularFile(file)) return ToolResult.error("File not found: " + path);
             try {
                 String imageMime = imageMimeType(file);
                 if (imageMime != null) {
-                    if (Files.size(file) > 10 * 1024 * 1024)
-                        return ToolResult.error("Image exceeds 10MB limit: " + path);
-                    byte[] raw = confine ? WorkspaceFs.readBytesNoFollow(file) : Files.readAllBytes(file);
+                    byte[] raw = confine
+                            ? WorkspaceFs.readBytesNoFollowBounded(file, MAX_IMAGE_BYTES)
+                            : (Files.size(file) > MAX_IMAGE_BYTES ? null : Files.readAllBytes(file));
+                    if (raw == null) return ToolResult.error("Image exceeds 10MB limit: " + path);
                     String b64 = Base64.getEncoder().encodeToString(raw);
-                    return new ToolResult(
-                            List.of(Content.image(b64, imageMime)), false, new ToolResult.Effect.None(), null, null);
+                    return ToolResult.of(List.of(Content.image(b64, imageMime)));
                 }
                 int start = offset.map(v -> Math.max(0, v - 1)).orElse(0);
                 int maxLines = limit.map(v -> Math.max(1, v)).orElse(2000);
@@ -243,6 +259,7 @@ public final class StandardTools {
                         : Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
                     String line;
                     while ((line = reader.readLine()) != null) {
+                        if ((lineNo & 255) == 0) effectiveCancel.throwIfCancelled();
                         if (lineNo >= start) {
                             if (taken >= maxLines || sb.length() > MAX_OUTPUT_CHARS) break;
                             sb.append(lineNo + 1).append(": ").append(line).append('\n');
@@ -267,6 +284,11 @@ public final class StandardTools {
         }
 
         public ToolResult ls(Optional<String> path) {
+            return ls(path, CancellationToken.none());
+        }
+
+        public ToolResult ls(Optional<String> path, CancellationToken cancel) {
+            if (cancel != null) cancel.throwIfCancelled();
             Path dir = WorkspaceFs.resolve(workspace, path.orElse(null), confine);
             if (!Files.isDirectory(dir)) return ToolResult.error("Not a directory: " + path.orElse("."));
             try (Stream<Path> entries = Files.list(dir)) {
@@ -280,6 +302,12 @@ public final class StandardTools {
         }
 
         public ToolResult find(Optional<String> path, Optional<String> glob) {
+            return find(path, glob, CancellationToken.none());
+        }
+
+        public ToolResult find(Optional<String> path, Optional<String> glob, CancellationToken cancel) {
+            CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
+            effectiveCancel.throwIfCancelled();
             Path base = WorkspaceFs.realOrNormalized(workspace);
             Path root = WorkspaceFs.resolve(workspace, path.orElse(null), confine);
             if (!Files.exists(root)) return ToolResult.error("Path not found: " + path.orElse("."));
@@ -290,21 +318,25 @@ public final class StandardTools {
                 return ToolResult.error("Invalid glob pattern: " + e.getMessage());
             }
             List<String> matches = new ArrayList<>();
+            boolean[] truncated = {false};
             try {
-                WorkspaceFs.walkWorkspace(base, root, confine, matcher, (file, rel) -> {
+                WorkspaceFs.walkWorkspace(base, root, confine, matcher, effectiveCancel, (file, rel) -> {
+                    if (matches.size() >= MAX_FIND_RESULTS) {
+                        truncated[0] = true;
+                        return false;
+                    }
                     matches.add(rel.toString().replace('\\', '/'));
-                    return matches.size() < MAX_FIND_RESULTS;
+                    return true;
                 });
                 Collections.sort(matches);
-                return ToolResult.text(String.join("\n", matches));
+                String joined = String.join("\n", matches);
+                if (truncated[0]) {
+                    joined = joined + "\n... [truncated at " + MAX_FIND_RESULTS + " results]";
+                }
+                return ToolResult.text(joined);
             } catch (IOException e) {
                 return ToolResult.error("Failed to search files: " + e.getMessage());
             }
-        }
-
-        public ToolResult grep(
-                String pattern, Optional<String> path, Optional<String> glob, Optional<Integer> contextLines) {
-            return grep(pattern, path, glob, contextLines, CancellationToken.none());
         }
 
         public ToolResult grep(
@@ -313,6 +345,8 @@ public final class StandardTools {
                 Optional<String> glob,
                 Optional<Integer> contextLines,
                 CancellationToken cancel) {
+            CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
+            effectiveCancel.throwIfCancelled();
             if (pattern == null || pattern.isEmpty()) return ToolResult.error("pattern is required");
             Pattern regex;
             try {
@@ -332,17 +366,44 @@ public final class StandardTools {
             int ctx = contextLines.map(v -> Math.max(0, Math.min(10, v))).orElse(0);
             StringBuilder out = new StringBuilder();
             int[] hits = {0};
+            boolean[] hitCap = {false};
             try {
                 if (Files.isRegularFile(root)) {
-                    grepFile(root, root.getFileName().toString(), regex, ctx, out, hits, confine, cancel);
+                    grepFile(
+                            root,
+                            root.getFileName().toString(),
+                            regex,
+                            ctx,
+                            out,
+                            hits,
+                            hitCap,
+                            confine,
+                            effectiveCancel);
                 } else {
-                    WorkspaceFs.walkWorkspace(base, root, confine, matcher, (file, rel) -> {
-                        if (hits[0] >= MAX_GREP_HITS || out.length() >= MAX_OUTPUT_CHARS) return false;
-                        grepFile(file, rel.toString().replace('\\', '/'), regex, ctx, out, hits, confine, cancel);
+                    WorkspaceFs.walkWorkspace(base, root, confine, matcher, effectiveCancel, (file, rel) -> {
+                        if (hits[0] >= MAX_GREP_HITS || out.length() >= MAX_OUTPUT_CHARS) {
+                            if (hits[0] >= MAX_GREP_HITS) hitCap[0] = true;
+                            return false;
+                        }
+                        grepFile(
+                                file,
+                                rel.toString().replace('\\', '/'),
+                                regex,
+                                ctx,
+                                out,
+                                hits,
+                                hitCap,
+                                confine,
+                                effectiveCancel);
                         return hits[0] < MAX_GREP_HITS && out.length() < MAX_OUTPUT_CHARS;
                     });
                 }
-                return ToolResult.text(truncate(out.toString(), MAX_OUTPUT_CHARS));
+                String text = truncate(out.toString(), MAX_OUTPUT_CHARS);
+                if (hitCap[0] && out.length() < MAX_OUTPUT_CHARS) {
+                    text = text + (text.endsWith("\n") ? "" : "\n") + "... [truncated at " + MAX_GREP_HITS
+                            + " matches]";
+                }
+                return ToolResult.text(text);
             } catch (BoundedRegex.RegexTimeoutException e) {
                 return ToolResult.error("Regex search timed out (possible catastrophic backtracking)");
             } catch (IOException e) {
@@ -351,9 +412,9 @@ public final class StandardTools {
         }
 
         private static PathMatcher compileGlob(Path root, String glob) {
-            return (glob == null || glob.isBlank())
-                    ? null
-                    : root.getFileSystem().getPathMatcher("glob:" + glob);
+            if (glob == null || glob.isBlank()) return null;
+            String normalized = glob.startsWith("**/") ? "{" + glob + "," + glob.substring(3) + "}" : glob;
+            return root.getFileSystem().getPathMatcher("glob:" + normalized);
         }
 
         private static void grepFile(
@@ -363,6 +424,7 @@ public final class StandardTools {
                 int contextLines,
                 StringBuilder out,
                 int[] hits,
+                boolean[] hitCap,
                 boolean confine,
                 CancellationToken cancel) {
             try {
@@ -373,16 +435,19 @@ public final class StandardTools {
                                 new InputStreamReader(WorkspaceFs.newInputStreamNoFollow(file), StandardCharsets.UTF_8))
                         : Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
                     for (String line; (line = reader.readLine()) != null; ) {
+                        if ((lines.size() & 255) == 0) cancel.throwIfCancelled();
                         if (line.indexOf('\0') >= 0) return;
                         lines.add(line);
                     }
                 }
                 if (contextLines == 0) {
-                    for (int i = 0;
-                            i < lines.size() && hits[0] < MAX_GREP_HITS && out.length() < MAX_OUTPUT_CHARS;
-                            i++) {
+                    for (int i = 0; i < lines.size() && out.length() < MAX_OUTPUT_CHARS; i++) {
                         String line = lines.get(i);
                         if (BoundedRegex.find(regex, line, GREP_LINE_TIMEOUT, cancel)) {
+                            if (hits[0] >= MAX_GREP_HITS) {
+                                hitCap[0] = true;
+                                return;
+                            }
                             out.append(label)
                                     .append(':')
                                     .append(i + 1)
@@ -395,8 +460,14 @@ public final class StandardTools {
                     return;
                 }
                 List<Integer> matched = new ArrayList<>();
-                for (int i = 0; i < lines.size() && hits[0] + matched.size() < MAX_GREP_HITS; i++) {
-                    if (BoundedRegex.find(regex, lines.get(i), GREP_LINE_TIMEOUT, cancel)) matched.add(i);
+                for (int i = 0; i < lines.size(); i++) {
+                    if (BoundedRegex.find(regex, lines.get(i), GREP_LINE_TIMEOUT, cancel)) {
+                        if (hits[0] + matched.size() >= MAX_GREP_HITS) {
+                            hitCap[0] = true;
+                            break;
+                        }
+                        matched.add(i);
+                    }
                 }
                 if (matched.isEmpty()) return;
                 Set<Integer> matchedSet = new HashSet<>(matched);
@@ -427,19 +498,31 @@ public final class StandardTools {
     record WriteToolset(Path workspace, boolean confine, SandboxPolicy sandboxPolicy, CommandRunner commandRunner) {
         WriteToolset {
             Objects.requireNonNull(workspace, "workspace");
-            sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host(workspace) : sandboxPolicy;
+            sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host() : sandboxPolicy;
             commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
             SandboxPolicy.validate(sandboxPolicy, commandRunner.capabilities());
         }
 
         WriteToolset(Path workspace, boolean confine) {
-            this(workspace, confine, SandboxPolicy.host(workspace), CommandRunner.host());
+            this(workspace, confine, SandboxPolicy.host(), CommandRunner.host());
         }
 
         public ToolResult write(String path, String content) {
+            return write(path, content, CancellationToken.none());
+        }
+
+        public ToolResult write(String path, String content, CancellationToken cancel) {
+            if (cancel != null) cancel.throwIfCancelled();
+            Path base = WorkspaceFs.realOrNormalized(workspace);
             Path file = WorkspaceFs.resolve(workspace, path, confine);
             try {
-                if (file.getParent() != null) Files.createDirectories(file.getParent());
+                Path parent = file.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                    if (confine && !parent.toRealPath().startsWith(base)) {
+                        throw new JiException(JiException.Code.TOOL, "Path escapes workspace root: " + path);
+                    }
+                }
                 String text = content == null ? "" : content;
                 if (confine) {
                     WorkspaceFs.writeUtf8NoFollow(file, text);
@@ -453,12 +536,25 @@ public final class StandardTools {
         }
 
         public ToolResult edit(String path, String oldText, String newText) {
+            return edit(path, oldText, newText, CancellationToken.none());
+        }
+
+        public ToolResult edit(String path, String oldText, String newText, CancellationToken cancel) {
+            if (cancel != null) cancel.throwIfCancelled();
             Path file = WorkspaceFs.resolve(workspace, path, confine);
             if (!Files.isRegularFile(file)) return ToolResult.error("File not found: " + path);
             if (oldText == null || oldText.isEmpty()) return ToolResult.error("oldText must not be empty");
             try {
-                String content =
-                        confine ? WorkspaceFs.readUtf8NoFollow(file) : Files.readString(file, StandardCharsets.UTF_8);
+                String content;
+                if (confine) {
+                    content = WorkspaceFs.readUtf8NoFollowBounded(file, MAX_EDIT_FILE_BYTES);
+                    if (content == null) return ToolResult.error("File exceeds 10MB edit limit: " + path);
+                } else {
+                    if (Files.size(file) > MAX_EDIT_FILE_BYTES) {
+                        return ToolResult.error("File exceeds 10MB edit limit: " + path);
+                    }
+                    content = Files.readString(file, StandardCharsets.UTF_8);
+                }
                 String replacement = newText == null ? "" : newText;
                 int start = content.indexOf(oldText);
                 int end;
@@ -490,12 +586,13 @@ public final class StandardTools {
             }
         }
 
-        private record LineSpan(int start, int end, String trimmed) {}
+        private record LineSpan(int start, int end, int endWithNewline, String trimmed) {}
 
         private static int[] findUniqueTrimmedLineSpan(String content, String oldText) {
             List<LineSpan> fileLines = splitLineSpans(content);
             String normOld = oldText.replace("\r\n", "\n");
-            if (normOld.endsWith("\n")) normOld = normOld.substring(0, normOld.length() - 1);
+            boolean hadTrailingNewline = normOld.endsWith("\n");
+            if (hadTrailingNewline) normOld = normOld.substring(0, normOld.length() - 1);
             String[] oldLines = normOld.split("\n", -1);
             if (oldLines.length == 0 || oldLines.length > fileLines.size()) return null;
             int foundIdx = -1;
@@ -513,10 +610,8 @@ public final class StandardTools {
                 }
             }
             if (foundIdx < 0) return null;
-            return new int[] {
-                fileLines.get(foundIdx).start(),
-                fileLines.get(foundIdx + oldLines.length - 1).end()
-            };
+            LineSpan last = fileLines.get(foundIdx + oldLines.length - 1);
+            return new int[] {fileLines.get(foundIdx).start(), hadTrailingNewline ? last.endWithNewline() : last.end()};
         }
 
         private static List<LineSpan> splitLineSpans(String text) {
@@ -529,13 +624,14 @@ public final class StandardTools {
                     spans.add(new LineSpan(
                             lineStart,
                             lineEnd,
+                            i + 1,
                             text.substring(lineStart, lineEnd).trim()));
                     lineStart = i + 1;
                 }
             }
-            if (lineStart <= len) {
+            if (lineStart < len) {
                 spans.add(new LineSpan(
-                        lineStart, len, text.substring(lineStart, len).trim()));
+                        lineStart, len, len, text.substring(lineStart, len).trim()));
             }
             return spans;
         }
@@ -578,16 +674,12 @@ public final class StandardTools {
                     .map(v -> Duration.ofSeconds(Math.max(1L, v)))
                     .filter(requested -> requested.compareTo(policyMax) < 0)
                     .orElse(policyMax);
-            SandboxPolicy effective = sandboxPolicy
-                    .withWorkingDirectory(workspace.toAbsolutePath().normalize())
-                    .withMaxDuration(effectiveDuration);
+            SandboxPolicy effective = sandboxPolicy.withMaxDuration(effectiveDuration);
+            Path workDir = workspace.toAbsolutePath().normalize();
             try {
                 SandboxPolicy.validate(effective, commandRunner.capabilities());
                 CommandRunner.Result result = commandRunner.run(
-                        new CommandRunner.Command(command, effective.workingDirectory()),
-                        effective,
-                        ctx.cancellation(),
-                        ctx::emitProgress);
+                        new CommandRunner.Command(command, workDir), effective, ctx.cancellation(), ctx::emitProgress);
                 if (result.timedOut()) {
                     return ToolResult.error(
                             "Command timed out after " + formatTimeout(effectiveDuration) + "\n" + result.output());

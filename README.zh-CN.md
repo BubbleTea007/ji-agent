@@ -18,7 +18,7 @@
 
 </div>
 
-> **设计灵感致谢**：`ji-agent` 的核心架构理念、Agent 执行循环、追加式树形会话（Append-Only Session Tree）、无损上下文压缩（Non-Destructive Compaction）以及可组合拦截器体系，**逻辑灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)**，并基于 **Java 21** 与 **Spring Boot 4** 最佳实践从零原生重构。
+> **设计灵感致谢**：`ji-agent` 的核心架构理念、Agent 执行循环、追加式会话日志（Append-Only Session Journal）、无损上下文压缩（Non-Destructive Compaction）以及可组合拦截器体系，**逻辑灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)**，并基于 **Java 21** 与 **Spring Boot 4** 最佳实践从零原生重构。
 
 ---
 
@@ -29,11 +29,11 @@
 * **源自 Pi 的微内核 Agent 原语**：
   * **KV-Cache 优先协议与流式调度**：全协议规范化键序 JSON 序列化、OpenAI Responses 前置 `developer` 缓存与 Anthropic 顶层自动缓存、`PARALLEL` 模式下非 destructive 工具分段并发执行、destructive 工具形成写后读（RAW）屏障，`ToolCallEnd` 流式增量事件，以及零依赖 `AgentResponse.Metrics`（`firstTokenMs`、`modelDurationMs`、`toolDurationMs`、`toolCalls`、`toolErrors`）与 `AgentResponse.cacheHitRate()`。
   * **统一 `Agent`、`AgentSession` 与 `Handoff`**：不可变线程安全的 `Agent` 蓝图，有状态 `AgentSession` 支持运行中 `steer()` 转向与 `followUp()` 追问队列、取消信号、轮次/超时/Token 预算护栏、`agent.asTool(...)` 子代理、对等 `Handoff` 交接，以及面向海量工具的零缓存击穿 `ToolSearch` 渐进式工具发现。
-  * **四阶段栈式 `AgentInterceptor` 与 `Interceptors`**：对称的 `Run → Turn → Model → Tool` 环绕拦截链，配套零依赖内置运行时中间件（`Interceptors.dynamicContext`、`parallelGuard`、`offloadToolOutput`、`truncateToolOutput`、`cacheReadOnlyTools`、`loopGuard`、`toolPolicy` / `requireBefore`、`softLanding`、`verifyBeforeFinish`、`limitToolConcurrency`、`escalateModel`）、人机协同审批（`Approval` + `SignalBus`）与惰性压缩。
-  * **追加式树形会话（`SessionManager`）**：支持尾行截断自愈的 JSONL 持久化，支持 `navigateWithSummary` 分支跳转、`fork` 分叉、`ContextEdit` 上下文编辑、`label` 标签、`rename` 重命名、支持中文/CJK 精准估算与错误现场保留的无损 `Compactor` 以及 `SessionInterceptor`。
-  * **持久化挂起/恢复（`SessionCheckpoint`）**：唯一控制条目 `SessionEntry.Checkpoint` 与 `IDLE / SUSPENDED / INTERRUPTED` 三态恢复，值驱动的 `ToolResult.suspended(...)` 配合 `Approval.durable()` / `Interceptors.suspendOn(...)`、`AgentSession.pendingExecution()/submitActions()/recover()` 与 `resume()` 模式门禁、尽力保留有效前缀且工具恢复为 at-least-once（绝无 exactly-once 承诺）、分支局部 `SessionStore.appendIfLeaf(...)` claim、一次性 continuation stream、`SessionEvent.Evicted`，以及零后台线程的宿主驱动 `evictIdleOlderThan(...)` / `maxActiveSessions(...)`。
+  * **四阶段栈式 `AgentInterceptor` 与零后门 `ji.middleware`**：对称的 `Run → Turn → Model → Tool` 环绕拦截链，配套零依赖内置运行时中间件（`Interceptors.dynamicContext`、`parallelGuard`、`offloadToolOutput`、`truncateToolOutput`、`cacheReadOnlyTools`、`loopGuard`、`toolPolicy` / `requireBefore`、`softLanding`、`verifyBeforeFinish`、`limitToolConcurrency`、`escalateModel`）、人机协同审批（`Approval` + `SignalBus`）、渐进式 `ToolSearch` 与无损 `Compactor`（物理隔离在 `ji.middleware` 包，仅调用公开 API）。
+  * **线性追加式会话日志（`SessionManager`）**：支持尾行截断自愈的 JSONL 持久化，支持前缀 `fork()` 分叉、O(1) Header 元数据（`title`/`parentSession`/`parentEntryId`/`metadata`）、原子 `rename()`，以及支持中文/CJK 精准估算与错误现场保留的无损 `Compactor`。
+  * **持久化挂起/恢复（`SessionCheckpoint`）**：唯一控制条目 `SessionEntry.Checkpoint` 与 `IDLE / SUSPENDED / INTERRUPTED` 三态恢复，值驱动的 `ToolResult.suspended(...)` 配合 `Approval.durable()`、对称双流入口 `AgentSession.resume()` / `resume(ResumeInput)` 与 `pendingExecution()`、尽力保留有效前缀且工具恢复为 at-least-once（绝无 exactly-once 承诺）、O(1) 尾行 `SessionStore.appendIfLeaf(...)` 认领、一次性 continuation stream、`SessionEvent.Evicted`，以及零后台线程的宿主驱动 `evictIdleOlderThan(...)` / `maxActiveSessions(...)`。
   * **无损用量与可插拔执行**：`AgentResponse.usageBreakdown` 按 `(source, provider, modelId)` 分组并提供 `AgentResponse.isSuspended()`，增量记录 `asTool` 子代理用量；`CommandRunner` + `SandboxPolicy`（`Workspace.withCommandRunner(...)`）对接容器/MicroVM，并以能力协商 fail-closed。
-* **ArchUnit 强约束架构纯洁度与内核零反射**：3 个扁平无环核心包（`ji.ai`、`ji.core`、`ji.session`），零 `internal` 包，公共 API（含递归泛型签名）零 Jackson / MCP 类型泄漏，且内核运行时与内置工具 0 反射（反射严格收口至用户可选的绑定适配器 `Schema`、`TypeToken`、`JsonCodec` 与 `AgentTools`）。
+* **ArchUnit 强约束架构纯洁度与内核零反射**：4 个单向无环核心包（`ji.ai -> ji.core -> {ji.session, ji.middleware}`）、6 个零 Split Package 发布模块、零 `internal` 包，公共 API（含数组/泛型/父类/异常）零 Jackson / MCP 类型泄漏，且内核运行时与内置工具 0 反射（反射严格收口至用户可选的绑定适配器 `Schema`、`SchemaDeriver`、`TypeToken`、`JsonCodec` 与 `AgentTools`）。
 
 ---
 
@@ -42,11 +42,12 @@
 | 模块 | Maven 坐标 | 职责说明 |
 |---|---|---|
 | **BOM** | `io.github.bubbletea007:ji-bom` | 独立无父依赖的物料清单，统一对齐所有 `ji-*` 模块版本 |
-| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O、公共类型零 Jackson 注解）：原生 OpenAI（Responses/Chat）、Anthropic 与 Google Gemini HTTP/2 SSE `ChatModel`、统一 `Chain`、`Models`、`HttpInterceptor`、`ModelRegistry`、`Agent`、内置原生粘性 `Handoff` 的 `AgentSession`、`RunContext`、`@Tool`、`ToolSearch`、结构化输出、`AgentInterceptor`、`Interceptors`、`Approval`（阻塞或持久化）、`SignalBus`、`SessionCheckpoint`、`SessionManager`、`SessionStore` 条件追加、`SessionInterceptor`、`Compactor`、`UsageKey` |
-| **开箱即用扩展** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（默认 `READ_ONLY` 的路径受限文件工具 `read`/`write`/`edit`/`ls`/`find`/`grep`，以及需显式开启、由可插拔 `CommandRunner` + `SandboxPolicy` 驱动的 `bash`；`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）、`JsonlSessionStore`（条件追加、单写主机 lease）以及可选 MCP 客户端桥接（`McpPlugin`） |
+| **核心引擎** | `io.github.bubbletea007:ji-agent-core` | 纯核心 SDK（零文件/进程 I/O、公共类型零 Jackson 注解）：`ji.ai`（OpenAI Responses/Chat、Anthropic、Gemini HTTP/2 SSE `ChatModel`、`Chain`、`Models`、`HttpInterceptor`、`ModelRegistry`）、`ji.core`（`Agent`、粘性 `Handoff` `AgentSession`、`RunContext`、`@Tool`、结构化输出、`AgentInterceptor`、`Approval`、`SessionCheckpoint`、`UsageKey`）、`ji.middleware`（`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`）与 `ji.session`（线性 `SessionManager`、`SessionStore`） |
+| **工作区与存储** | `io.github.bubbletea007:ji-agent` | 可组合 `Workspace` 插件（默认 `READ_ONLY` 的路径受限文件工具 `read`/`write`/`edit`/`ls`/`find`/`grep`，以及需显式开启、由可插拔 `CommandRunner` + `SandboxPolicy` 驱动的 `bash`；`WorkspaceResources` 自动发现 `AGENTS.md`/`SKILL.md`）与 `JsonlSessionStore`（O(1) 尾行条件追加、原子 Header 更新、尾行自愈） |
+| **MCP 客户端** | `io.github.bubbletea007:ji-mcp` | 独立 Model Context Protocol 客户端桥接（`McpPlugin`、`McpConnection`），同时支持传统 Session 与 Stateless `2026-07-28` 协议，远端工具注解默认 `UNTRUSTED` |
 | **ACP v1 协议** | `io.github.bubbletea007:ji-acp` | 零新增依赖的 Agent Client Protocol（ACP v1）JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`），通过 NDJSON stdio 将任意 `Agent` / `SessionManager` 接入 JetBrains IDE 与 Zed |
-| **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹断言与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件） |
-| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean（OpenAI/Anthropic/Gemini）、`ModelRegistry`、`Compactor`、`AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer`、事件监听器及代理安全的 `@Tool` Bean 自动扫描；`Workspace`/`JsonlSessionStore`/`McpPlugin` 需可选 `ji-agent` 模块（配了 `ji.workspace.path`/`ji.session.dir` 却缺 batteries 时启动期 fail-fast），并由 `ji.agent.executor-mode` 选择 `auto`/`spring`/`virtual` 执行器 |
+| **测试与评估** | `io.github.bubbletea007:ji-eval` | 零新增依赖的 Agent 测试与 CI 评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel` 与 `RecordingTools` 双向 VCR JSONL 录制/回放、`Grader` 轨迹/组合子与 LLM-as-a-Judge、虚拟线程并发 `Eval` 套件与 JSON 报告） |
+| **Spring Boot 4** | `io.github.bubbletea007:ji-spring-boot-starter` | Spring Boot 4 自动装配：声明式多模型 `ji.models.<name>.*` Bean、`ModelsBuilderCustomizer`、`@Scope("prototype") Agent.Builder`、单例 `Agent`、`ModelRegistry`、`Compactor`、零额外依赖 Micrometer `Observation` 监控、`AgentBuilderCustomizer` / `SessionManagerBuilderCustomizer` 及代理安全（JDK + CGLIB）`@Tool` 扫描；`Workspace`/`JsonlSessionStore` 依赖可选 `ji-agent`，`McpPlugin` 依赖可选 `ji-mcp`（缺依赖 fail-fast） |
 
 ---
 
@@ -76,10 +77,16 @@
     <artifactId>ji-agent-core</artifactId>
   </dependency>
 
-  <!-- 可选：Workspace 工具集、AGENTS.md/SKILL.md、JsonlSessionStore 与 MCP 桥接 -->
+  <!-- 可选：Workspace 工具集、AGENTS.md/SKILL.md 与 JsonlSessionStore -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- 可选：独立 MCP 客户端桥接（Session + Stateless 2026-07-28） -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-mcp</artifactId>
   </dependency>
 
   <!-- 可选：Agent Client Protocol（ACP v1）IDE stdio 服务端 -->
@@ -147,7 +154,7 @@ ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1
         .withFallback(backupModel);
 ```
 
-### 4. 可组合 `Workspace`、树形会话与无损压缩
+### 4. 可组合 `Workspace`、线性会话、前缀 `fork()` 与无损压缩
 
 ```java
 Workspace ws = Workspace.of(Path.of(".")).readOnly();
@@ -165,9 +172,10 @@ try (SessionManager sessions = ws.sessions(agent)
     String checkpointId = sessions.leafId("session-1");
     session.run("尝试 OAuth2 方案。");
 
-    // 回到检查点并附带分支摘要，历史记录完整保留不丢失
-    sessions.navigateWithSummary(session, checkpointId, "已评估 OAuth2 方案。", null);
-    session.run("现在改为评估 Passkeys 方案。");
+    // 从任意检查点前缀 fork 新会话，原会话历史完整无损
+    try (AgentSession alt = sessions.fork(session, checkpointId, "session-1-passkeys")) {
+        alt.run("现在改为评估 Passkeys 方案。");
+    }
 }
 ```
 
@@ -205,7 +213,7 @@ ji:
 
 ## 文档导航
 
-* **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** —— 涵盖依赖选型、多模型接入、工具与结构化输出、四阶段拦截器、人机审批、树形会话与无损压缩、工作区安全沙箱、MCP / ACP / Eval、Spring Boot 4 完整配置、错误码与 ArchUnit 架构边界。
+* **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)** —— 涵盖依赖选型、多模型接入、工具与结构化输出、四阶段拦截器、人机审批、线性会话与无损压缩、工作区安全沙箱、MCP / ACP / Eval、Spring Boot 4 完整配置、错误码与 ArchUnit 架构边界。
 * **[Complete Integration Guide (English)](docs/integration-guide.md)** —— Complete English integration manual.
 * **可运行示例**：[`examples/`](examples/src/main/java/io/github/bubbletea007/ji/examples)（`MinimalAgentExample`、`CompatibleProviderExample`、`AcpStdioExample`）。
 

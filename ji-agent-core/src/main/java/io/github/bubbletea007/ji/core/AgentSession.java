@@ -1,10 +1,7 @@
 package io.github.bubbletea007.ji.core;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -14,7 +11,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -22,16 +18,15 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
-import io.github.bubbletea007.ji.ai.Content;
-import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
 
 /**
  * Stateful multi-turn conversation session bound to an immutable {@link Agent}, backed by a unified
- * {@link History} persistence SPI, a single immutable {@link SessionState} source of truth, and
- * native sticky peer-to-peer {@link Handoff} support.
+ * {@link History} persistence SPI, a single immutable {@link SessionState} source of truth, a
+ * sealed atomic lifecycle gate, and symmetric {@link #resume()} / {@link #resume(ResumeInput)}
+ * durable continuation handles.
  */
 public final class AgentSession implements AgentRunner, AutoCloseable {
     public enum QueueMode {
@@ -69,7 +64,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
     }
 
-    /** Read-only recovery plan derived from the tree and the latest checkpoint. */
+    /** Read-only recovery plan derived from the session log and latest checkpoint. */
     public record PendingExecution(
             PendingPhase phase,
             String logicalRunId,
@@ -122,41 +117,18 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         default void appendUsage(String source, String provider, String modelId, Usage usage) {}
 
-        /**
-         * Whether this history can persist durable checkpoints. Only histories backed by a store
-         * with conditional append support may return {@code true}; in-memory histories must not.
-         */
         default boolean supportsCheckpoint() {
             return false;
         }
 
-        /**
-         * Single-lock read of the raw-branch recovery facts. Defaults to a checkpoint-less view
-         * derived from the message snapshot for in-memory and custom histories.
-         */
         default SessionCheckpoint.View checkpointView() {
             return SessionCheckpoint.View.fromMessages(snapshot());
         }
 
-        /**
-         * Atomically appends a checkpoint only when {@code expectedLeafId} is still the current leaf.
-         *
-         * @return the id of the last appended entry when written, or {@link Optional#empty()} when
-         *     the expected leaf is stale
-         * @throws UnsupportedOperationException when checkpointing is not supported
-         */
         default Optional<String> appendCheckpoint(String expectedLeafId, SessionCheckpoint checkpoint) {
             return appendCheckpoint(expectedLeafId, checkpoint, List.of());
         }
 
-        /**
-         * Atomically appends tool results followed by a checkpoint in one conditional batch. The
-         * results precede the checkpoint so a completed seal is always the last persisted entry.
-         *
-         * @return the id of the checkpoint entry when written, or {@link Optional#empty()} when the
-         *     expected leaf is stale
-         * @throws UnsupportedOperationException when checkpointing is not supported
-         */
         default Optional<String> appendCheckpoint(
                 String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
             throw new UnsupportedOperationException("History does not support checkpoints");
@@ -170,17 +142,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             return reset();
         }
 
-        /**
-         * Runs {@code action} under the backing store/log's per-session lock (if any), establishing
-         * a single global lock order ({@code history lock -> stateLock}) with branch navigation.
-         */
         default <T> T withLock(Supplier<T> action) {
             return action.get();
         }
 
         default void onClose() {}
 
-        /** Releases the session without a user-visible close; defaults to {@link #onClose()}. */
         default void onEvict() {
             onClose();
         }
@@ -238,6 +205,20 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
     }
 
+    private sealed interface Lifecycle permits Lifecycle.Idle, Lifecycle.Running, Lifecycle.Mutating, Lifecycle.Closed {
+        record Idle() implements Lifecycle {}
+
+        record Running(Run run) implements Lifecycle {}
+
+        record Mutating() implements Lifecycle {}
+
+        record Closed() implements Lifecycle {}
+    }
+
+    private static final Lifecycle IDLE = new Lifecycle.Idle();
+    private static final Lifecycle MUTATING = new Lifecycle.Mutating();
+    private static final Lifecycle CLOSED = new Lifecycle.Closed();
+
     private final Agent initialAgent;
     private final AtomicReference<Agent> currentAgent;
     private final AtomicReference<UnaryOperator<List<Message>>> historyViewFilter = new AtomicReference<>();
@@ -247,12 +228,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     private final MessageQueue followUp = new MessageQueue();
     private final CopyOnWriteArrayList<AgentEvent.Listener> listeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<StateListener> stateListeners = new CopyOnWriteArrayList<>();
-    private final SignalBus signalBus = new SignalBus();
     private final ReentrantLock stateLock = new ReentrantLock();
     private final AtomicReference<SessionState> state;
-    private static final Object IDLE = new Object();
-    private static final Object CLOSED = new Object();
-    private final AtomicReference<Object> lifecycle = new AtomicReference<>(IDLE);
+    private final AtomicReference<Lifecycle> lifecycle = new AtomicReference<>(IDLE);
     private final AtomicReference<Throwable> lastError = new AtomicReference<>();
 
     AgentSession(Agent agent, String id, History history, SessionState initialState) {
@@ -382,12 +360,11 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     public boolean isRunning() {
-        return lifecycle.get() instanceof Run;
+        return lifecycle.get() instanceof Lifecycle.Running;
     }
 
     private Run currentRun() {
-        Object current = lifecycle.get();
-        return current instanceof Run run ? run : null;
+        return lifecycle.get() instanceof Lifecycle.Running(var run) ? run : null;
     }
 
     public RuntimeState runtimeState() {
@@ -395,10 +372,6 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         return current != null
                 ? current.runtimeState(lastError.get())
                 : new RuntimeState(false, null, Set.of(), lastError.get());
-    }
-
-    public SignalBus signals() {
-        return signalBus;
     }
 
     public void steer(String text) {
@@ -459,37 +432,50 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (current != null) current.awaitDone();
     }
 
+    /**
+     * Runs {@code action} exclusively while this session is idle (preventing concurrent runs from
+     * starting during {@code fork}, {@code compact}, or {@code reset}).
+     */
+    public <T> T withExclusiveAccess(Supplier<T> action) {
+        Objects.requireNonNull(action, "action");
+        if (!lifecycle.compareAndSet(IDLE, MUTATING)) {
+            Lifecycle current = lifecycle.get();
+            if (current == CLOSED) throw new IllegalStateException("AgentSession is closed");
+            throw new IllegalStateException("AgentSession is already running or mutating");
+        }
+        try {
+            return action.get();
+        } finally {
+            lifecycle.compareAndSet(MUTATING, IDLE);
+        }
+    }
+
     /** Resets conversation history, queues, and restores control back to {@link #initialAgent()}. */
     public boolean reset() {
-        SessionState resetTargetState;
-        stateLock.lock();
-        try {
-            ensureOpen();
-            if (isRunning()) throw new IllegalStateException("AgentSession is running; wait for idle before resetting");
-            resetTargetState = currentAgent.get() != initialAgent ? SessionState.fromAgent(initialAgent) : state.get();
-        } finally {
-            stateLock.unlock();
-        }
-        if (!history.reset(resetTargetState)) return false;
-        clearAllQueues();
-        lastError.set(null);
-        historyViewFilter.set(null);
-        SessionState[] transition = history.withLock(() -> {
-            stateLock.lock();
-            try {
-                if (currentAgent.getAndSet(initialAgent) != initialAgent) {
-                    SessionState previous = state.get();
-                    SessionState next = SessionState.fromAgent(initialAgent);
-                    state.set(next);
-                    return previous.equals(next) ? null : new SessionState[] {previous, next};
+        return withExclusiveAccess(() -> {
+            SessionState resetTargetState =
+                    currentAgent.get() != initialAgent ? SessionState.fromAgent(initialAgent) : state.get();
+            if (!history.reset(resetTargetState)) return false;
+            clearAllQueues();
+            lastError.set(null);
+            historyViewFilter.set(null);
+            SessionState[] transition = history.withLock(() -> {
+                stateLock.lock();
+                try {
+                    if (currentAgent.getAndSet(initialAgent) != initialAgent) {
+                        SessionState previous = state.get();
+                        SessionState next = SessionState.fromAgent(initialAgent);
+                        state.set(next);
+                        return previous.equals(next) ? null : new SessionState[] {previous, next};
+                    }
+                    return null;
+                } finally {
+                    stateLock.unlock();
                 }
-                return null;
-            } finally {
-                stateLock.unlock();
-            }
+            });
+            if (transition != null) notifyStateListeners(transition[0], transition[1]);
+            return true;
         });
-        if (transition != null) notifyStateListeners(transition[0], transition[1]);
-        return true;
     }
 
     public Subscription subscribe(Consumer<AgentEvent> listener) {
@@ -513,312 +499,28 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 .followUpMode(followUp.mode);
     }
 
-    public AgentResponse resume() {
-        return runWithConfig(Run.Config.EMPTY, null, false);
-    }
-
-    /**
-     * Returns empty for a cleanly finished session. A trailing unsealed user message, unpaired tool
-     * call, claimed checkpoint, or unsealed paired tool result is reported as recoverable.
-     */
+    /** Returns empty for a cleanly finished session, or the recoverable state when suspended/interrupted. */
     public Optional<PendingExecution> pendingExecution() {
         ensureOpen();
-        SessionCheckpoint.View view = history.checkpointView();
-        RunRecovery.State state = RunRecovery.state(view);
-        if (state == RunRecovery.State.IDLE) return Optional.empty();
-        SessionCheckpoint checkpoint = view.checkpoint();
-        if (state == RunRecovery.State.SUSPENDED) {
-            SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
-            return Optional.of(new PendingExecution(
-                    PendingPhase.SUSPENDED,
-                    checkpoint.logicalRunId(),
-                    view.leafId(),
-                    recovered.turn(),
-                    recovered.handoffs(),
-                    recovered.runUsageByKey(),
-                    pendingToolCalls(view.unpairedToolCalls()),
-                    checkpoint.approvalDecisions()));
-        }
-        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.CLAIMED) {
-            SessionCheckpoint recovered = withRecoveredProgress(checkpoint, checkpoint.phase(), view);
-            return Optional.of(new PendingExecution(
-                    PendingPhase.INTERRUPTED,
-                    checkpoint.logicalRunId(),
-                    view.leafId(),
-                    recovered.turn(),
-                    recovered.handoffs(),
-                    recovered.runUsageByKey(),
-                    pendingToolCalls(view.unpairedToolCalls()),
-                    checkpoint.approvalDecisions()));
-        }
-        return Optional.of(new PendingExecution(
-                PendingPhase.INTERRUPTED,
-                null,
-                view.leafId(),
-                view.recoveredTurn(),
-                view.recoveredHandoffs(),
-                view.recoveredUsage(),
-                pendingToolCalls(view.unpairedToolCalls()),
-                Map.of()));
+        return SessionRecovery.pendingExecution(history);
     }
 
     /**
-     * Claims a {@link SessionCheckpoint.Phase#SUSPENDED} checkpoint and atomically appends the
-     * caller's decisions and externally completed tool results before the claim. A terminating denial
-     * closes the batch with a {@code COMPLETED} checkpoint and terminal stream instead of claiming
-     * it. Results for calls outside the current unpaired set are ignored; a result and a
-     * {@link Approval.Decision.Denied} for the same call are rejected as conflicting input. The
-     * returned continuation stream's leaf check is a local stale-stream guard, not a cross-host
-     * execution lease.
+     * Resumes queued messages (when idle with queued steering/follow-up) or recovers an
+     * {@code INTERRUPTED} run, returning a one-shot {@link AgentStream}. Rejects {@code SUSPENDED}
+     * sessions (use {@link #resume(ResumeInput)}) and idle sessions with no queued work.
      */
-    public AgentStream submitActions(ResumeInput input) {
+    public AgentStream resume() {
+        return withExclusiveAccess(() -> SessionRecovery.resumeOrRecover(this));
+    }
+
+    /**
+     * Submits caller-supplied external tool results and approval decisions for a {@code SUSPENDED}
+     * checkpoint and returns a one-shot continuation {@link AgentStream}.
+     */
+    public AgentStream resume(ResumeInput input) {
         Objects.requireNonNull(input, "input");
-        ensureOpen();
-        ensureIdle();
-        ensureCheckpointSupport();
-        SessionCheckpoint.View view = history.checkpointView();
-        if (RunRecovery.state(view) != RunRecovery.State.SUSPENDED) {
-            throw new JiException(JiException.Code.SESSION, "No suspended checkpoint to submit actions for");
-        }
-        SessionCheckpoint checkpoint = view.checkpoint();
-        Map<String, Approval.Decision> merged = new LinkedHashMap<>(checkpoint.approvalDecisions());
-        merged.putAll(input.decisions());
-        List<Content.ToolCall> unpairedBefore = view.unpairedToolCalls();
-
-        Set<String> pendingIds = new HashSet<>();
-        for (Content.ToolCall call : unpairedBefore) pendingIds.add(call.id());
-        List<Message.ToolResult> newResults = new ArrayList<>();
-        Set<String> accepted = new HashSet<>();
-        for (Message.ToolResult result : input.toolResults()) {
-            if (!pendingIds.contains(result.toolCallId()) || !accepted.add(result.toolCallId())) continue;
-            if (merged.get(result.toolCallId()) instanceof Approval.Decision.Denied) {
-                throw new IllegalArgumentException("Conflicting ResumeInput: toolCallId '" + result.toolCallId()
-                        + "' has both a ToolResult and a Denied decision");
-            }
-            newResults.add(result);
-        }
-        Set<String> covered = new HashSet<>();
-        for (Message.ToolResult result : newResults) covered.add(result.toolCallId());
-        List<Content.ToolCall> remainingUnpaired = new ArrayList<>();
-        for (Content.ToolCall call : unpairedBefore) {
-            if (!covered.contains(call.id())) remainingUnpaired.add(call);
-        }
-
-        if (hasTerminatingDenial(remainingUnpaired, merged)) {
-            List<Message.ToolResult> allResults = new ArrayList<>(newResults);
-            allResults.addAll(denialSkippedResults(remainingUnpaired, merged));
-            SessionCheckpoint completed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view)
-                    .withDecisions(merged);
-            appendCheckpoint(view.leafId(), completed, allResults, "Checkpoint completion rejected: stale leaf");
-            return terminalStream(completed);
-        }
-
-        SessionCheckpoint claimed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view)
-                .withDecisions(merged);
-        String claimedLeafId =
-                appendCheckpoint(view.leafId(), claimed, newResults, "Checkpoint claim rejected: stale leaf");
-        return continuationStream(claimed, claimedLeafId);
-    }
-
-    /**
-     * Claims an {@code INTERRUPTED} tree (claimed checkpoint, unpaired tool call, or unsealed trailing
-     * user/tool-result) and returns a one-shot continuation stream. Never accepts a
-     * {@code SUSPENDED} checkpoint (use {@link #submitActions(ResumeInput)}) or an idle/empty
-     * session. The returned stream performs only a local leaf check, not cross-host fencing.
-     */
-    public AgentStream recover() {
-        ensureOpen();
-        ensureIdle();
-        ensureCheckpointSupport();
-        SessionCheckpoint.View view = history.checkpointView();
-        RunRecovery.State state = RunRecovery.state(view);
-        if (state == RunRecovery.State.SUSPENDED) {
-            throw new JiException(JiException.Code.SESSION, "Suspended checkpoint requires submitActions()");
-        }
-        if (state == RunRecovery.State.IDLE) {
-            throw new JiException(
-                    JiException.Code.SESSION,
-                    view.hasConversation()
-                            ? "Session is already idle; no recovery needed"
-                            : "Session has no persisted conversation to recover");
-        }
-        SessionCheckpoint checkpoint = view.checkpoint();
-        if (checkpoint != null && checkpoint.phase() == SessionCheckpoint.Phase.COMPLETED) {
-            checkpoint = null;
-        }
-        List<Content.ToolCall> unpaired = view.unpairedToolCalls();
-        Map<String, Approval.Decision> decisions = checkpoint == null ? Map.of() : checkpoint.approvalDecisions();
-
-        if (hasTerminatingDenial(unpaired, decisions)) {
-            return completeTerminal(checkpoint, view, denialSkippedResults(unpaired, decisions));
-        }
-        if (unpaired.isEmpty() && view.tailKind() == SessionCheckpoint.View.TailKind.ASSISTANT) {
-            return completeTerminal(checkpoint, view, List.of());
-        }
-        SessionCheckpoint active = checkpoint == null
-                ? new SessionCheckpoint(
-                        UUID.randomUUID().toString(),
-                        SessionCheckpoint.Phase.CLAIMED,
-                        view.recoveredTurn(),
-                        view.recoveredHandoffs(),
-                        view.recoveredUsage(),
-                        Map.of(),
-                        Map.of())
-                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view);
-        String claimedLeafId =
-                appendCheckpoint(view.leafId(), active, List.of(), "Checkpoint claim rejected: stale leaf");
-        return continuationStream(active, claimedLeafId);
-    }
-
-    private String appendCheckpoint(
-            String leafId, SessionCheckpoint checkpoint, List<Message.ToolResult> results, String staleMessage) {
-        try {
-            return history.appendCheckpoint(leafId, checkpoint, results)
-                    .orElseThrow(() -> new JiException(JiException.Code.SESSION, staleMessage));
-        } catch (UnsupportedOperationException e) {
-            throw new JiException(JiException.Code.INVALID_CONFIG, "History does not support checkpoints", e);
-        }
-    }
-
-    private static List<Message.ToolResult> skippedResults(List<Content.ToolCall> calls, String reason) {
-        List<Message.ToolResult> results = new ArrayList<>(calls.size());
-        for (Content.ToolCall call : calls) {
-            results.add(Message.toolResult(call.id(), call.name(), reason, true));
-        }
-        return results;
-    }
-
-    private static List<Message.ToolResult> denialSkippedResults(
-            List<Content.ToolCall> calls, Map<String, Approval.Decision> decisions) {
-        List<Message.ToolResult> results = new ArrayList<>(calls.size());
-        for (Content.ToolCall call : calls) {
-            Approval.Decision decision = decisions.get(call.id());
-            String reason = decision instanceof Approval.Decision.Denied denied
-                    ? denied.reason()
-                    : "Skipped after terminating denial.";
-            results.add(Message.toolResult(call.id(), call.name(), reason, true));
-        }
-        return results;
-    }
-
-    private void ensureCheckpointSupport() {
-        if (!history.supportsCheckpoint()) {
-            throw new JiException(
-                    JiException.Code.INVALID_CONFIG, "This session's History does not support durable checkpoints");
-        }
-    }
-
-    private static JiException pendingStateError(RunRecovery.State state) {
-        if (state == RunRecovery.State.SUSPENDED) {
-            return new JiException(JiException.Code.SESSION, "Session has a pending checkpoint; use submitActions()");
-        }
-        return new JiException(JiException.Code.SESSION, "Session has pending work; use recover()");
-    }
-
-    private static RuntimeException resumeRejected(SessionCheckpoint.View view) {
-        RunRecovery.State state = RunRecovery.state(view);
-        if (!view.hasConversation()) return new IllegalStateException("No messages to continue from");
-        if (state != RunRecovery.State.IDLE) return pendingStateError(state);
-        return new IllegalStateException("No messages to continue from");
-    }
-
-    private static SessionCheckpoint withRecoveredProgress(
-            SessionCheckpoint checkpoint, SessionCheckpoint.Phase phase, SessionCheckpoint.View view) {
-        int turn = Math.max(checkpoint.turn(), view.recoveredTurn());
-        int handoffs = Math.max(checkpoint.handoffs(), view.recoveredHandoffs());
-        Map<UsageKey, Usage> usage =
-                view.recoveredUsage().isEmpty() ? checkpoint.runUsageByKey() : view.recoveredUsage();
-        return checkpoint.withPhase(phase).withProgress(turn, handoffs, usage);
-    }
-
-    private static List<PendingToolCall> pendingToolCalls(List<Content.ToolCall> calls) {
-        List<PendingToolCall> out = new ArrayList<>(calls.size());
-        for (Content.ToolCall call : calls) out.add(new PendingToolCall(call.id(), call.name(), call.arguments()));
-        return List.copyOf(out);
-    }
-
-    static List<Content.ToolCall> unpairedToolCalls(List<Message> messages) {
-        return SessionCheckpoint.View.unpairedToolCalls(messages);
-    }
-
-    private static boolean hasTerminatingDenial(
-            List<Content.ToolCall> unpaired, Map<String, Approval.Decision> decisions) {
-        for (Content.ToolCall call : unpaired) {
-            if (decisions.get(call.id()) instanceof Approval.Decision.Denied denied && denied.terminate()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private AgentStream completeTerminal(
-            SessionCheckpoint checkpoint, SessionCheckpoint.View view, List<Message.ToolResult> terminalResults) {
-        SessionCheckpoint completed = checkpoint == null
-                ? new SessionCheckpoint(
-                        UUID.randomUUID().toString(),
-                        SessionCheckpoint.Phase.COMPLETED,
-                        view.recoveredTurn(),
-                        view.recoveredHandoffs(),
-                        view.recoveredUsage(),
-                        Map.of(),
-                        Map.of())
-                : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view);
-        appendCheckpoint(view.leafId(), completed, terminalResults, "Checkpoint completion rejected: stale leaf");
-        return terminalStream(completed);
-    }
-
-    private AgentStream terminalStream(SessionCheckpoint completed) {
-        AtomicBoolean consumed = new AtomicBoolean();
-        return new AgentStream(() -> false, currentAgent.get().executor(), config -> {
-            if (!consumed.compareAndSet(false, true)) {
-                throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
-            }
-            return terminalResponse(completed);
-        });
-    }
-
-    private AgentResponse terminalResponse(SessionCheckpoint completed) {
-        List<Message> messages = history.snapshot();
-        Message.Assistant last = null;
-        for (int i = messages.size() - 1; i >= 0; i--) {
-            if (messages.get(i) instanceof Message.Assistant assistant) {
-                last = assistant;
-                break;
-            }
-        }
-        return new AgentResponse(
-                last,
-                List.of(),
-                messages,
-                completed.totalRunUsage(),
-                completed.turn(),
-                Duration.ZERO,
-                AgentResponse.Metrics.EMPTY,
-                completed.logicalRunId(),
-                completed.runUsageByKey(),
-                false);
-    }
-
-    /**
-     * Creates the one-shot continuation handle used by {@link #submitActions} and {@link #recover}.
-     * The leaf check is a local stale-stream guard: it detects a later write through this
-     * {@link History}, but is not a cross-host execution lease.
-     */
-    private AgentStream continuationStream(SessionCheckpoint checkpoint, String claimedLeafId) {
-        AtomicBoolean consumed = new AtomicBoolean();
-        return new AgentStream(
-                        () -> !activeToolNames().isEmpty(), currentAgent.get().executor(), config -> {
-                            if (!consumed.compareAndSet(false, true)) {
-                                throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
-                            }
-                            if (!Objects.equals(history.checkpointView().leafId(), claimedLeafId)) {
-                                throw new JiException(
-                                        JiException.Code.SESSION,
-                                        "Checkpoint claim is stale; reopen or recover the session");
-                            }
-                            return runWithConfig(config, List.of(), false);
-                        })
-                .resumeFrom(checkpoint);
+        return withExclusiveAccess(() -> SessionRecovery.resumeSuspended(this, input));
     }
 
     @Override
@@ -833,7 +535,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
         ensureOpen();
         Run run = new Run(this, config);
-        if (!lifecycle.compareAndSet(IDLE, run)) {
+        Lifecycle running = new Lifecycle.Running(run);
+        if (!lifecycle.compareAndSet(IDLE, running)) {
             run.finish();
             if (lifecycle.get() == CLOSED) throw new IllegalStateException("AgentSession is closed");
             throw new IllegalStateException("AgentSession is already running");
@@ -846,10 +549,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                 SessionCheckpoint.View view = history.checkpointView();
                 if (input != null) {
                     RunRecovery.State state = RunRecovery.state(view);
-                    if (state != RunRecovery.State.IDLE) throw pendingStateError(state);
+                    if (state != RunRecovery.State.IDLE) throw SessionRecovery.pendingStateError(state);
                 } else {
                     switch (RunRecovery.resumeMode(view)) {
-                        case REJECT -> throw resumeRejected(view);
+                        case REJECT -> throw SessionRecovery.resumeRejected(view);
                         case DIRECT -> effectiveInput = List.of();
                         case DRAIN_QUEUED -> {
                             List<Message> queuedSteering = steering.drain();
@@ -860,12 +563,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
                                 List<Message> queuedFollowUp = followUp.drain();
                                 if (!queuedFollowUp.isEmpty()) {
                                     effectiveInput = queuedFollowUp;
-                                } else if (!view.hasConversation()) {
-                                    throw new IllegalStateException("No messages to continue from");
-                                } else if (view.tailKind() == SessionCheckpoint.View.TailKind.ASSISTANT) {
-                                    throw new IllegalStateException("Cannot continue from message role: assistant");
                                 } else {
-                                    throw new IllegalStateException("No queued messages to continue from");
+                                    throw SessionRecovery.resumeRejected(view);
                                 }
                             }
                         }
@@ -877,7 +576,7 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
             lastError.set(error);
             throw error;
         } finally {
-            lifecycle.compareAndSet(run, IDLE);
+            lifecycle.compareAndSet(running, IDLE);
             run.finish();
         }
     }
@@ -887,7 +586,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     List<Message> visibleHistory() {
-        List<Message> base = history.snapshot();
+        return filterHistory(history.snapshot());
+    }
+
+    List<Message> filterHistory(List<Message> base) {
         UnaryOperator<List<Message>> filter = historyViewFilter.get();
         if (filter == null) return base;
         List<Message> filtered = filter.apply(base);
@@ -920,24 +622,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (lifecycle.get() == CLOSED) throw new IllegalStateException("AgentSession is closed");
     }
 
-    /**
-     * Best-effort local fast-fail for state-mutating entry points. This is not cross-host fencing;
-     * a concurrent run start can still race between this read and the lifecycle CAS.
-     */
-    private void ensureIdle() {
-        if (isRunning()) throw new IllegalStateException("AgentSession is already running");
-    }
-
-    /**
-     * Atomically evicts an idle session without emitting a user-visible {@code Closed} event.
-     * Returns {@code false} when the session is running or already closed; an in-flight run is
-     * never aborted. Memory is released only after the caller drops its reference to this session.
-     * This method only performs the lifecycle CAS and {@link History#onEvict()}; only
-     * {@code SessionManager} emits {@code SessionEvent.Evicted}, after releasing its stripe lock.
-     */
+    /** Atomically evicts an idle session without emitting a user-visible {@code Closed} event. */
     public boolean evictIfIdle() {
         if (!lifecycle.compareAndSet(IDLE, CLOSED)) return false;
-        signalBus.close();
         listeners.clear();
         stateListeners.clear();
         history.onEvict();
@@ -946,13 +633,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     @Override
     public void close() {
-        Object previous = lifecycle.getAndSet(CLOSED);
+        Lifecycle previous = lifecycle.getAndSet(CLOSED);
         if (previous == CLOSED) return;
-        if (previous instanceof Run run) {
+        if (previous instanceof Lifecycle.Running(var run)) {
             run.abort();
             if (Thread.currentThread() != run.thread()) run.awaitDone();
         }
-        signalBus.close();
         listeners.clear();
         stateListeners.clear();
         history.onClose();

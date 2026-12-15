@@ -31,7 +31,7 @@ class WorkspaceCommandRunnerTest {
     @Test
     void workspaceInheritsRunnerAndPolicyThroughResolveAndBash() throws Exception {
         RecordingRunner runner = new RecordingRunner();
-        SandboxPolicy policy = SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY);
+        SandboxPolicy policy = SandboxPolicy.host().withNetwork(SandboxPolicy.NetworkAccess.DENY);
         Workspace workspaceBundle =
                 Workspace.allTools(workspace).withCommandRunner(runner).withSandboxPolicy(policy);
 
@@ -65,7 +65,7 @@ class WorkspaceCommandRunnerTest {
 
     @Test
     void workspaceEnvironmentSettingsComeOnlyFromSandboxPolicy() {
-        SandboxPolicy policy = SandboxPolicy.host(workspace).withEnvironment(true, List.of("CUSTOM_SECRET"));
+        SandboxPolicy policy = SandboxPolicy.host().withEnvironment(true, List.of("CUSTOM_SECRET"));
         Workspace bundle = Workspace.allTools(workspace).withSandboxPolicy(policy);
 
         assertThat(bundle.inheritFullBashEnv()).isTrue();
@@ -94,7 +94,7 @@ class WorkspaceCommandRunnerTest {
     }
 
     private static final class RecordingRunner implements CommandRunner {
-        private final Capabilities capabilities = new Capabilities(true, true, true, true);
+        private final Capabilities capabilities = new Capabilities(true, true);
         private Command lastCommand;
         private SandboxPolicy lastPolicy;
 

@@ -1,9 +1,11 @@
 package io.github.bubbletea007.ji.agent;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -14,15 +16,16 @@ import io.github.bubbletea007.ji.ai.SecretRedactor;
 
 /**
  * Default {@link CommandRunner}: executes {@code /bin/sh -c} (or {@code cmd.exe /c}) as the current
- * user. No filesystem confinement, no network isolation; environment scrubbing is a best-effort
- * denylist, not a security boundary.
+ * user with stdin detached to {@code /dev/null} (or {@code NUL}). No filesystem confinement, no
+ * network isolation; environment scrubbing is a best-effort denylist, not a security boundary.
  */
 final class HostCommandRunner implements CommandRunner {
     static final HostCommandRunner INSTANCE = new HostCommandRunner();
+    static final int MAX_OUTPUT_CHARS = 50_000;
 
-    private static final int MAX_OUTPUT_CHARS = 50_000;
     private static final boolean IS_WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    private static final File DEV_NULL = new File(IS_WINDOWS ? "NUL" : "/dev/null");
 
     private HostCommandRunner() {}
 
@@ -32,42 +35,52 @@ final class HostCommandRunner implements CommandRunner {
     }
 
     @Override
+    @SuppressWarnings("try")
     public Result run(
             Command command, SandboxPolicy policy, CancellationToken cancellation, Consumer<String> progress) {
-        cancellation.throwIfCancelled();
+        Objects.requireNonNull(command, "command");
+        SandboxPolicy effectivePolicy = policy == null ? SandboxPolicy.host() : policy;
+        CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
+        SandboxPolicy.validate(effectivePolicy, capabilities());
+        cancel.throwIfCancelled();
+
         ProcessBuilder builder = IS_WINDOWS
                 ? new ProcessBuilder("cmd.exe", "/c", command.commandLine())
                 : new ProcessBuilder("/bin/sh", "-c", command.commandLine());
-        builder.directory(command.workingDirectory().toFile()).redirectErrorStream(true);
-        if (!policy.inheritEnvironment()) {
-            SecretRedactor.scrubEnvironment(builder.environment(), policy.environmentAllowlist());
+        builder.directory(command.workingDirectory().toFile())
+                .redirectInput(ProcessBuilder.Redirect.from(DEV_NULL))
+                .redirectErrorStream(true);
+        if (!effectivePolicy.inheritEnvironment()) {
+            SecretRedactor.scrubEnvironment(builder.environment(), effectivePolicy.environmentAllowlist());
         }
 
         Process process = null;
         try {
             process = builder.start();
             Process started = process;
+            OutputCapture capture = new OutputCapture();
             CompletableFuture<String> outputFuture = new CompletableFuture<>();
-            Thread.ofVirtual()
-                    .name("ji-bash-reader")
-                    .start(() -> outputFuture.complete(readCappedStream(started, progress)));
+            Thread.ofVirtual().name("ji-bash-reader").start(() -> {
+                try {
+                    readCappedStream(started, capture, progress);
+                } finally {
+                    outputFuture.complete(capture.snapshot());
+                }
+            });
 
-            long timeoutMillis = Math.max(1, policy.maxDuration().toMillis());
-            try (CancellationToken.Subscription ignored = cancellation.onCancel(() -> killProcessTree(started))) {
+            long timeoutMillis = Math.max(1, effectivePolicy.maxDuration().toMillis());
+            try (CancellationToken.Subscription ignored = cancel.onCancel(() -> killProcessTree(started))) {
                 boolean finished = process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS);
-                if (cancellation.isCancelled()) {
+                if (cancel.isCancelled()) {
                     killProcessTree(process);
                     throw new JiException(JiException.Code.ABORTED, "Command aborted");
                 }
                 if (!finished) {
                     killProcessTree(process);
-                    String partial = outputFuture
-                            .completeOnTimeout("", 1, TimeUnit.SECONDS)
-                            .join();
+                    String partial = awaitOutput(outputFuture, capture, 1);
                     return new Result(-1, partial, true);
                 }
-                String output =
-                        outputFuture.completeOnTimeout("", 2, TimeUnit.SECONDS).join();
+                String output = awaitOutput(outputFuture, capture, 2);
                 return new Result(process.exitValue(), output, false);
             }
         } catch (InterruptedException e) {
@@ -80,28 +93,31 @@ final class HostCommandRunner implements CommandRunner {
         }
     }
 
-    private static String readCappedStream(Process process, Consumer<String> progress) {
-        StringBuilder buffer = new StringBuilder();
-        long dropped = 0;
+    private static String awaitOutput(CompletableFuture<String> future, OutputCapture capture, long seconds) {
+        try {
+            return future.get(seconds, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return capture.snapshot();
+        }
+    }
+
+    private static void readCappedStream(Process process, OutputCapture capture, Consumer<String> progress) {
         try (InputStreamReader reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
             char[] chunk = new char[4096];
             int read;
             while ((read = reader.read(chunk)) != -1) {
-                int remaining = MAX_OUTPUT_CHARS - buffer.length();
-                if (remaining > 0) {
-                    int take = Math.min(remaining, read);
-                    if (progress != null) progress.accept(new String(chunk, 0, take));
-                    buffer.append(chunk, 0, take);
-                    dropped += read - take;
-                } else {
-                    dropped += read;
+                String emitted = capture.append(chunk, read);
+                if (emitted != null && progress != null) {
+                    try {
+                        progress.accept(emitted);
+                    } catch (RuntimeException ignored) {
+                        // Observer errors must never abort command output capture.
+                    }
                 }
             }
         } catch (IOException ignored) {
             // Stream closed by process termination; return whatever was captured.
         }
-        if (dropped > 0) buffer.append("\n... [truncated ").append(dropped).append(" chars]");
-        return buffer.toString();
     }
 
     private static void killProcessTree(Process process) {
@@ -111,5 +127,32 @@ final class HostCommandRunner implements CommandRunner {
             // Best effort.
         }
         process.destroyForcibly();
+        try {
+            process.getInputStream().close();
+        } catch (IOException ignored) {
+            // Best effort to unblock reader thread if a reparented grandchild inherited stdout.
+        }
+    }
+
+    private static final class OutputCapture {
+        private final StringBuilder buffer = new StringBuilder();
+        private long dropped;
+
+        synchronized String append(char[] chunk, int read) {
+            int remaining = MAX_OUTPUT_CHARS - buffer.length();
+            if (remaining > 0) {
+                int take = Math.min(remaining, read);
+                buffer.append(chunk, 0, take);
+                dropped += read - take;
+                return new String(chunk, 0, take);
+            }
+            dropped += read;
+            return null;
+        }
+
+        synchronized String snapshot() {
+            if (dropped <= 0) return buffer.toString();
+            return buffer + "\n... [truncated " + dropped + " chars]";
+        }
     }
 }

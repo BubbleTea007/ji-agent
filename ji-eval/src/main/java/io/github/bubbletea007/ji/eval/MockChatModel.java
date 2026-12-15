@@ -118,6 +118,7 @@ public final class MockChatModel implements ChatModel {
     public MockChatModel reset() {
         queue.clear();
         recordedRequests.clear();
+        fallbackHandler = null;
         return this;
     }
 

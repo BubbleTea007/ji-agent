@@ -1,12 +1,17 @@
 package io.github.bubbletea007.ji.session;
 
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Append-only persistent storage SPI for {@link SessionHeader}s and {@link SessionEntry} trees. */
+/** Append-only linear persistence SPI for {@link SessionHeader}s and {@link SessionEntry} journals. */
 public interface SessionStore {
-    /** Header and entries loaded together so callers can avoid duplicate full scans. */
+    /** Header and entries loaded together so callers avoid duplicate scans. */
     record SessionData(Optional<SessionHeader> header, List<SessionEntry> entries) {
         public SessionData {
             header = header == null ? Optional.empty() : header;
@@ -20,10 +25,6 @@ public interface SessionStore {
 
     List<SessionEntry> load(String sessionId);
 
-    /**
-     * Loads the header and entries in one logical read. Stores that can scan a single file should
-     * override this to avoid calling {@link #loadHeader(String)} and {@link #load(String)} twice.
-     */
     default SessionData loadSession(String sessionId) {
         return new SessionData(loadHeader(sessionId), load(sessionId));
     }
@@ -43,53 +44,36 @@ public interface SessionStore {
         return Optional.empty();
     }
 
+    /** Writes an initial header if absent. */
     default void writeHeader(String sessionId, SessionHeader header) {}
 
-    /**
-     * Returns the last-modified timestamp for {@code sessionId} without forcing a full entry scan
-     * when the backing store can answer in O(1) (for example via file mtime).
-     */
+    /** Updates an existing header's metadata (e.g., title); defaults to {@link #writeHeader}. */
+    default void updateHeader(String sessionId, SessionHeader header) {
+        writeHeader(sessionId, header);
+    }
+
     default Optional<Instant> lastUpdatedAt(String sessionId) {
         List<SessionEntry> entries = load(sessionId);
         if (!entries.isEmpty()) return Optional.ofNullable(entries.getLast().timestamp());
         return loadHeader(sessionId).map(SessionHeader::timestamp);
     }
 
-    /**
-     * Whether this store can atomically append only when {@code expectedLeafId} is still a
-     * childless leaf. Stores returning {@code false} must not be used for durable suspend/resume.
-     */
+    /** Whether this store supports atomic O(1) tail-leaf conditional append for durable checkpoints. */
     default boolean supportsConditionalAppend() {
         return false;
     }
 
     /**
-     * Atomically appends {@code entries} only when {@code expectedLeafId} is a childless leaf in
-     * the active session tree. A {@code null} expected leaf is valid only for an empty session (no
-     * entries; a header is not an entry). This is a branch-local conditional append: it does not
-     * provide a cross-branch or cross-host single-writer lease.
-     *
-     * @return {@code true} when appended, {@code false} when the expected leaf is stale
-     * @throws UnsupportedOperationException when {@link #supportsConditionalAppend()} is false
+     * Atomically appends {@code entries} only when {@code expectedLeafId} matches the current last
+     * entry id ({@code null} only when the session has no entries yet).
      */
     default boolean appendIfLeaf(String sessionId, String expectedLeafId, List<? extends SessionEntry> entries) {
         throw new UnsupportedOperationException("SessionStore does not support conditional append");
     }
 
-    /** Whether this store can fence concurrent writers across hosts. JSONL is single-host only. */
-    default boolean leaseSupported() {
-        return false;
-    }
-
-    private static boolean isChildlessLeaf(List<SessionEntry> entries, String expectedLeafId) {
+    private static boolean matchesTail(List<SessionEntry> entries, String expectedLeafId) {
         if (entries == null || entries.isEmpty()) return expectedLeafId == null;
-        if (expectedLeafId == null) return false;
-        boolean found = false;
-        for (SessionEntry entry : entries) {
-            if (expectedLeafId.equals(entry.id())) found = true;
-            if (expectedLeafId.equals(entry.parentId())) return false;
-        }
-        return found;
+        return Objects.equals(entries.getLast().id(), expectedLeafId);
     }
 
     static SessionStore inMemory() {
@@ -110,6 +94,14 @@ public interface SessionStore {
                 if (headers.putIfAbsent(id, header) == null) {
                     updatedAt.putIfAbsent(id, header.timestamp());
                 }
+            }
+
+            @Override
+            public void updateHeader(String id, SessionHeader header) {
+                Objects.requireNonNull(id, "sessionId");
+                Objects.requireNonNull(header, "header");
+                headers.put(id, header);
+                updatedAt.put(id, Instant.now());
             }
 
             @Override
@@ -168,7 +160,7 @@ public interface SessionStore {
                 List<SessionEntry> copy = List.copyOf(Objects.requireNonNull(entries, "entries"));
                 boolean[] appended = {false};
                 data.compute(id, (k, list) -> {
-                    if (!isChildlessLeaf(list, expectedLeafId)) return list;
+                    if (!matchesTail(list, expectedLeafId)) return list;
                     List<SessionEntry> target = list != null ? list : new ArrayList<>();
                     target.addAll(copy);
                     if (!copy.isEmpty()) updatedAt.put(id, copy.getLast().timestamp());

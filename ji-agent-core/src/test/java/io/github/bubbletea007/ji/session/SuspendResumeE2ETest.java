@@ -22,7 +22,6 @@ import io.github.bubbletea007.ji.core.AgentSession.PendingToolCall;
 import io.github.bubbletea007.ji.core.AgentSession.ResumeInput;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Approval;
-import io.github.bubbletea007.ji.core.Interceptors;
 import io.github.bubbletea007.ji.core.ToolResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,8 +46,9 @@ class SuspendResumeE2ETest {
                 .enqueueText("done");
         Agent agent = Agent.builder(model)
                 .tool(readTool())
-                .interceptor(Interceptors.suspendOn(
-                        call -> "read".equals(call.toolCall().name())))
+                .interceptor(Approval.durable()
+                        .when(call -> "read".equals(call.toolCall().name()))
+                        .build())
                 .build();
         List<SessionEvent> events = new ArrayList<>();
 
@@ -69,7 +69,7 @@ class SuspendResumeE2ETest {
             assertThatThrownBy(() -> session.run("again"))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("pending");
-            assertThatThrownBy(session::resume).isInstanceOf(JiException.class).hasMessageContaining("pending");
+            assertThatThrownBy(session::resume).isInstanceOf(JiException.class).hasMessageContaining("suspended");
 
             assertThat(manager.evictIfIdle("e2e")).isTrue();
             assertThat(events).anyMatch(SessionEvent.Evicted.class::isInstance);
@@ -80,7 +80,7 @@ class SuspendResumeE2ETest {
                     .extracting(AgentSession.PendingExecution::phase)
                     .isEqualTo(PendingPhase.SUSPENDED);
 
-            AgentResponse resumed = reopened.submitActions(
+            AgentResponse resumed = reopened.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
 
@@ -106,8 +106,9 @@ class SuspendResumeE2ETest {
         Agent agent = Agent.builder(model)
                 .tool(readTool())
                 .tool(listTool())
-                .interceptor(Interceptors.suspendOn(
-                        call -> "read".equals(call.toolCall().name())))
+                .interceptor(Approval.durable()
+                        .when(call -> "read".equals(call.toolCall().name()))
+                        .build())
                 .toolExecutionMode(Agent.ToolExecutionMode.PARALLEL)
                 .build();
 
@@ -126,7 +127,7 @@ class SuspendResumeE2ETest {
                     .extracting(Message.ToolResult::toolCallId)
                     .containsExactly("c2");
 
-            AgentResponse resumed = session.submitActions(
+            AgentResponse resumed = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
 
@@ -148,8 +149,9 @@ class SuspendResumeE2ETest {
                 .enqueueText("done");
         Agent agent = Agent.builder(model)
                 .tool(readTool())
-                .interceptor(Interceptors.suspendOn(
-                        call -> "read".equals(call.toolCall().name())))
+                .interceptor(Approval.durable()
+                        .when(call -> "read".equals(call.toolCall().name()))
+                        .build())
                 .build();
 
         try (SessionManager manager =
@@ -157,7 +159,7 @@ class SuspendResumeE2ETest {
             AgentSession session = manager.open("external");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse resumed = session.submitActions(new ResumeInput(
+            AgentResponse resumed = session.resume(new ResumeInput(
                             List.of(Message.toolResult("c1", "read", "client result", false)), Map.of()))
                     .complete();
 

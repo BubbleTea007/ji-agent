@@ -17,14 +17,10 @@ import io.github.bubbletea007.ji.ai.JiException;
  * {@link #validate(SandboxPolicy, CommandRunner.Capabilities)} rather than silently downgrade.
  *
  * <p>Empty {@code writableRoots}/{@code readOnlyRoots} mean "no filesystem restriction requested".
- * {@link NetworkAccess#ALLOW} is the default and preserves the historical {@code bash} behaviour.
- *
- * <p>{@link #workingDirectory()} is the policy's default directory. The actual process directory is
- * {@link CommandRunner.Command#workingDirectory()}, which {@code StandardTools.bash} binds to the
- * effective workspace path.
+ * {@link NetworkAccess#ALLOW} is the default. The working directory is carried per-invocation on
+ * {@link CommandRunner.Command#workingDirectory()}.
  */
 public record SandboxPolicy(
-        Path workingDirectory,
         Set<Path> writableRoots,
         Set<Path> readOnlyRoots,
         NetworkAccess network,
@@ -38,9 +34,6 @@ public record SandboxPolicy(
     }
 
     public SandboxPolicy {
-        workingDirectory = Objects.requireNonNull(workingDirectory, "workingDirectory")
-                .toAbsolutePath()
-                .normalize();
         writableRoots = normalize(writableRoots);
         readOnlyRoots = normalize(readOnlyRoots);
         network = network == null ? NetworkAccess.ALLOW : network;
@@ -52,58 +45,27 @@ public record SandboxPolicy(
     }
 
     /** Unconfined host policy: no filesystem restriction, network allowed, best-effort env filtering. */
-    public static SandboxPolicy host(Path workingDirectory) {
-        return new SandboxPolicy(
-                workingDirectory, Set.of(), Set.of(), NetworkAccess.ALLOW, false, Set.of(), Duration.ofSeconds(60));
-    }
-
-    public SandboxPolicy withWorkingDirectory(Path directory) {
-        return new SandboxPolicy(
-                directory,
-                writableRoots,
-                readOnlyRoots,
-                network,
-                inheritEnvironment,
-                environmentAllowlist,
-                maxDuration);
+    public static SandboxPolicy host() {
+        return new SandboxPolicy(Set.of(), Set.of(), NetworkAccess.ALLOW, false, Set.of(), Duration.ofSeconds(60));
     }
 
     public SandboxPolicy withNetwork(NetworkAccess access) {
         return new SandboxPolicy(
-                workingDirectory,
-                writableRoots,
-                readOnlyRoots,
-                access,
-                inheritEnvironment,
-                environmentAllowlist,
-                maxDuration);
+                writableRoots, readOnlyRoots, access, inheritEnvironment, environmentAllowlist, maxDuration);
     }
 
     public SandboxPolicy withWritableRoots(Collection<Path> roots) {
         return new SandboxPolicy(
-                workingDirectory,
-                normalize(roots),
-                readOnlyRoots,
-                network,
-                inheritEnvironment,
-                environmentAllowlist,
-                maxDuration);
+                normalize(roots), readOnlyRoots, network, inheritEnvironment, environmentAllowlist, maxDuration);
     }
 
     public SandboxPolicy withReadOnlyRoots(Collection<Path> roots) {
         return new SandboxPolicy(
-                workingDirectory,
-                writableRoots,
-                normalize(roots),
-                network,
-                inheritEnvironment,
-                environmentAllowlist,
-                maxDuration);
+                writableRoots, normalize(roots), network, inheritEnvironment, environmentAllowlist, maxDuration);
     }
 
     public SandboxPolicy withEnvironment(boolean inherit, Collection<String> allowlist) {
         return new SandboxPolicy(
-                workingDirectory,
                 writableRoots,
                 readOnlyRoots,
                 network,
@@ -114,13 +76,7 @@ public record SandboxPolicy(
 
     public SandboxPolicy withMaxDuration(Duration duration) {
         return new SandboxPolicy(
-                workingDirectory,
-                writableRoots,
-                readOnlyRoots,
-                network,
-                inheritEnvironment,
-                environmentAllowlist,
-                duration);
+                writableRoots, readOnlyRoots, network, inheritEnvironment, environmentAllowlist, duration);
     }
 
     public boolean requiresFilesystemIsolation() {
@@ -136,7 +92,9 @@ public record SandboxPolicy(
      * Environment filtering is intentionally not validated: it is a best-effort hygiene measure,
      * never an isolation boundary.
      */
-    static void validate(SandboxPolicy policy, CommandRunner.Capabilities capabilities) {
+    public static void validate(SandboxPolicy policy, CommandRunner.Capabilities capabilities) {
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(capabilities, "capabilities");
         if (policy.requiresNetworkIsolation() && !capabilities.networkIsolation()) {
             throw new JiException(
                     JiException.Code.INVALID_CONFIG,

@@ -49,7 +49,23 @@ public interface AgentInterceptor {
     /** Composes this interceptor before {@code after} across all four lifecycle stages. */
     default AgentInterceptor andThen(AgentInterceptor after) {
         Objects.requireNonNull(after, "after");
-        return Run.compose(this, after);
+        List<AgentInterceptor> members = new ArrayList<>(4);
+        flattenInto(List.of(this, after), members);
+        return new CompositeInterceptor(List.copyOf(members));
+    }
+
+    static List<AgentInterceptor> flatten(List<AgentInterceptor> first, List<AgentInterceptor> second) {
+        List<AgentInterceptor> all = new ArrayList<>(first.size() + second.size());
+        flattenInto(first, all);
+        flattenInto(second, all);
+        return List.copyOf(all);
+    }
+
+    private static void flattenInto(List<AgentInterceptor> source, List<AgentInterceptor> target) {
+        for (AgentInterceptor i : source) {
+            if (i instanceof CompositeInterceptor c) target.addAll(c.members);
+            else target.add(i);
+        }
     }
 
     static AgentInterceptor aroundRun(BiFunction<RunCall, Chain<RunCall, AgentResponse>, AgentResponse> fn) {
@@ -111,11 +127,6 @@ public interface AgentInterceptor {
         return aroundTurn((call, next) -> next.proceed(Objects.requireNonNullElse(transform.apply(call), call)));
     }
 
-    static AgentInterceptor afterTurn(UnaryOperator<TurnOutcome> handler) {
-        Objects.requireNonNull(handler, "handler");
-        return afterTurn((call, outcome) -> handler.apply(outcome));
-    }
-
     static AgentInterceptor afterTurn(BiFunction<TurnCall, TurnOutcome, TurnOutcome> handler) {
         Objects.requireNonNull(handler, "handler");
         return aroundTurn((call, next) -> {
@@ -160,33 +171,27 @@ public interface AgentInterceptor {
     }
 
     final class RunCall {
-        private final String sessionId;
+        private final CallMeta meta;
         private final Agent agent;
         private final List<Message> inputMessages;
         private final String systemPrompt;
         private final List<Message> injectedMessages;
-        private final CancellationToken cancellation;
-        private final RunContext context;
 
         RunCall(
-                String sessionId,
+                CallMeta meta,
                 Agent agent,
                 List<Message> inputMessages,
                 String systemPrompt,
-                List<Message> injectedMessages,
-                CancellationToken cancellation,
-                RunContext context) {
-            this.sessionId = sessionId;
+                List<Message> injectedMessages) {
+            this.meta = meta;
             this.agent = Objects.requireNonNull(agent, "agent");
             this.inputMessages = inputMessages == null ? List.of() : List.copyOf(inputMessages);
             this.systemPrompt = systemPrompt == null ? "" : systemPrompt;
             this.injectedMessages = injectedMessages == null ? List.of() : List.copyOf(injectedMessages);
-            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.context = context == null ? new RunContext() : context;
         }
 
         public String sessionId() {
-            return sessionId;
+            return meta.sessionId();
         }
 
         public Agent agent() {
@@ -206,19 +211,23 @@ public interface AgentInterceptor {
         }
 
         public CancellationToken cancellation() {
-            return cancellation;
+            return meta.cancellation();
         }
 
         public RunContext context() {
-            return context;
+            return meta.context();
+        }
+
+        public void reportError(Throwable error) {
+            meta.reportError(error);
         }
 
         public RunCall withInputMessages(List<Message> updated) {
-            return new RunCall(sessionId, agent, updated, systemPrompt, injectedMessages, cancellation, context);
+            return new RunCall(meta, agent, updated, systemPrompt, injectedMessages);
         }
 
         public RunCall withSystemPrompt(String updated) {
-            return new RunCall(sessionId, agent, inputMessages, updated, injectedMessages, cancellation, context);
+            return new RunCall(meta, agent, inputMessages, updated, injectedMessages);
         }
 
         public RunCall appendSystemPrompt(String section) {
@@ -229,55 +238,35 @@ public interface AgentInterceptor {
         public RunCall injectContext(Message... extra) {
             return extra == null || extra.length == 0
                     ? this
-                    : new RunCall(
-                            sessionId,
-                            agent,
-                            inputMessages,
-                            systemPrompt,
-                            append(injectedMessages, extra),
-                            cancellation,
-                            context);
+                    : new RunCall(meta, agent, inputMessages, systemPrompt, append(injectedMessages, extra));
         }
 
         @Override
         public String toString() {
-            return "RunCall[sessionId=" + sessionId + ", model="
+            return "RunCall[sessionId=" + meta.sessionId() + ", model="
                     + agent.model().info().id() + ", inputMessages=" + inputMessages.size() + "]";
         }
     }
 
     final class TurnCall {
-        private final String sessionId;
-        private final int turn;
+        private final CallMeta meta;
         private final SessionState state;
         private final List<Message> pendingMessages;
         private final Optional<TurnOutcome> previousTurn;
-        private final CancellationToken cancellation;
-        private final RunContext context;
 
-        TurnCall(
-                String sessionId,
-                int turn,
-                SessionState state,
-                List<Message> pendingMessages,
-                Optional<TurnOutcome> previousTurn,
-                CancellationToken cancellation,
-                RunContext context) {
-            this.sessionId = sessionId;
-            this.turn = turn;
+        TurnCall(CallMeta meta, SessionState state, List<Message> pendingMessages, Optional<TurnOutcome> previousTurn) {
+            this.meta = meta;
             this.state = Objects.requireNonNull(state, "state");
             this.pendingMessages = pendingMessages == null ? List.of() : List.copyOf(pendingMessages);
             this.previousTurn = previousTurn == null ? Optional.empty() : previousTurn;
-            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.context = context == null ? new RunContext() : context;
         }
 
         public String sessionId() {
-            return sessionId;
+            return meta.sessionId();
         }
 
         public int turn() {
-            return turn;
+            return meta.turn();
         }
 
         public SessionState state() {
@@ -293,22 +282,15 @@ public interface AgentInterceptor {
         }
 
         public CancellationToken cancellation() {
-            return cancellation;
+            return meta.cancellation();
         }
 
         public RunContext context() {
-            return context;
+            return meta.context();
         }
 
         public TurnCall withState(SessionState updated) {
-            return new TurnCall(
-                    sessionId,
-                    turn,
-                    Objects.requireNonNull(updated, "updated"),
-                    pendingMessages,
-                    previousTurn,
-                    cancellation,
-                    context);
+            return new TurnCall(meta, Objects.requireNonNull(updated, "updated"), pendingMessages, previousTurn);
         }
 
         public TurnCall withState(UnaryOperator<SessionState> transform) {
@@ -316,7 +298,7 @@ public interface AgentInterceptor {
         }
 
         public TurnCall withPendingMessages(List<Message> updated) {
-            return new TurnCall(sessionId, turn, state, updated, previousTurn, cancellation, context);
+            return new TurnCall(meta, state, updated, previousTurn);
         }
 
         public TurnCall injectMessages(Message... extra) {
@@ -325,7 +307,7 @@ public interface AgentInterceptor {
 
         @Override
         public String toString() {
-            return "TurnCall[sessionId=" + sessionId + ", turn=" + turn + "]";
+            return "TurnCall[sessionId=" + meta.sessionId() + ", turn=" + meta.turn() + "]";
         }
     }
 
@@ -337,46 +319,26 @@ public interface AgentInterceptor {
             END
         }
 
-        private final String sessionId;
-        private final int turn;
         private final Message.Assistant assistant;
         private final List<Message.ToolResult> toolResults;
         private final List<Message> history;
         private final Usage cumulativeUsage;
-        private final CancellationToken cancellation;
-        private final RunContext context;
         private final Action action;
         private final List<Message> followUpMessages;
 
         TurnOutcome(
-                String sessionId,
-                int turn,
                 Message.Assistant assistant,
                 List<Message.ToolResult> toolResults,
                 List<Message> history,
                 Usage cumulativeUsage,
-                CancellationToken cancellation,
-                RunContext context,
                 Action action,
                 List<Message> followUpMessages) {
-            this.sessionId = sessionId;
-            this.turn = turn;
             this.assistant = assistant;
             this.toolResults = toolResults == null ? List.of() : List.copyOf(toolResults);
             this.history = history == null ? List.of() : List.copyOf(history);
             this.cumulativeUsage = cumulativeUsage == null ? Usage.ZERO : cumulativeUsage;
-            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.context = context == null ? new RunContext() : context;
             this.action = action == null ? Action.DEFAULT : action;
             this.followUpMessages = followUpMessages == null ? List.of() : List.copyOf(followUpMessages);
-        }
-
-        public String sessionId() {
-            return sessionId;
-        }
-
-        public int turn() {
-            return turn;
         }
 
         public Message.Assistant assistant() {
@@ -395,14 +357,6 @@ public interface AgentInterceptor {
             return cumulativeUsage;
         }
 
-        public CancellationToken cancellation() {
-            return cancellation;
-        }
-
-        public RunContext context() {
-            return context;
-        }
-
         public Action action() {
             return action;
         }
@@ -412,17 +366,7 @@ public interface AgentInterceptor {
         }
 
         public TurnOutcome withAction(Action nextAction, List<Message> nextFollowUps) {
-            return new TurnOutcome(
-                    sessionId,
-                    turn,
-                    assistant,
-                    toolResults,
-                    history,
-                    cumulativeUsage,
-                    cancellation,
-                    context,
-                    nextAction,
-                    nextFollowUps);
+            return new TurnOutcome(assistant, toolResults, history, cumulativeUsage, nextAction, nextFollowUps);
         }
 
         public TurnOutcome end() {
@@ -443,7 +387,7 @@ public interface AgentInterceptor {
 
         @Override
         public String toString() {
-            return "TurnOutcome[sessionId=" + sessionId + ", turn=" + turn + ", action=" + action + "]";
+            return "TurnOutcome[action=" + action + ", toolResults=" + toolResults.size() + "]";
         }
     }
 
@@ -452,40 +396,31 @@ public interface AgentInterceptor {
                 Supplier<List<Message>> persistedHistory,
                 BiFunction<Compaction.Request, Supplier<Compaction>, Optional<List<Message>>> dispatch) {}
 
-        private final String sessionId;
-        private final int turn;
+        private final CallMeta meta;
         private final ChatModel model;
         private final ChatModel.Request request;
         private final List<AgentTool<?>> tools;
-        private final CancellationToken cancellation;
-        private final RunContext context;
         private final CompactionBinding compactionBinding;
 
         ModelCall(
-                String sessionId,
-                int turn,
+                CallMeta meta,
                 ChatModel model,
                 ChatModel.Request request,
                 List<AgentTool<?>> tools,
-                CancellationToken cancellation,
-                RunContext context,
                 CompactionBinding compactionBinding) {
-            this.sessionId = sessionId;
-            this.turn = turn;
+            this.meta = meta;
             this.model = Objects.requireNonNull(model, "model");
             this.request = Objects.requireNonNull(request, "request");
             this.tools = tools == null ? List.of() : List.copyOf(tools);
-            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.context = context == null ? new RunContext() : context;
             this.compactionBinding = compactionBinding;
         }
 
         public String sessionId() {
-            return sessionId;
+            return meta.sessionId();
         }
 
         public int turn() {
-            return turn;
+            return meta.turn();
         }
 
         public ChatModel model() {
@@ -501,36 +436,25 @@ public interface AgentInterceptor {
         }
 
         public CancellationToken cancellation() {
-            return cancellation;
+            return meta.cancellation();
         }
 
         public RunContext context() {
-            return context;
+            return meta.context();
         }
 
         public ModelCall withModel(ChatModel other) {
             Objects.requireNonNull(other, "other");
             return new ModelCall(
-                    sessionId,
-                    turn,
+                    meta,
                     other,
-                    new ChatModel.Request(other.info(), request.prompt(), request.options(), sessionId),
+                    new ChatModel.Request(other.info(), request.prompt(), request.options(), meta.sessionId()),
                     tools,
-                    cancellation,
-                    context,
                     compactionBinding);
         }
 
         public ModelCall withRequest(ChatModel.Request updated) {
-            return new ModelCall(
-                    sessionId,
-                    turn,
-                    model,
-                    Objects.requireNonNull(updated, "updated"),
-                    tools,
-                    cancellation,
-                    context,
-                    compactionBinding);
+            return new ModelCall(meta, model, Objects.requireNonNull(updated, "updated"), tools, compactionBinding);
         }
 
         /** Replaces tools active for this turn (both declared to the model and executable). */
@@ -541,13 +465,10 @@ public interface AgentInterceptor {
                 merged.put(Objects.requireNonNull(t, "tool").name(), t);
             List<AgentTool<?>> nextTools = List.copyOf(merged.values());
             return new ModelCall(
-                    sessionId,
-                    turn,
+                    meta,
                     model,
                     request.withPrompt(request.prompt().withTools(AgentTool.declarations(nextTools))),
                     nextTools,
-                    cancellation,
-                    context,
                     compactionBinding);
         }
 
@@ -561,14 +482,9 @@ public interface AgentInterceptor {
 
         public ModelCall compact(Compaction compaction) {
             Objects.requireNonNull(compaction, "compaction");
-            return compact(Compaction.Request.manual(cancellation), ignored -> compaction);
+            return compact(Compaction.Request.manual(meta.cancellation()), ignored -> compaction);
         }
 
-        /**
-         * Triggers compaction with a lazy {@code summarizer} evaluated only if no
-         * {@code SessionInterceptor} vetoes or overrides it, computing indices against the true
-         * persisted history.
-         */
         public ModelCall compact(Compaction.Request compactionRequest, Function<List<Message>, Compaction> summarizer) {
             Objects.requireNonNull(compactionRequest, "compactionRequest");
             Objects.requireNonNull(summarizer, "summarizer");
@@ -591,66 +507,51 @@ public interface AgentInterceptor {
 
         @Override
         public String toString() {
-            return "ModelCall[sessionId=" + sessionId + ", turn=" + turn + ", model="
+            return "ModelCall[sessionId=" + meta.sessionId() + ", turn=" + meta.turn() + ", model="
                     + model.info().id() + ", tools=" + tools.size() + "]";
         }
     }
 
     final class ToolCall {
-        private final String sessionId;
-        private final int turn;
+        private final CallMeta meta;
         private final String parentToolCallId;
         private final Content.ToolCall toolCall;
         private final AgentTool<?> tool;
         private final Map<String, Object> arguments;
-        private final CancellationToken cancellation;
-        private final RunContext context;
         private final Approval.Decision resumedDecision;
 
         /** Convenience factory for interceptor unit tests and synthetic tool calls. */
         public static ToolCall of(String sessionId, int turn, Content.ToolCall toolCall) {
-            return new ToolCall(sessionId, turn, null, toolCall, null, Map.of(), null, new RunContext(), null);
+            return new ToolCall(
+                    new CallMeta(sessionId, turn, CancellationToken.none(), new RunContext(), Agent.NOOP_ERROR_HANDLER),
+                    null,
+                    toolCall,
+                    null,
+                    Map.of(),
+                    null);
         }
 
         ToolCall(
-                String sessionId,
-                int turn,
+                CallMeta meta,
                 String parentToolCallId,
                 Content.ToolCall toolCall,
                 AgentTool<?> tool,
                 Map<String, Object> arguments,
-                CancellationToken cancellation,
-                RunContext context) {
-            this(sessionId, turn, parentToolCallId, toolCall, tool, arguments, cancellation, context, null);
-        }
-
-        ToolCall(
-                String sessionId,
-                int turn,
-                String parentToolCallId,
-                Content.ToolCall toolCall,
-                AgentTool<?> tool,
-                Map<String, Object> arguments,
-                CancellationToken cancellation,
-                RunContext context,
                 Approval.Decision resumedDecision) {
-            this.sessionId = sessionId;
-            this.turn = turn;
+            this.meta = meta;
             this.parentToolCallId = parentToolCallId;
             this.toolCall = Objects.requireNonNull(toolCall, "toolCall");
             this.tool = tool;
             this.arguments = JsonCodec.immutableMap(arguments);
-            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.context = context == null ? new RunContext() : context;
             this.resumedDecision = resumedDecision;
         }
 
         public String sessionId() {
-            return sessionId;
+            return meta.sessionId();
         }
 
         public int turn() {
-            return turn;
+            return meta.turn();
         }
 
         public String parentToolCallId() {
@@ -670,26 +571,31 @@ public interface AgentInterceptor {
         }
 
         public CancellationToken cancellation() {
-            return cancellation;
+            return meta.cancellation();
         }
 
         public RunContext context() {
-            return context;
+            return meta.context();
         }
 
-        Approval.Decision resumedDecision() {
-            return resumedDecision;
+        /** Pre-resolved approval decision supplied via {@link AgentSession#resume(AgentSession.ResumeInput)}. */
+        public Optional<Approval.Decision> resumedDecision() {
+            return Optional.ofNullable(resumedDecision);
+        }
+
+        /** Reports a non-fatal diagnostic error to the active agent's error handler. */
+        public void reportError(Throwable error) {
+            meta.reportError(error);
         }
 
         public ToolCall withArguments(Map<String, Object> updated) {
-            return new ToolCall(
-                    sessionId, turn, parentToolCallId, toolCall, tool, updated, cancellation, context, resumedDecision);
+            return new ToolCall(meta, parentToolCallId, toolCall, tool, updated, resumedDecision);
         }
 
         @Override
         public String toString() {
-            return "ToolCall[sessionId=" + sessionId + ", turn=" + turn + ", tool=" + toolCall.name() + ", toolCallId="
-                    + toolCall.id() + ", parentToolCallId=" + parentToolCallId + "]";
+            return "ToolCall[sessionId=" + meta.sessionId() + ", turn=" + meta.turn() + ", tool=" + toolCall.name()
+                    + ", toolCallId=" + toolCall.id() + ", parentToolCallId=" + parentToolCallId + "]";
         }
     }
 
@@ -698,5 +604,33 @@ public interface AgentInterceptor {
         merged.addAll(base);
         Collections.addAll(merged, extra);
         return merged;
+    }
+}
+
+final class CompositeInterceptor implements AgentInterceptor {
+    final List<AgentInterceptor> members;
+
+    CompositeInterceptor(List<AgentInterceptor> members) {
+        this.members = members;
+    }
+
+    @Override
+    public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+        return Chain.execute(members, AgentInterceptor::interceptRun, call, next::proceed);
+    }
+
+    @Override
+    public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
+        return Chain.execute(members, AgentInterceptor::interceptTurn, call, next::proceed);
+    }
+
+    @Override
+    public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
+        return Chain.execute(members, AgentInterceptor::interceptModel, call, next::proceed);
+    }
+
+    @Override
+    public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+        return Chain.execute(members, AgentInterceptor::interceptTool, call, next::proceed);
     }
 }

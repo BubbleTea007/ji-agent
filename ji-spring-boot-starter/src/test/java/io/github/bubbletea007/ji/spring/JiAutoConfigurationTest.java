@@ -42,10 +42,10 @@ import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentTool;
-import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Tool;
 import io.github.bubbletea007.ji.mcp.McpConnection;
 import io.github.bubbletea007.ji.mcp.McpPlugin;
+import io.github.bubbletea007.ji.middleware.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
@@ -92,6 +92,7 @@ class JiAutoConfigurationTest {
                         "ji.models.deepseek.base-url=https://api.deepseek.com/v1",
                         "ji.models.deepseek.extra-body.thinking.type=enabled",
                         "ji.models.deepseek.model=deepseek-v4-pro",
+                        "ji.models.deepseek.max-sse-frame-bytes=8MB",
                         "ji.models.deepseek.api-key=test-ds-key",
                         "ji.models.claude.type=anthropic",
                         "ji.models.claude.model=claude-sonnet-5-5",
@@ -133,6 +134,8 @@ class JiAutoConfigurationTest {
                     assertThat(props.models().get("claude").toString())
                             .doesNotContain("test-ant-key")
                             .contains("apiKey=***");
+                    assertThat(props.models().get("deepseek").maxSseFrameBytes())
+                            .isEqualTo(org.springframework.util.unit.DataSize.ofMegabytes(8));
                     assertThat(registry.find("gemini", "gemini-2.5-pro")).isPresent();
                 });
 
@@ -340,7 +343,7 @@ class JiAutoConfigurationTest {
         CommandRunner runnerBean = new CommandRunner() {
             @Override
             public Capabilities capabilities() {
-                return new Capabilities(true, true, true, true);
+                return new Capabilities(true, true);
             }
 
             @Override
@@ -349,7 +352,7 @@ class JiAutoConfigurationTest {
                 return new Result(0, "custom-ok", false);
             }
         };
-        SandboxPolicy policyBean = SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY);
+        SandboxPolicy policyBean = SandboxPolicy.host().withNetwork(SandboxPolicy.NetworkAccess.DENY);
 
         runner.withBean(ChatModel.class, () -> stubModel(textReply("ready")))
                 .withBean(CommandRunner.class, () -> runnerBean)
@@ -423,7 +426,7 @@ class JiAutoConfigurationTest {
     }
 
     @Test
-    void mcpServersWithoutEitherOptionalModuleFailsFastMentioningBoth() {
+    void mcpServersWithoutEitherOptionalModuleFailsFastMentioningJiMcp() {
         runner.withClassLoader(new FilteredClassLoader("io.github.bubbletea007.ji.mcp."))
                 .withBean(ChatModel.class, () -> stubModel(textReply("core")))
                 .withPropertyValues("ji.mcp.servers.docs.url=https://mcp.example.test")
@@ -431,7 +434,7 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure())
-                            .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
+                            .hasStackTraceContaining("io.github.bubbletea007:ji-mcp")
                             .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
                 });
 
@@ -442,7 +445,7 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure())
-                            .hasStackTraceContaining("io.github.bubbletea007:ji-agent")
+                            .hasStackTraceContaining("io.github.bubbletea007:ji-mcp")
                             .hasStackTraceContaining("io.modelcontextprotocol.sdk:mcp");
                 });
     }
@@ -567,6 +570,153 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasSingleBean(SessionStore.class);
                     assertThat(ctx).hasSingleBean(Agent.class);
                     assertThat(ctx).hasSingleBean(SessionManager.class);
+                });
+    }
+
+    interface OrderApi {
+        String orderStatus(String orderId);
+    }
+
+    static class OrderServiceImpl implements OrderApi {
+        @Override
+        @Tool("Look up order status")
+        public String orderStatus(@Description("Order ID") String orderId) {
+            return "shipped:" + orderId;
+        }
+    }
+
+    static class DuplicateWeatherService {
+        @Tool("Duplicate weather tool")
+        public String weather(String city) {
+            return city;
+        }
+    }
+
+    @Test
+    void springBoot4UpgradesPrototypeBuilderJdkProxyToolsObservationBlankPathGuardAndOverrides(@TempDir Path dir)
+            throws Exception {
+        // 1. Blank ji.workspace.path / ji.session.dir with ji-agent ON classpath must NEVER mount CWD!
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("safe")))
+                .withPropertyValues("ji.workspace.path=", "ji.session.dir=   ")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).doesNotHaveBean(Workspace.class);
+                    assertThat(ctx).doesNotHaveBean(SessionStore.class);
+                });
+
+        // 2. Standalone ji.session.dir creates JsonlSessionStore without Workspace
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("stored")))
+                .withPropertyValues("ji.session.dir=" + dir, "ji.session.max-active-sessions=16")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).doesNotHaveBean(Workspace.class);
+                    assertThat(ctx).hasSingleBean(SessionStore.class);
+                    assertThat(ctx).hasSingleBean(SessionManager.class);
+                });
+
+        // 3. Prototype Agent.Builder + JDK dynamic proxy @Tool on impl class + Micrometer Observation
+        AtomicInteger proxyInvocations = new AtomicInteger();
+        ProxyFactory jdkPf = new ProxyFactory(new OrderServiceImpl());
+        jdkPf.setInterfaces(OrderApi.class);
+        jdkPf.addAdvice((MethodInterceptor) inv -> {
+            proxyInvocations.incrementAndGet();
+            return inv.proceed();
+        });
+        OrderApi jdkProxy = (OrderApi) jdkPf.getProxy();
+
+        List<String> observedNames = new ArrayList<>();
+        io.micrometer.observation.ObservationRegistry obsRegistry =
+                io.micrometer.observation.ObservationRegistry.create();
+        obsRegistry.observationConfig().observationHandler(new io.micrometer.observation.ObservationHandler<>() {
+            @Override
+            public boolean supportsContext(io.micrometer.observation.Observation.Context context) {
+                return true;
+            }
+
+            @Override
+            public void onStart(io.micrometer.observation.Observation.Context context) {
+                observedNames.add(context.getName());
+            }
+        });
+
+        runner.withBean(
+                        ChatModel.class,
+                        () -> stubModel(
+                                new Message.Assistant(
+                                        List.of(Content.toolCall("tc1", "orderStatus", Map.of("orderId", "A-1"))),
+                                        "stub",
+                                        "stub-1",
+                                        Usage.ZERO,
+                                        StopReason.TOOL_USE,
+                                        null),
+                                textReply("Order A-1 shipped")))
+                .withBean("orderService", OrderServiceImpl.class, () -> {
+                    ProxyFactory pf = new ProxyFactory(new OrderServiceImpl());
+                    pf.setProxyTargetClass(true);
+                    return (OrderServiceImpl) pf.getProxy();
+                })
+                .withBean(io.micrometer.observation.ObservationRegistry.class, () -> obsRegistry)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    Agent.Builder b1 = ctx.getBean(Agent.Builder.class);
+                    Agent.Builder b2 = ctx.getBean(Agent.Builder.class);
+                    assertThat(b1).isNotSameAs(b2);
+
+                    Agent agent = ctx.getBean(Agent.class);
+                    assertThat(agent.run("status?").text()).isEqualTo("Order A-1 shipped");
+                    assertThat(observedNames).contains("ji.agent.run", "ji.agent.model", "ji.agent.tool");
+                });
+
+        // Direct JDK dynamic proxy discovery via AgentTools.discover(proxy, AopUtils.getTargetClass(proxy))
+        List<AgentTool<?>> jdkDiscovered =
+                JiAutoConfiguration.discoverTools("orderApi", jdkProxy).tools();
+        assertThat(jdkDiscovered).extracting(AgentTool::name).containsExactly("orderStatus");
+        @SuppressWarnings("unchecked")
+        AgentTool<Map<String, Object>> orderTool = (AgentTool<Map<String, Object>>) jdkDiscovered.getFirst();
+        var orderRes = orderTool.execute(
+                Map.of("orderId", "ORD-9"),
+                AgentTool.Context.builder("c1", "orderStatus").sessionId("s1").build());
+        assertThat(orderRes.text()).isEqualTo("shipped:ORD-9");
+        assertThat(proxyInvocations).hasValue(1);
+
+        // 4. Duplicate @Tool across two beans fails fast with JiConfigurationException
+        runner.withBean(ChatModel.class, () -> stubModel(textReply("x")))
+                .withBean("w1", WeatherService.class, WeatherService::new)
+                .withBean("w2", DuplicateWeatherService.class, DuplicateWeatherService::new)
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("Duplicate @Tool name 'weather'");
+                });
+
+        // 5. Multiple primary=true models fail fast
+        runner.withPropertyValues(
+                        "ji.models.a.model=gpt-5-mini",
+                        "ji.models.a.primary=true",
+                        "ji.models.b.model=gpt-5",
+                        "ji.models.b.primary=true")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure()).isInstanceOf(JiConfigurationException.class);
+                    assertThat(ctx.getStartupFailure()).hasMessageContaining("primary=true");
+                });
+
+        // 6. User @Bean ChatModel overrides YAML entry of the same name + ModelsBuilderCustomizer applies
+        ChatModel customOverride = stubModel(textReply("override"));
+        List<String> customizedModels = new ArrayList<>();
+        runner.withPropertyValues(
+                        "ji.models.fast.model=gpt-5-mini",
+                        "ji.models.fast.api-key=k1",
+                        "ji.models.slow.model=gpt-5",
+                        "ji.models.slow.api-key=k2",
+                        "ji.agent.model=fast")
+                .withBean("fast", ChatModel.class, () -> customOverride)
+                .withBean(ModelsBuilderCustomizer.class, () -> (name, builder) -> customizedModels.add(name))
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBean("fast", ChatModel.class)).isSameAs(customOverride);
+                    assertThat(ctx.getBean("slow", ChatModel.class)).isNotNull();
+                    assertThat(customizedModels).containsExactly("slow");
                 });
     }
 

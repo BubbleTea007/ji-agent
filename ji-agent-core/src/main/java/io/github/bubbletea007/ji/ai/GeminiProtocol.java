@@ -154,7 +154,9 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         }
         if (part.hasNonNull("text")) {
             if (thoughtSig != null && !thoughtSig.isEmpty()) {
-                stream.setThinkingSignature(thoughtSig);
+                if (!stream.setThinkingSignature(thoughtSig)) {
+                    stream.redactedThinking(thoughtSig);
+                }
             }
             stream.text(part.get("text").asString(""));
         }

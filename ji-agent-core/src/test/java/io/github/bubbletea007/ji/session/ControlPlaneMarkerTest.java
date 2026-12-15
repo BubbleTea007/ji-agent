@@ -45,9 +45,7 @@ class ControlPlaneMarkerTest {
         }
 
         List<SessionEntry> entries = store.load("handoff-marker");
-        assertThat(entries)
-                .noneMatch(e -> e instanceof SessionEntry.Custom custom
-                        && custom.customType().startsWith("ji."));
+        assertThat(entries).noneMatch(SessionEntry.Unknown.class::isInstance);
         int stateIndex = indexOfState(entries, "transfer");
         assertThat(stateIndex).isGreaterThanOrEqualTo(0);
     }
@@ -71,9 +69,7 @@ class ControlPlaneMarkerTest {
         }
 
         List<SessionEntry> entries = store.load("terminate-marker");
-        assertThat(entries)
-                .noneMatch(e -> e instanceof SessionEntry.Custom custom
-                        && custom.customType().startsWith("ji."));
+        assertThat(entries).noneMatch(SessionEntry.Unknown.class::isInstance);
         assertThat(entries.get(entries.size() - 2)).isInstanceOf(SessionEntry.Message.class);
         assertThat(entries.getLast()).isInstanceOfSatisfying(SessionEntry.Checkpoint.class, checkpoint -> {
             assertThat(checkpoint.checkpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
@@ -98,9 +94,7 @@ class ControlPlaneMarkerTest {
         }
 
         List<SessionEntry> entries = store.load("terminate-error-marker");
-        assertThat(entries)
-                .noneMatch(e -> e instanceof SessionEntry.Custom custom
-                        && custom.customType().startsWith("ji."));
+        assertThat(entries).noneMatch(SessionEntry.Unknown.class::isInstance);
         assertThat(entries.getLast()).isInstanceOfSatisfying(SessionEntry.Checkpoint.class, checkpoint -> {
             assertThat(checkpoint.checkpoint().phase()).isEqualTo(SessionCheckpoint.Phase.COMPLETED);
         });

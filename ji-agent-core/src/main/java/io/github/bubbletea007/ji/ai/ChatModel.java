@@ -33,6 +33,10 @@ public interface ChatModel {
         public Request withOptions(ChatOptions updated) {
             return new Request(model, prompt, updated, sessionId);
         }
+
+        public Request withSessionId(String updated) {
+            return new Request(model, prompt, options, updated);
+        }
     }
 
     /** Model metadata (provider, id, context window, reasoning capability). */
@@ -50,8 +54,16 @@ public interface ChatModel {
         return chat(new Request(info(), prompt, options, null), cancellation, onEvent);
     }
 
+    default Message.Assistant complete(String userMessage) {
+        return complete(Prompt.of(userMessage));
+    }
+
     default Message.Assistant complete(Prompt prompt) {
         return complete(prompt, ChatOptions.defaults(), CancellationToken.none());
+    }
+
+    default Message.Assistant complete(Prompt prompt, ChatOptions options) {
+        return complete(prompt, options, CancellationToken.none());
     }
 
     default Message.Assistant complete(Prompt prompt, ChatOptions options, CancellationToken cancellation) {
@@ -60,6 +72,10 @@ public interface ChatModel {
 
     default <T> T complete(Prompt prompt, Class<T> outputType) {
         return complete(prompt, TypeToken.of(outputType));
+    }
+
+    default <T> T complete(Prompt prompt, ChatOptions options, Class<T> outputType) {
+        return complete(prompt, options, CancellationToken.none(), TypeToken.of(outputType));
     }
 
     default <T> T complete(Prompt prompt, TypeToken<T> outputType) {
@@ -77,13 +93,6 @@ public interface ChatModel {
         ChatOptions withFormat = (options == null ? ChatOptions.defaults() : options)
                 .toBuilder().responseFormat(outputType.jsonSchema()).build();
         Message.Assistant reply = complete(prompt, withFormat, cancellation);
-        if (reply.isRefusal()) {
-            throw new JiException(
-                    JiException.Code.GUARDRAIL,
-                    reply.errorMessage() != null && !reply.errorMessage().isBlank()
-                            ? "Model refused structured output request: " + reply.errorMessage()
-                            : "Model refused structured output request");
-        }
         return outputType.parse(reply);
     }
 
@@ -167,7 +176,7 @@ public interface ChatModel {
                     Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
                 Consumer<AssistantEvent> sink = onEvent == null ? e -> {} : onEvent;
                 CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
-                JiException lastError = null;
+                List<JiException> suppressed = null;
                 for (int i = 0; i < immutableChain.size(); i++) {
                     ChatModel target = immutableChain.get(i);
                     AtomicBoolean emitted = new AtomicBoolean();
@@ -181,14 +190,14 @@ public interface ChatModel {
                         });
                     } catch (JiException err) {
                         if (err.code() == JiException.Code.ABORTED || emitted.get() || i == immutableChain.size() - 1) {
+                            if (suppressed != null) suppressed.forEach(err::addSuppressed);
                             throw err;
                         }
-                        lastError = err;
+                        if (suppressed == null) suppressed = new ArrayList<>();
+                        suppressed.add(err);
                     }
                 }
-                throw lastError != null
-                        ? lastError
-                        : new JiException(JiException.Code.PROVIDER, "All fallback models failed");
+                throw new JiException(JiException.Code.PROVIDER, "All fallback models failed");
             }
         };
     }

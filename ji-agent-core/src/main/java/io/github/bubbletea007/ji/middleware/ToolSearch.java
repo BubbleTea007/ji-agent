@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.core;
+package io.github.bubbletea007.ji.middleware;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -16,6 +16,10 @@ import java.util.Set;
 import io.github.bubbletea007.ji.ai.Description;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Schema;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentPlugin;
+import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.ToolResult;
 
 /**
  * KV-cache-stable progressive tool discovery {@link AgentPlugin}.
@@ -204,7 +208,6 @@ public final class ToolSearch implements AgentPlugin {
             long totalLen = 0;
             for (AgentTool<?> tool : catalog) {
                 List<String> tokens = new ArrayList<>();
-                // Weight tool name tokens higher than description tokens.
                 List<String> nameTokens = tokenize(tool.name());
                 tokens.addAll(nameTokens);
                 tokens.addAll(nameTokens);

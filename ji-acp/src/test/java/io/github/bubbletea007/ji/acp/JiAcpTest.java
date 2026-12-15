@@ -177,6 +177,13 @@ class JiAcpTest {
                     .orElseThrow();
             assertThat(completedTool.get("rawOutput")).isEqualTo("class Main {}");
 
+            // usage_update reports last-turn context window usage (95), not multi-turn cumulative sum (70 + 95 = 165).
+            Map<String, Object> usageUpdate = updates.stream()
+                    .filter(u -> "usage_update".equals(u.get("sessionUpdate")))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(((Number) usageUpdate.get("used")).intValue()).isEqualTo(95);
+
             // Unknown method returns -32601.
             Map<String, Object> unknown = h.callRaw(99, "no/such_method", Map.of());
             assertThat(errorCode(unknown)).isEqualTo(AcpRpc.ERR_METHOD_NOT_FOUND);
@@ -406,6 +413,59 @@ class JiAcpTest {
             // Delete removes session from store.
             h.call("session/delete", Map.of("sessionId", sid));
             assertThat(asList(h.call("session/list", Map.of()).get("sessions"))).isEmpty();
+        }
+    }
+
+    @Test
+    void parseErrorEmitsExplicitNullIdInferToolKindUsesWordBoundariesAndInheritsSessionManagerRegistry()
+            throws Exception {
+        // 1) Word-boundary tool kind classification prevents false "delete" matches on substrings like "rm".
+        assertThat(AcpCodec.inferToolKind("format_code", null)).isEqualTo("other");
+        assertThat(AcpCodec.inferToolKind("confirm_order", null)).isEqualTo("other");
+        assertThat(AcpCodec.inferToolKind("transform_data", null)).isEqualTo("other");
+        assertThat(AcpCodec.inferToolKind("rm_file", null)).isEqualTo("delete");
+        assertThat(AcpCodec.inferToolKind("deleteItem", null)).isEqualTo("delete");
+        assertThat(AcpCodec.inferToolKind("confirm_status", AgentTool.Annotations.READ_ONLY))
+                .isEqualTo("read");
+        assertThat(AcpCodec.inferToolKind("delete_cache", AgentTool.Annotations.READ_ONLY))
+                .isEqualTo("read");
+
+        // 2) JSON-RPC parse error emits explicit "id":null per spec.
+        BytePipe c2s = new BytePipe();
+        BytePipe s2c = new BytePipe();
+        AcpServer parseServer = AcpServer.of(Agent.of(new ScriptedModel("test", "m", List.of())));
+        Thread serverThread = Thread.ofVirtual().start(() -> {
+            try {
+                parseServer.serve(c2s.in(), s2c.out());
+            } catch (IOException ignored) {
+            }
+        });
+        c2s.out().write("{bad json\n".getBytes(StandardCharsets.UTF_8));
+        c2s.out().flush();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(s2c.in(), StandardCharsets.UTF_8))) {
+            String rawLine = br.readLine();
+            assertThat(rawLine).contains("\"id\":null");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> parsed = JsonCodec.read(rawLine, Map.class);
+            assertThat(parsed).containsKey("id");
+            assertThat(parsed.get("id")).isNull();
+            assertThat(errorCode(parsed)).isEqualTo(AcpRpc.ERR_PARSE);
+        } finally {
+            c2s.out().close();
+            serverThread.join(3_000);
+        }
+
+        // 3) AcpServer.builder(SessionManager) inherits SessionManager.modelRegistry() automatically.
+        ScriptedModel modelA = new ScriptedModel("openai", "gpt-5", List.of(Message.assistant("A")));
+        ScriptedModel modelB = new ScriptedModel("anthropic", "claude-sonnet", List.of(Message.assistant("B")));
+        SessionManager manager = SessionManager.builder(Agent.of(modelA), SessionStore.inMemory())
+                .modelRegistry(ModelRegistry.of(modelA, modelB))
+                .build();
+        try (Harness h = new Harness(AcpServer.builder(manager).build())) {
+            h.initialize(Map.of());
+            Map<String, Object> created = h.call("session/new", Map.of("cwd", "/repo", "mcpServers", List.of()));
+            List<Object> opts = asList(created.get("configOptions"));
+            assertThat(opts).anyMatch(o -> "model".equals(asMap(o).get("id")));
         }
     }
 
@@ -926,11 +986,19 @@ class JiAcpTest {
         }
 
         @Override
-        public void close() throws Exception {
+        public void close() throws IOException {
             clientToServer.out().close();
-            serverThread.join(3_000);
+            try {
+                serverThread.join(3_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             serverToClient.out().close();
-            readerThread.join(3_000);
+            try {
+                readerThread.join(3_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

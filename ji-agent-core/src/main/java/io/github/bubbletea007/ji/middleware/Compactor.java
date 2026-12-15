@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.core;
+package io.github.bubbletea007.ji.middleware;
 
 import java.util.List;
 import java.util.Objects;
@@ -17,14 +17,12 @@ import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
+import io.github.bubbletea007.ji.core.Compaction;
 
 /**
  * Summarizes older conversation turns when context approaches the model's window limit or when
  * a provider reports context-length overflow (automatic compact-and-retry recovery).
- *
- * <p>Delegates lazily via {@link ModelCall#compact(Compaction.Request, java.util.function.Function)}
- * so {@link io.github.bubbletea007.ji.session.SessionInterceptor#interceptCompact} executes
- * <em>before</em> invoking the summarizer LLM.
  */
 public final class Compactor implements AgentInterceptor {
     public static final int DEFAULT_RESERVE_TOKENS = 16_384;
@@ -115,9 +113,8 @@ public final class Compactor implements AgentInterceptor {
     }
 
     /**
-     * Produces a {@link Compaction} record for manual compaction (e.g.
-     * {@link io.github.bubbletea007.ji.session.SessionManager#compact}),
-     * or empty when the history has nothing to summarize.
+     * Produces a {@link Compaction} record for manual compaction, or empty when the history has
+     * nothing to summarize.
      */
     public Optional<Compaction> summarize(List<Message> messages, String customInstructions) {
         return Optional.ofNullable(buildCompaction(messages, customInstructions, null, false));
@@ -184,7 +181,7 @@ public final class Compactor implements AgentInterceptor {
                     + "|prompt_too_long|input is too long|too many tokens|token limit|maximum number of tokens"
                     + "|decoded body exceeds|payload too large|(?<![a-z0-9_])request[_ ]too[_ ]large)");
 
-    static boolean isContextOverflow(JiException error) {
+    public static boolean isContextOverflow(JiException error) {
         if (!error.is(JiException.Code.PROVIDER) || error.getMessage() == null) return false;
         return OVERFLOW_PATTERN.matcher(error.getMessage()).find();
     }
@@ -241,7 +238,7 @@ public final class Compactor implements AgentInterceptor {
      * CJK/non-ASCII-aware token estimator: ASCII averages ~4 chars/token while CJK and other
      * multi-byte scripts average ~1.5 tokens/char under modern BPE tokenizers.
      */
-    static int estimateTextTokens(String text) {
+    public static int estimateTextTokens(String text) {
         if (text == null || text.isEmpty()) return 0;
         int ascii = 0;
         int nonAscii = 0;

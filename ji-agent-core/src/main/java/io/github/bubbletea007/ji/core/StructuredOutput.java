@@ -24,8 +24,11 @@ final class StructuredOutput {
     private StructuredOutput() {}
 
     static <T> AgentResponse.Structured<T> execute(
-            AgentStream stream, boolean hasAgentTools, TypeToken<T> outputType, OutputMode requestedMode) {
-        Run.Config base = stream.buildConfig();
+            Run.Config base,
+            java.util.function.Function<Run.Config, AgentResponse> runner,
+            boolean hasAgentTools,
+            TypeToken<T> outputType,
+            OutputMode requestedMode) {
         boolean hasTools = hasAgentTools || !base.extraTools().isEmpty();
         OutputMode mode = requestedMode == null || requestedMode == OutputMode.AUTO
                 ? (hasTools ? OutputMode.FINAL_TOOL : OutputMode.NATIVE)
@@ -53,7 +56,7 @@ final class StructuredOutput {
         }
 
         List<AgentInterceptor> interceptors = new ArrayList<>(base.extraInterceptors());
-        interceptors.add(AgentInterceptor.afterTurn(outcome -> {
+        interceptors.add(AgentInterceptor.afterTurn((call, outcome) -> {
             if (captured.get() != null) return outcome.end();
             if (outcome.assistant() != null
                     && (outcome.assistant().isError() || outcome.assistant().isRefusal())) {
@@ -92,8 +95,8 @@ final class StructuredOutput {
             }
         }));
 
-        Run.Config effective = base.withOptions(options).withTools(tools).withInterceptors(interceptors);
-        AgentResponse response = stream.completeWith(effective);
+        Run.Config effective = base.withStructured(options, tools, interceptors);
+        AgentResponse response = runner.apply(effective);
         if (response.isSuspended()) {
             throw new JiException(
                     JiException.Code.SESSION, "Structured output run was suspended before producing a value");

@@ -1,9 +1,11 @@
 package io.github.bubbletea007.ji.agent;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
@@ -16,6 +18,7 @@ import java.nio.file.PathMatcher;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,29 +28,57 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
+import io.github.bubbletea007.ji.ai.BoundedRegex;
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JiException;
 
 /**
  * Package-private filesystem confinement, symlink-escape verification, {@code .gitignore}/{@code .ignore}
- * matching, and workspace file traversal shared by {@link StandardTools} and {@link WorkspaceResources}.
+ * matching, and workspace file traversal shared by {@link StandardTools}, {@link WorkspaceResources},
+ * and {@link JsonlSessionStore}.
  */
 final class WorkspaceFs {
     private static final int MAX_SYMLINK_DEPTH = 40;
+    private static final long MAX_IGNORE_BYTES = 256 * 1024;
+    private static final Duration IGNORE_REGEX_TIMEOUT = Duration.ofMillis(50);
     private static final Set<String> STRUCTURAL_IGNORED_DIRS = Set.of(".git", ".ji");
 
     @FunctionalInterface
     interface FileVisitorAction {
         /** Processes one matched file; returns {@code true} to continue walking or {@code false} to terminate. */
-        boolean accept(Path file, Path relativePath);
+        boolean accept(Path verifiedFile, Path relativePath);
     }
 
     private WorkspaceFs() {}
 
+    /**
+     * Resolves {@code p} to its real path when it exists, or resolves its deepest existing ancestor
+     * to its real path and re-appends the non-existent suffix (handling symlinked OS roots like
+     * macOS {@code /var} -> {@code /private/var} even before a workspace directory is created).
+     */
     static Path realOrNormalized(Path p) {
         Path abs = p.toAbsolutePath().normalize();
+        if (Files.exists(abs)) {
+            try {
+                return abs.toRealPath();
+            } catch (IOException e) {
+                return abs;
+            }
+        }
+        Deque<Path> suffix = new ArrayDeque<>();
+        Path cur = abs;
+        while (cur != null && !Files.exists(cur)) {
+            Path name = cur.getFileName();
+            if (name != null) suffix.push(name);
+            cur = cur.getParent();
+        }
+        if (cur == null) return abs;
         try {
-            return Files.exists(abs) ? abs.toRealPath() : abs;
+            Path real = cur.toRealPath();
+            while (!suffix.isEmpty()) real = real.resolve(suffix.pop());
+            return real;
         } catch (IOException e) {
             return abs;
         }
@@ -77,20 +108,31 @@ final class WorkspaceFs {
             throw new JiException(JiException.Code.TOOL, "Refusing to write through symbolic link: " + file);
         }
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
-        try (SeekableByteChannel ch = openNoFollow(
+        try (SeekableByteChannel ch = openChannelNoFollow(
                 file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
             ByteBuffer buf = ByteBuffer.wrap(bytes);
             while (buf.hasRemaining()) ch.write(buf);
         }
     }
 
-    static String readUtf8NoFollow(Path file) throws IOException {
-        return new String(readBytesNoFollow(file), StandardCharsets.UTF_8);
+    static String readUtf8NoFollowBounded(Path file, long maxBytes) throws IOException {
+        byte[] bytes = readBytesNoFollowBounded(file, maxBytes);
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
-    static byte[] readBytesNoFollow(Path file) throws IOException {
+    /** Reads up to {@code maxBytes} without following symlinks; returns {@code null} if the file exceeds {@code maxBytes}. */
+    static byte[] readBytesNoFollowBounded(Path file, long maxBytes) throws IOException {
         try (InputStream in = newInputStreamNoFollow(file)) {
-            return in.readAllBytes();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            long total = 0;
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > maxBytes) return null;
+                out.write(buf, 0, read);
+            }
+            return out.toByteArray();
         }
     }
 
@@ -98,14 +140,14 @@ final class WorkspaceFs {
         if (Files.isSymbolicLink(file)) {
             throw new JiException(JiException.Code.TOOL, "Refusing to read through symbolic link: " + file);
         }
-        return Channels.newInputStream(openNoFollow(file, StandardOpenOption.READ));
+        return Channels.newInputStream(openChannelNoFollow(file, StandardOpenOption.READ));
     }
 
-    static SeekableByteChannel openNoFollow(Path file, OpenOption... options) throws IOException {
+    static FileChannel openChannelNoFollow(Path file, OpenOption... options) throws IOException {
         Set<OpenOption> opts = new LinkedHashSet<>(Arrays.asList(options));
         opts.add(LinkOption.NOFOLLOW_LINKS);
         try {
-            return Files.newByteChannel(file, opts);
+            return FileChannel.open(file, opts);
         } catch (UnsupportedOperationException e) {
             // Fail closed on POSIX filesystems where NOFOLLOW_LINKS must be supported.
             if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
@@ -115,44 +157,54 @@ final class WorkspaceFs {
                 throw new IOException("Refusing to follow symbolic link: " + file);
             }
             opts.remove(LinkOption.NOFOLLOW_LINKS);
-            return Files.newByteChannel(file, opts);
+            return FileChannel.open(file, opts);
         }
     }
 
     /**
-     * Iteratively resolves every path segment (including chained and dangling symlinks) under
-     * {@code NOFOLLOW_LINKS} semantics, failing closed if any hop escapes {@code base} or loops.
+     * Resolves {@code file} to a verified regular file path (following valid in-workspace symlinks
+     * to their real target so callers can open it with {@code NOFOLLOW_LINKS}), or returns {@code null}
+     * if it is not a regular file or escapes {@code base} when {@code confine} is {@code true}.
      */
-    static void verifyNoSymlinkEscape(Path base, Path resolved, String rawPath) {
-        Path target = resolveConfinedTarget(base, resolved, rawPath, 0);
-        if (!target.startsWith(base)) {
-            throw new JiException(JiException.Code.TOOL, "Symlink escapes workspace root: " + rawPath);
+    static Path resolveConfinedRegularFile(Path base, Path file, boolean confine) {
+        if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            return file;
         }
-    }
-
-    static boolean isConfinedRegularFile(Path base, Path file, boolean confine) {
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-            if (!Files.isSymbolicLink(file) || !Files.isRegularFile(file)) return false;
-            if (confine) {
-                try {
-                    verifyNoSymlinkEscape(base, file, file.toString());
-                } catch (JiException e) {
-                    return false;
-                }
+        if (!Files.isSymbolicLink(file) || !Files.isRegularFile(file)) {
+            return null;
+        }
+        if (!confine) {
+            try {
+                return file.toRealPath();
+            } catch (IOException e) {
+                return null;
             }
         }
-        return true;
+        try {
+            Path target = resolveConfinedTarget(base, file, file.toString(), 0);
+            return Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) ? target : null;
+        } catch (JiException e) {
+            return null;
+        }
     }
 
-    static void walkWorkspace(Path base, Path root, boolean confine, PathMatcher matcher, FileVisitorAction onFile)
+    static void walkWorkspace(
+            Path base,
+            Path root,
+            boolean confine,
+            PathMatcher matcher,
+            CancellationToken cancel,
+            FileVisitorAction onFile)
             throws IOException {
+        CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
         IgnoreStack ignore = IgnoreStack.forWalk(base, root);
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                effectiveCancel.throwIfCancelled();
                 if (!dir.equals(root)
                         && (STRUCTURAL_IGNORED_DIRS.contains(dir.getFileName().toString())
-                                || ignore.isIgnored(dir, true))) {
+                                || ignore.isIgnored(dir, true, effectiveCancel))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 ignore.enterDirectory(dir);
@@ -161,10 +213,12 @@ final class WorkspaceFs {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                if (isConfinedRegularFile(base, file, confine) && !ignore.isIgnored(file, false)) {
+                effectiveCancel.throwIfCancelled();
+                Path verified = resolveConfinedRegularFile(base, file, confine);
+                if (verified != null && !ignore.isIgnored(file, false, effectiveCancel)) {
                     Path rel = root.relativize(file);
                     if (matcher == null || matcher.matches(rel) || matcher.matches(rel.getFileName())) {
-                        if (!onFile.accept(file, rel)) return FileVisitResult.TERMINATE;
+                        if (!onFile.accept(verified, rel)) return FileVisitResult.TERMINATE;
                     }
                 }
                 return FileVisitResult.CONTINUE;
@@ -193,6 +247,7 @@ final class WorkspaceFs {
         }
         Path rel = base.relativize(norm);
         Path cur = base;
+        Path deepestExisting = Files.exists(base, LinkOption.NOFOLLOW_LINKS) ? base : null;
         int count = rel.getNameCount();
         for (int i = 0; i < count; i++) {
             Path part = rel.getName(i);
@@ -206,6 +261,9 @@ final class WorkspaceFs {
                     linkTarget = (raw.isAbsolute() ? raw : (parent != null ? parent.resolve(raw) : raw))
                             .toAbsolutePath()
                             .normalize();
+                    if (!linkTarget.startsWith(base) && linkTarget.getParent() != null) {
+                        linkTarget = realOrNormalized(linkTarget.getParent()).resolve(linkTarget.getFileName());
+                    }
                 } catch (IOException e) {
                     throw new JiException(JiException.Code.TOOL, "Failed to inspect symlink: " + rawPath, e);
                 }
@@ -215,16 +273,21 @@ final class WorkspaceFs {
                 Path combined = linkTarget;
                 for (int j = i + 1; j < count; j++) combined = combined.resolve(rel.getName(j));
                 return resolveConfinedTarget(base, combined, rawPath, depth + 1);
-            } else if (Files.exists(cur, LinkOption.NOFOLLOW_LINKS)) {
-                try {
-                    Path real = cur.toRealPath();
-                    if (!real.startsWith(base)) {
-                        throw new JiException(JiException.Code.TOOL, "Symlink escapes workspace root: " + rawPath);
-                    }
-                    cur = real;
-                } catch (IOException e) {
-                    throw new JiException(JiException.Code.TOOL, "Failed to verify path: " + rawPath, e);
+            }
+            if (Files.exists(cur, LinkOption.NOFOLLOW_LINKS)) {
+                deepestExisting = cur;
+            }
+        }
+        if (deepestExisting != null) {
+            try {
+                Path realDeepest = deepestExisting.toRealPath();
+                if (!realDeepest.startsWith(base)) {
+                    throw new JiException(JiException.Code.TOOL, "Symlink escapes workspace root: " + rawPath);
                 }
+                if (deepestExisting.equals(cur)) return realDeepest;
+                return realDeepest.resolve(deepestExisting.relativize(cur));
+            } catch (IOException e) {
+                throw new JiException(JiException.Code.TOOL, "Failed to verify path: " + rawPath, e);
             }
         }
         return cur;
@@ -266,7 +329,7 @@ final class WorkspaceFs {
             }
         }
 
-        boolean isIgnored(Path path, boolean isDirectory) {
+        boolean isIgnored(Path path, boolean isDirectory, CancellationToken cancel) {
             if (frames.isEmpty()) return false;
             boolean ignored = false;
             Path normPath = path.toAbsolutePath().normalize();
@@ -277,13 +340,20 @@ final class WorkspaceFs {
                 for (Rule rule : frame.rules()) {
                     if (rule.dirOnly() && !isDirectory) continue;
                     boolean matched = rule.anchored()
-                            ? rule.regex().matcher(rel).matches()
-                            : (rule.regex().matcher(name).matches()
-                                    || rule.regex().matcher(rel).matches());
+                            ? safeMatch(rule.regex(), rel, cancel)
+                            : (safeMatch(rule.regex(), name, cancel) || safeMatch(rule.regex(), rel, cancel));
                     if (matched) ignored = !rule.negated();
                 }
             }
             return ignored;
+        }
+
+        private static boolean safeMatch(Pattern regex, String input, CancellationToken cancel) {
+            try {
+                return BoundedRegex.find(regex, input, IGNORE_REGEX_TIMEOUT, cancel);
+            } catch (BoundedRegex.RegexTimeoutException e) {
+                return false;
+            }
         }
 
         private boolean loadInto(Path dir) {
@@ -298,11 +368,13 @@ final class WorkspaceFs {
         private static void readIgnoreFile(Path file, List<Rule> out) {
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return;
             try {
-                for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String content = readUtf8NoFollowBounded(file, MAX_IGNORE_BYTES);
+                if (content == null) return;
+                for (String raw : content.split("\n", -1)) {
                     Rule r = parseRule(raw);
                     if (r != null) out.add(r);
                 }
-            } catch (IOException ignored) {
+            } catch (IOException | JiException ignored) {
             }
         }
 
@@ -325,7 +397,8 @@ final class WorkspaceFs {
             boolean anchored = line.indexOf('/') >= 0;
             if (line.startsWith("/")) line = line.substring(1);
             if (line.isEmpty()) return null;
-            return new Rule(negated, dirOnly, anchored, globToRegex(line));
+            Pattern regex = globToRegex(line);
+            return regex == null ? null : new Rule(negated, dirOnly, anchored, regex);
         }
 
         private static String stripTrailingUnescapedSpaces(String s) {
@@ -360,8 +433,18 @@ final class WorkspaceFs {
                     int close = glob.indexOf(']', i + 1);
                     if (close > i + 1) {
                         String cls = glob.substring(i + 1, close);
-                        if (cls.startsWith("!")) cls = "^" + cls.substring(1);
-                        sb.append('[').append(cls).append(']');
+                        sb.append('[');
+                        int start = 0;
+                        if (cls.startsWith("!")) {
+                            sb.append('^');
+                            start = 1;
+                        }
+                        for (int j = start; j < cls.length(); j++) {
+                            char ch = cls.charAt(j);
+                            if (ch == '\\' || ch == '[') sb.append('\\');
+                            sb.append(ch);
+                        }
+                        sb.append(']');
                         i = close;
                     } else {
                         sb.append("\\[");
@@ -373,7 +456,11 @@ final class WorkspaceFs {
                 }
             }
             sb.append('$');
-            return Pattern.compile(sb.toString());
+            try {
+                return Pattern.compile(sb.toString());
+            } catch (PatternSyntaxException e) {
+                return null;
+            }
         }
     }
 }

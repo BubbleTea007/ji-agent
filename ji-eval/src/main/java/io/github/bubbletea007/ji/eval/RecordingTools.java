@@ -26,18 +26,24 @@ public final class RecordingTools implements AgentInterceptor {
             Map<String, Object> arguments,
             List<Content> content,
             boolean isError,
-            boolean terminating,
-            Usage usage) {
+            ToolResult.Effect effect,
+            Usage usage,
+            Object details) {
         ToolResult toResult() {
-            return new ToolResult(
-                    content,
-                    isError,
-                    terminating ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None(),
-                    usage,
-                    null);
+            return new ToolResult(content, isError, effect, usage, details);
         }
 
         Map<String, Object> toMap() {
+            String effectType = switch (effect) {
+                case ToolResult.Effect.None ignored -> "none";
+                case ToolResult.Effect.Terminate ignored -> "terminate";
+                case ToolResult.Effect.Suspend ignored -> "suspend";
+                case ToolResult.Effect.Handoff ignored -> "none";
+            };
+            Map<String, String> suspendMeta = effect instanceof ToolResult.Effect.Suspend s
+                            && !s.metadata().isEmpty()
+                    ? s.metadata()
+                    : null;
             return JsonCodec.obj(
                     "key", key,
                     "occurrence", occurrence,
@@ -45,8 +51,10 @@ public final class RecordingTools implements AgentInterceptor {
                     "arguments", arguments,
                     "content", JsonCodec.encodeContentList(content),
                     "isError", isError,
-                    "terminating", terminating,
-                    "usage", JsonCodec.encodeUsage(usage));
+                    "effect", effectType,
+                    "suspendMetadata", suspendMeta,
+                    "usage", JsonCodec.encodeUsage(usage),
+                    "details", details);
         }
 
         @SuppressWarnings("unchecked")
@@ -57,6 +65,21 @@ public final class RecordingTools implements AgentInterceptor {
             Map<String, Object> args =
                     m.get("arguments") instanceof Map<?, ?> raw ? (Map<String, Object>) raw : Map.of();
             List<Content> blocks = JsonCodec.decodeContentList(m.get("content"));
+            ToolResult.Effect effect;
+            String effectType = m.get("effect") instanceof String s ? s : null;
+            if ("suspend".equals(effectType)) {
+                Map<String, String> meta = new java.util.LinkedHashMap<>();
+                if (m.get("suspendMetadata") instanceof Map<?, ?> raw) {
+                    raw.forEach((k, v) -> {
+                        if (k != null && v != null) meta.put(String.valueOf(k), String.valueOf(v));
+                    });
+                }
+                effect = new ToolResult.Effect.Suspend(meta);
+            } else if ("terminate".equals(effectType) || Boolean.TRUE.equals(m.get("terminating"))) {
+                effect = new ToolResult.Effect.Terminate();
+            } else {
+                effect = new ToolResult.Effect.None();
+            }
             return new CassetteEntry(
                     key,
                     occ,
@@ -64,8 +87,9 @@ public final class RecordingTools implements AgentInterceptor {
                     args,
                     blocks == null ? List.of() : blocks,
                     Boolean.TRUE.equals(m.get("isError")),
-                    Boolean.TRUE.equals(m.get("terminating")),
-                    JsonCodec.decodeUsage(m.get("usage")));
+                    effect,
+                    JsonCodec.decodeUsage(m.get("usage")),
+                    m.get("details"));
         }
     }
 
@@ -149,14 +173,15 @@ public final class RecordingTools implements AgentInterceptor {
         if (!shouldIntercept(name)) return next.proceed(call);
 
         String key = fingerprint(name, call.arguments());
-        int occurrence = engine.nextOccurrence(key);
 
         if (engine.isReplay()) {
+            int occurrence = engine.nextOccurrence(key);
             return engine.resolveReplay(name, key, occurrence);
         }
 
         ToolResult result = next.proceed(call);
         ToolResult effective = result == null ? ToolResult.text("") : result;
+        int occurrence = engine.nextOccurrence(key);
         engine.record(new CassetteEntry(
                 key,
                 occurrence,
@@ -164,8 +189,9 @@ public final class RecordingTools implements AgentInterceptor {
                 call.arguments(),
                 effective.content(),
                 effective.isError(),
-                effective.effect() instanceof ToolResult.Effect.Terminate,
-                effective.usage()));
+                effective.effect(),
+                effective.usage(),
+                effective.details()));
         return effective;
     }
 

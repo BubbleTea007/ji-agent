@@ -22,7 +22,7 @@ public interface McpConnection extends AutoCloseable {
 
     /** MCP wire protocol selection. */
     enum Protocol {
-        /** Try standard {@code initialize} first; fall back to stateless {@code 2026-07-28} if rejected. */
+        /** Try standard {@code initialize} first; fall back to stateless {@code 2026-07-28} on protocol rejection. */
         AUTO,
         /** Standard session-based MCP ({@code initialize} handshake: 2025-11-25 and earlier). */
         SESSION,
@@ -48,11 +48,16 @@ public interface McpConnection extends AutoCloseable {
                 Protocol protocol)
                 implements ServerConfig {
             public Stdio {
-                Objects.requireNonNull(name, "name");
-                Objects.requireNonNull(command, "command");
+                if (name == null || name.isBlank()) throw new IllegalArgumentException("name must not be blank");
+                if (command == null || command.isBlank()) {
+                    throw new IllegalArgumentException("command must not be blank");
+                }
                 args = args == null ? List.of() : List.copyOf(args);
                 env = env == null ? Map.of() : Map.copyOf(env);
                 timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+                if (timeout.isZero() || timeout.isNegative()) {
+                    throw new IllegalArgumentException("timeout must be positive");
+                }
                 protocol = protocol == null ? Protocol.AUTO : protocol;
             }
 
@@ -62,6 +67,14 @@ public interface McpConnection extends AutoCloseable {
 
             public static Stdio of(String name, String command, String... args) {
                 return new Stdio(name, command, List.of(args), Map.of(), DEFAULT_TIMEOUT, Protocol.AUTO);
+            }
+
+            public Stdio withEnv(Map<String, String> env) {
+                return new Stdio(name, command, args, env, timeout, protocol);
+            }
+
+            public Stdio withTimeout(Duration timeout) {
+                return new Stdio(name, command, args, env, timeout, protocol);
             }
 
             public Stdio withProtocol(Protocol protocol) {
@@ -88,10 +101,13 @@ public interface McpConnection extends AutoCloseable {
                 Protocol protocol)
                 implements ServerConfig {
             public Http {
-                Objects.requireNonNull(name, "name");
-                Objects.requireNonNull(url, "url");
+                if (name == null || name.isBlank()) throw new IllegalArgumentException("name must not be blank");
+                if (url == null || url.isBlank()) throw new IllegalArgumentException("url must not be blank");
                 headers = headers == null ? Map.of() : Map.copyOf(headers);
                 timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
+                if (timeout.isZero() || timeout.isNegative()) {
+                    throw new IllegalArgumentException("timeout must be positive");
+                }
                 protocol = protocol == null ? Protocol.AUTO : protocol;
             }
 
@@ -122,6 +138,18 @@ public interface McpConnection extends AutoCloseable {
                         Protocol.AUTO);
             }
 
+            public Http withHeaders(Map<String, String> headers) {
+                return new Http(name, url, headers, headerSupplier, timeout, protocol);
+            }
+
+            public Http withHeaderSupplier(Supplier<Map<String, String>> headerSupplier) {
+                return new Http(name, url, headers, headerSupplier, timeout, protocol);
+            }
+
+            public Http withTimeout(Duration timeout) {
+                return new Http(name, url, headers, headerSupplier, timeout, protocol);
+            }
+
             public Http withProtocol(Protocol protocol) {
                 return new Http(name, url, headers, headerSupplier, timeout, protocol);
             }
@@ -132,9 +160,10 @@ public interface McpConnection extends AutoCloseable {
 
             @Override
             public String toString() {
-                return "Http[name=" + name + ", url=" + url + ", headers=" + SecretRedactor.redactStringMap(headers)
-                        + ", headerSupplier=" + (headerSupplier != null ? "<present>" : "null")
-                        + ", timeout=" + timeout + ", protocol=" + protocol + "]";
+                return "Http[name=" + name + ", url=" + SecretRedactor.redactUrl(url) + ", headers="
+                        + SecretRedactor.redactStringMap(headers) + ", headerSupplier="
+                        + (headerSupplier != null ? "<present>" : "null") + ", timeout=" + timeout + ", protocol="
+                        + protocol + "]";
             }
         }
     }
@@ -144,7 +173,7 @@ public interface McpConnection extends AutoCloseable {
         public static final AgentTool.Annotations DEFAULT_ANNOTATIONS = AgentTool.Annotations.UNTRUSTED;
 
         public ToolDef {
-            Objects.requireNonNull(name, "name");
+            if (name == null || name.isBlank()) throw new IllegalArgumentException("name must not be blank");
             description = description == null ? "" : description;
             inputSchema = inputSchema == null ? Schema.object().build() : inputSchema;
             annotations = annotations == null ? DEFAULT_ANNOTATIONS : annotations;
@@ -173,12 +202,21 @@ public interface McpConnection extends AutoCloseable {
     }
 
     static McpConnection connect(ServerConfig config) {
-        return SdkMcpConnection.connect(config);
+        return SdkMcpConnection.connect(config, CancellationToken.none());
+    }
+
+    static McpConnection connect(ServerConfig config, CancellationToken signal) {
+        return SdkMcpConnection.connect(config, signal);
     }
 
     String serverName();
 
     List<ToolDef> listTools();
+
+    default List<ToolDef> listTools(CancellationToken signal) {
+        if (signal != null) signal.throwIfCancelled();
+        return listTools();
+    }
 
     CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal);
 

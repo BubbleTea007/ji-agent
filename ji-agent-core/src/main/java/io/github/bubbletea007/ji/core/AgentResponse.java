@@ -121,7 +121,7 @@ public record AgentResponse(
         return finalMessage != null && finalMessage.isError();
     }
 
-    /** True when the run stopped at a durable suspension and awaits {@code submitActions(...)}. */
+    /** True when the run stopped at a durable suspension and awaits {@code AgentSession.resume(ResumeInput)}. */
     public boolean isSuspended() {
         return suspended;
     }

@@ -145,7 +145,7 @@ public final class AgentStream {
     public <T> AgentResponse.Structured<T> complete(TypeToken<T> type, Agent.OutputMode mode) {
         Objects.requireNonNull(type, "type");
         return StructuredOutput.execute(
-                this, hasBaseTools.getAsBoolean(), type, mode == null ? Agent.OutputMode.AUTO : mode);
+                buildConfig(), runner, hasBaseTools.getAsBoolean(), type, mode == null ? Agent.OutputMode.AUTO : mode);
     }
 
     public CompletableFuture<AgentResponse> completeAsync() {
@@ -160,19 +160,11 @@ public final class AgentStream {
     public <T> CompletableFuture<AgentResponse.Structured<T>> completeAsync(TypeToken<T> type, Agent.OutputMode mode) {
         Objects.requireNonNull(type, "type");
         Run.Config base = buildConfig();
-        return runAsync(base.cancellation(), asyncCancel -> {
-            AgentStream snapshot = new AgentStream(hasBaseTools, executor, runner);
-            snapshot.eventListeners.addAll(base.eventListeners());
-            snapshot.extraTools.addAll(base.extraTools());
-            snapshot.extraInterceptors.addAll(base.extraInterceptors());
-            snapshot.optionOverrides = base.options();
-            snapshot.cancellation = asyncCancel;
-            snapshot.parentToolCallId = base.parentToolCallId();
-            snapshot.usageSink = base.usageSink();
-            snapshot.sourcePrefix = base.sourcePrefix();
-            snapshot.resumeFrom = base.resumeFrom();
-            return snapshot.complete(type, mode);
-        });
+        Agent.OutputMode effectiveMode = mode == null ? Agent.OutputMode.AUTO : mode;
+        return runAsync(
+                base.cancellation(),
+                asyncCancel -> StructuredOutput.execute(
+                        base.withCancellation(asyncCancel), runner, hasBaseTools.getAsBoolean(), type, effectiveMode));
     }
 
     private <R> CompletableFuture<R> runAsync(CancellationToken parent, Function<CancellationToken, R> task) {
@@ -197,10 +189,6 @@ public final class AgentStream {
             throw failure;
         }
         return future;
-    }
-
-    AgentResponse completeWith(Run.Config cfg) {
-        return runner.apply(cfg);
     }
 
     Run.Config buildConfig() {

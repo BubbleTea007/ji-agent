@@ -20,7 +20,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
-import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
@@ -43,7 +42,6 @@ import io.github.bubbletea007.ji.core.AgentInterceptor.TurnOutcome;
  * ({@code Run -> Turn -> Model -> Tool}) with native peer-to-peer {@link Handoff} support.
  */
 final class Run {
-    static final RunContext.Key<Consumer<Throwable>> ERROR_HANDLER_KEY = RunContext.Key.of("ji.internal.errorHandler");
     static final RunContext.Key<UsageSink> USAGE_SINK_KEY = RunContext.Key.of("ji.internal.usageSink");
     static final RunContext.Key<String> USAGE_PREFIX_KEY = RunContext.Key.of("ji.internal.usagePrefix");
 
@@ -66,58 +64,6 @@ final class Run {
             sourcePrefix = sourcePrefix == null ? "" : sourcePrefix;
         }
 
-        Config withOptions(ChatOptions updated) {
-            return new Config(
-                    updated,
-                    extraTools,
-                    extraInterceptors,
-                    eventListeners,
-                    cancellation,
-                    parentToolCallId,
-                    usageSink,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
-        Config withTools(List<AgentTool<?>> updated) {
-            return new Config(
-                    options,
-                    updated,
-                    extraInterceptors,
-                    eventListeners,
-                    cancellation,
-                    parentToolCallId,
-                    usageSink,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
-        Config withInterceptors(List<AgentInterceptor> updated) {
-            return new Config(
-                    options,
-                    extraTools,
-                    updated,
-                    eventListeners,
-                    cancellation,
-                    parentToolCallId,
-                    usageSink,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
-        Config withEventListeners(List<Consumer<AgentEvent>> updated) {
-            return new Config(
-                    options,
-                    extraTools,
-                    extraInterceptors,
-                    updated,
-                    cancellation,
-                    parentToolCallId,
-                    usageSink,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
         Config withCancellation(CancellationToken updated) {
             return new Config(
                     options,
@@ -131,75 +77,46 @@ final class Run {
                     resumeFrom);
         }
 
-        Config withParentToolCallId(String updated) {
+        Config withStructured(
+                ChatOptions updatedOptions,
+                List<AgentTool<?>> updatedTools,
+                List<AgentInterceptor> updatedInterceptors) {
             return new Config(
-                    options,
-                    extraTools,
-                    extraInterceptors,
-                    eventListeners,
-                    cancellation,
-                    updated,
-                    usageSink,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
-        Config withUsageSink(UsageSink updated) {
-            return new Config(
-                    options,
-                    extraTools,
-                    extraInterceptors,
-                    eventListeners,
-                    cancellation,
-                    parentToolCallId,
-                    updated,
-                    sourcePrefix,
-                    resumeFrom);
-        }
-
-        Config withSourcePrefix(String updated) {
-            return new Config(
-                    options,
-                    extraTools,
-                    extraInterceptors,
-                    eventListeners,
-                    cancellation,
-                    parentToolCallId,
-                    usageSink,
-                    updated,
-                    resumeFrom);
-        }
-
-        Config withResumeFrom(SessionCheckpoint updated) {
-            return new Config(
-                    options,
-                    extraTools,
-                    extraInterceptors,
+                    updatedOptions,
+                    updatedTools,
+                    updatedInterceptors,
                     eventListeners,
                     cancellation,
                     parentToolCallId,
                     usageSink,
                     sourcePrefix,
-                    updated);
+                    resumeFrom);
         }
     }
 
-    private static final class TurnTracker {
+    private sealed interface BatchSettlement {
+        record Normal() implements BatchSettlement {}
+
+        record Suspended(Map<String, String> metadata) implements BatchSettlement {}
+
+        record Terminated() implements BatchSettlement {}
+
+        record Handoff(io.github.bubbletea007.ji.core.Handoff.Transfer transfer) implements BatchSettlement {}
+    }
+
+    private static final class TurnControl {
         boolean started;
-        boolean batchTerminated;
         boolean hadToolCalls;
-        boolean suspended;
-        Map<String, String> suspendMetadata = Map.of();
-        Handoff.Transfer handoff;
+        BatchSettlement batch = new BatchSettlement.Normal();
         Message.Assistant reply;
         List<Message.ToolResult> toolResults = List.of();
-        Throwable failure;
     }
 
     private Agent agent;
     private final AgentSession session;
     private final Config config;
     private List<AgentInterceptor> interceptors;
+    private final Consumer<Throwable> errorHandler;
     private final AgentEvent.Listener emit;
     private final Thread thread;
     private final CancellationToken cancel;
@@ -216,7 +133,6 @@ final class Run {
     private final Map<UsageKey, AtomicReference<Usage>> usageBreakdown = new ConcurrentHashMap<>();
     private final AtomicReference<JiException> budgetExceeded = new AtomicReference<>();
     private final String logicalRunId;
-    private final UsageSink childUsageSink = this::recordChildUsage;
     private long firstTokenMs = -1;
     private long modelDurationMs;
     private long toolDurationMs;
@@ -228,9 +144,10 @@ final class Run {
         this.agent = session.agent();
         this.session = session;
         this.config = config;
+        this.interceptors = mergeInterceptors(config, agent);
         this.thread = Thread.currentThread();
         this.cancel = CancellationToken.linked(config.cancellation());
-        this.interceptors = mergeInterceptors(agent, config);
+        this.errorHandler = err -> session.agent().reportError(err);
         SessionCheckpoint resumeFrom = config.resumeFrom();
         this.logicalRunId = resumeFrom != null
                 ? resumeFrom.logicalRunId()
@@ -239,13 +156,13 @@ final class Run {
             totalUsage.set(resumeFrom.totalRunUsage());
             resumeFrom.runUsageByKey().forEach((key, usage) -> usageBreakdown.put(key, new AtomicReference<>(usage)));
         }
-        Consumer<Throwable> onError = err -> session.agent().reportError(err);
-        this.runContext.set(ERROR_HANDLER_KEY, onError);
-        this.runContext.set(USAGE_SINK_KEY, childUsageSink);
+        this.runContext.set(
+                USAGE_SINK_KEY,
+                (source, provider, modelId, usage) -> recordUsage(source, provider, modelId, usage, true));
         this.runContext.set(USAGE_PREFIX_KEY, config.sourcePrefix());
-        AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit, onError);
+        AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit, errorHandler);
         for (Consumer<AgentEvent> listener : config.eventListeners()) {
-            downstream = downstream.andThen(AgentEvent.Listener.safe(listener, onError));
+            downstream = downstream.andThen(AgentEvent.Listener.safe(listener, errorHandler));
         }
         AgentEvent.Listener finalDownstream = downstream;
         this.emit = event -> {
@@ -257,56 +174,12 @@ final class Run {
         };
     }
 
-    private static List<AgentInterceptor> mergeInterceptors(Agent a, Config cfg) {
-        List<AgentInterceptor> all = new ArrayList<>(
-                a.interceptors().size() + cfg.extraInterceptors().size());
-        flattenInto(a.interceptors(), all);
-        flattenInto(cfg.extraInterceptors(), all);
-        return List.copyOf(all);
-    }
-
-    private static void flattenInto(List<AgentInterceptor> source, List<AgentInterceptor> target) {
-        for (AgentInterceptor i : source) {
-            if (i instanceof CompositeInterceptor c) target.addAll(c.members);
-            else target.add(i);
-        }
-    }
-
-    static AgentInterceptor compose(AgentInterceptor first, AgentInterceptor after) {
-        List<AgentInterceptor> members = new ArrayList<>(4);
-        if (first instanceof CompositeInterceptor c) members.addAll(c.members);
-        else members.add(first);
-        if (after instanceof CompositeInterceptor c) members.addAll(c.members);
-        else members.add(after);
-        return new CompositeInterceptor(List.copyOf(members));
-    }
-
-    private static final class CompositeInterceptor implements AgentInterceptor {
-        final List<AgentInterceptor> members;
-
-        CompositeInterceptor(List<AgentInterceptor> members) {
-            this.members = members;
-        }
-
-        @Override
-        public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
-            return Chain.execute(members, AgentInterceptor::interceptRun, call, next::proceed);
-        }
-
-        @Override
-        public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
-            return Chain.execute(members, AgentInterceptor::interceptTurn, call, next::proceed);
-        }
-
-        @Override
-        public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
-            return Chain.execute(members, AgentInterceptor::interceptModel, call, next::proceed);
-        }
-
-        @Override
-        public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
-            return Chain.execute(members, AgentInterceptor::interceptTool, call, next::proceed);
-        }
+    /**
+     * Outer ring = run/session-scoped interceptors (never dropped across peer-to-peer Handoff).
+     * Inner ring = active agent's blueprint interceptors (switched on Handoff).
+     */
+    private static List<AgentInterceptor> mergeInterceptors(Config cfg, Agent activeAgent) {
+        return AgentInterceptor.flatten(cfg.extraInterceptors(), activeAgent.interceptors());
     }
 
     Thread thread() {
@@ -338,8 +211,7 @@ final class Run {
         emit.accept(new AgentEvent.AgentStart(session.id()));
         try {
             String initialPrompt = session.systemPrompt();
-            RunCall runCall =
-                    new RunCall(session.id(), agent, inputMessages, initialPrompt, List.of(), cancel, runContext);
+            RunCall runCall = new RunCall(meta(0), agent, inputMessages, initialPrompt, List.of());
 
             AgentResponse response = Chain.execute(interceptors, AgentInterceptor::interceptRun, runCall, c -> {
                 this.history = new ArrayList<>(session.visibleHistory());
@@ -360,6 +232,10 @@ final class Run {
             emit.accept(new AgentEvent.AgentFailed(error));
             throw error;
         }
+    }
+
+    private CallMeta meta(int turn) {
+        return new CallMeta(session.id(), turn, cancel, runContext, errorHandler);
     }
 
     private record UsageEntry(String source, String provider, String model, Usage usage) {}
@@ -406,7 +282,7 @@ final class Run {
             for (ToolBatch.Entry entry : entries) {
                 UsageEntry pending = toolUsage(entry);
                 if (pending != null) {
-                    recordUsage(pending.source(), pending.provider(), pending.model(), pending.usage());
+                    recordUsage(pending.source(), pending.provider(), pending.model(), pending.usage(), false);
                     usages.add(pending);
                 }
             }
@@ -432,8 +308,7 @@ final class Run {
             commitOne(entry.msg(), true);
             UsageEntry pending = toolUsage(entry);
             if (pending != null) {
-                session.history().appendUsage(pending.source(), pending.provider(), pending.model(), pending.usage());
-                recordUsage(pending.source(), pending.provider(), pending.model(), pending.usage());
+                recordUsage(pending.source(), pending.provider(), pending.model(), pending.usage(), true);
             }
         }
 
@@ -498,20 +373,27 @@ final class Run {
             while (true) {
                 if (resumeFrom != null && !resumeConsumed) {
                     resumeConsumed = true;
-                    ResumeOutcome resumed = resumePendingTools(resumeFrom, turn);
-                    handoffs += resumed.handoffsDelta();
-                    if (resumed.suspended()) {
-                        suspendRun(resumed.suspendMetadata(), turn, handoffs, true);
-                        suspendedRun = true;
-                        last = lastAssistant(history);
-                        break;
-                    }
-                    if (resumed.handoffApplied()) {
-                        continue;
-                    }
-                    if (resumed.terminated()) {
-                        last = lastAssistant(history);
-                        break;
+                    List<Content.ToolCall> unpaired =
+                            session.history().checkpointView().unpairedToolCalls();
+                    if (!unpaired.isEmpty()) {
+                        checkAbortOrTimeout();
+                        ToolCatalog.Catalog catalog = resolveCatalog(session.state());
+                        BatchSettlement resumed = executeToolBatch(
+                                turn, handoffs, catalog, unpaired, resumeFrom.approvalDecisions(), new ArrayList<>());
+                        if (resumed instanceof BatchSettlement.Suspended s) {
+                            suspendRun(s.metadata(), turn, handoffs, true);
+                            suspendedRun = true;
+                            last = lastAssistant(history);
+                            break;
+                        }
+                        if (resumed instanceof BatchSettlement.Handoff h) {
+                            handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
+                            continue;
+                        }
+                        if (resumed instanceof BatchSettlement.Terminated) {
+                            last = lastAssistant(history);
+                            break;
+                        }
                     }
                 }
                 checkGuards(turn);
@@ -523,19 +405,13 @@ final class Run {
                 }
 
                 TurnCall turnCall = new TurnCall(
-                        session.id(),
-                        currentTurn,
-                        baseState,
-                        List.copyOf(pending),
-                        Optional.ofNullable(lastOutcome),
-                        cancel,
-                        runContext);
+                        meta(currentTurn), baseState, List.copyOf(pending), Optional.ofNullable(lastOutcome));
                 pending.clear();
 
                 boolean pollSteeringThisTurn = !steeringAlreadyPolled;
                 steeringAlreadyPolled = false;
 
-                TurnTracker tracker = new TurnTracker();
+                TurnControl control = new TurnControl();
                 TurnOutcome outcome = null;
                 try {
                     int handoffsAtTurn = handoffs;
@@ -543,29 +419,24 @@ final class Run {
                             interceptors,
                             AgentInterceptor::interceptTurn,
                             turnCall,
-                            tc -> executeSingleTurn(tc, pollSteeringThisTurn, tracker, handoffsAtTurn));
+                            tc -> executeSingleTurn(tc, pollSteeringThisTurn, control, handoffsAtTurn));
                 } finally {
                     livePartial = null;
-                    if (tracker.started) {
+                    if (control.started) {
                         Message.Assistant endReply =
-                                outcome != null && outcome.assistant() != null ? outcome.assistant() : tracker.reply;
+                                outcome != null && outcome.assistant() != null ? outcome.assistant() : control.reply;
                         List<Message.ToolResult> endTools =
-                                outcome != null ? outcome.toolResults() : tracker.toolResults;
+                                outcome != null ? outcome.toolResults() : control.toolResults;
                         emit.accept(new AgentEvent.TurnEnd(currentTurn, endReply, endTools));
                     }
-                }
-
-                if (tracker.failure != null) {
-                    if (tracker.failure instanceof RuntimeException re) throw re;
-                    throw (Error) tracker.failure;
                 }
 
                 checkAbortOrTimeout();
                 lastOutcome = outcome;
                 last = outcome != null ? outcome.assistant() : null;
 
-                if (tracker.suspended) {
-                    suspendRun(tracker.suspendMetadata, turn, handoffs, false);
+                if (control.batch instanceof BatchSettlement.Suspended s) {
+                    suspendRun(s.metadata(), turn, handoffs, false);
                     suspendedRun = true;
                     break;
                 }
@@ -574,19 +445,13 @@ final class Run {
                     break;
                 }
 
-                if (tracker.handoff != null) {
-                    handoffs++;
-                    if (handoffs > maxHandoffs) {
-                        throw new JiException(
-                                JiException.Code.BUDGET_EXCEEDED,
-                                "Exceeded maxHandoffs (" + maxHandoffs + ") at tool " + tracker.handoff.toolName());
-                    }
-                    applyHandoff(tracker.handoff, handoffs);
+                if (control.batch instanceof BatchSettlement.Handoff h) {
+                    handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
                     pending.addAll(outcome.followUpMessages());
                     continue;
                 }
 
-                if (tracker.batchTerminated) {
+                if (control.batch instanceof BatchSettlement.Terminated) {
                     if (outcome.action() == TurnOutcome.Action.CONTINUE) {
                         pending.addAll(outcome.followUpMessages());
                         continue;
@@ -595,7 +460,7 @@ final class Run {
                 }
 
                 List<Message> extraFollowUps = outcome.followUpMessages();
-                if (!tracker.hadToolCalls) {
+                if (!control.hadToolCalls) {
                     List<Message> next = extraFollowUps;
                     if (next.isEmpty()) {
                         next = session.drainSteering();
@@ -644,7 +509,7 @@ final class Run {
         }
     }
 
-    private TurnOutcome executeSingleTurn(TurnCall tc, boolean pollSteering, TurnTracker tracker, int handoffsAtTurn) {
+    private TurnOutcome executeSingleTurn(TurnCall tc, boolean pollSteering, TurnControl control, int handoffsAtTurn) {
         SessionState effState = tc.state();
         AtomicReference<ModelInfo> activeModelInfo =
                 new AtomicReference<>(effState.model().info());
@@ -652,7 +517,7 @@ final class Run {
         AtomicBoolean modelStarted = new AtomicBoolean();
         Message.Assistant turnReply = null;
 
-        tracker.started = true;
+        control.started = true;
         emit.accept(new AgentEvent.TurnStart(tc.turn()));
         try {
             if (!tc.pendingMessages().isEmpty()) commit(tc.pendingMessages(), true);
@@ -666,12 +531,12 @@ final class Run {
             Message.Assistant reply = invocation.reply();
             catalog = invocation.catalog();
             turnReply = reply;
-            tracker.reply = reply;
-            recordUsage(mainSource(), reply.provider(), reply.model(), reply.usage());
+            control.reply = reply;
+            recordUsage(mainSource(), reply.provider(), reply.model(), reply.usage(), false);
             commitOne(reply, !modelStarted.get());
 
             List<Content.ToolCall> calls = reply.isError() ? List.of() : reply.toolCalls();
-            tracker.hadToolCalls = !calls.isEmpty();
+            control.hadToolCalls = !calls.isEmpty();
             if (!calls.isEmpty()) {
                 if (cancel.isCancelled() || timedOut.get()) {
                     commitSkippedToolCalls(calls, turnToolResults);
@@ -682,67 +547,16 @@ final class Run {
                     turnToolResults.addAll(truncated);
                     commit(truncated, true);
                 } else {
-                    long toolT0 = System.nanoTime();
-                    BatchCollector collector = new BatchCollector();
-                    ToolBatch.BatchResult batch;
-                    try {
-                        batch = new ToolBatch(
-                                        interceptors,
-                                        session.id(),
-                                        tc.turn(),
-                                        catalog.modelTools(),
-                                        catalog.callableTools(),
-                                        cancel,
-                                        session.signals(),
-                                        runContext,
-                                        emit,
-                                        agent.executor(),
-                                        Map.of())
-                                .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
-                                    collector.onEntry(entry, turnToolResults);
-                                });
-                    } finally {
-                        toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
-                    }
-                    ToolBatch.BatchOutcome outcome = batch.outcome();
-                    if (outcome instanceof ToolBatch.BatchOutcome.Failed failed) {
-                        collector.flushHeldNormally();
-                        throw failed.terminalError();
-                    } else if (outcome instanceof ToolBatch.BatchOutcome.Handoff handoff) {
-                        collector.flushHeldNormally();
-                        tracker.handoff = handoff.transfer();
-                    } else if (outcome instanceof ToolBatch.BatchOutcome.Terminated) {
-                        if (session.history().supportsCheckpoint()) {
-                            collector.sealTerminated(tc.turn(), handoffsAtTurn);
-                            terminalCheckpointWritten = true;
-                        } else {
-                            collector.flushHeldNormally();
-                        }
-                        tracker.batchTerminated = true;
-                    } else if (outcome instanceof ToolBatch.BatchOutcome.Suspended suspended) {
-                        collector.flushHeldNormally();
-                        tracker.suspended = true;
-                        tracker.suspendMetadata = suspended.metadata();
-                    } else {
-                        collector.flushHeldNormally();
-                    }
+                    control.batch =
+                            executeToolBatch(tc.turn(), handoffsAtTurn, catalog, calls, Map.of(), turnToolResults);
                 }
             } else {
                 checkAbortOrTimeout();
             }
 
-            tracker.toolResults = List.copyOf(turnToolResults);
+            control.toolResults = List.copyOf(turnToolResults);
             return new TurnOutcome(
-                    session.id(),
-                    tc.turn(),
-                    reply,
-                    tracker.toolResults,
-                    history,
-                    totalUsage.get(),
-                    cancel,
-                    runContext,
-                    TurnOutcome.Action.DEFAULT,
-                    List.of());
+                    reply, control.toolResults, history, totalUsage.get(), TurnOutcome.Action.DEFAULT, List.of());
         } catch (RuntimeException | Error error) {
             livePartial = null;
             JiException normalized = normalizeTimeout(error);
@@ -759,40 +573,86 @@ final class Run {
                         errMsg);
                 commitOne(turnReply, !modelStarted.get());
             }
-            tracker.reply = turnReply;
-            tracker.toolResults = List.copyOf(turnToolResults);
-            tracker.failure = normalized != null ? normalized : error;
-            return new TurnOutcome(
-                    session.id(),
-                    tc.turn(),
-                    turnReply,
-                    tracker.toolResults,
-                    history,
-                    totalUsage.get(),
-                    cancel,
-                    runContext,
-                    TurnOutcome.Action.END,
-                    List.of());
+            control.reply = turnReply;
+            control.toolResults = List.copyOf(turnToolResults);
+            if (normalized != null) throw normalized;
+            throw error;
         }
     }
 
-    private void recordUsage(String source, String provider, String modelId, Usage usage) {
-        if (usage == null || usage.totalTokens() <= 0) return;
-        totalUsage.accumulateAndGet(usage, Usage::plus);
-        usageBreakdown
-                .computeIfAbsent(new UsageKey(source, provider, modelId), ignored -> new AtomicReference<>(Usage.ZERO))
-                .accumulateAndGet(usage, Usage::plus);
-        UsageSink upstream = config.usageSink();
-        if (upstream != null) upstream.record(source, provider, modelId, usage);
+    private BatchSettlement executeToolBatch(
+            int turn,
+            int handoffsAtTurn,
+            ToolCatalog.Catalog catalog,
+            List<Content.ToolCall> calls,
+            Map<String, Approval.Decision> resumedDecisions,
+            List<Message.ToolResult> outResults) {
+        long toolT0 = System.nanoTime();
+        BatchCollector collector = new BatchCollector();
+        ToolBatch.BatchResult batch;
+        try {
+            batch = new ToolBatch(
+                            interceptors,
+                            session.id(),
+                            turn,
+                            catalog.modelTools(),
+                            catalog.callableTools(),
+                            cancel,
+                            runContext,
+                            errorHandler,
+                            emit,
+                            agent.executor(),
+                            resumedDecisions)
+                    .run(agent.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
+                        collector.onEntry(entry, outResults);
+                    });
+        } finally {
+            toolDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0);
+        }
+        ToolBatch.BatchOutcome outcome = batch.outcome();
+        if (outcome instanceof ToolBatch.BatchOutcome.Failed failed) {
+            collector.flushHeldNormally();
+            throw failed.terminalError();
+        }
+        if (outcome instanceof ToolBatch.BatchOutcome.Handoff handoff) {
+            collector.flushHeldNormally();
+            return new BatchSettlement.Handoff(handoff.transfer());
+        }
+        if (outcome instanceof ToolBatch.BatchOutcome.Terminated) {
+            if (session.history().supportsCheckpoint()) {
+                collector.sealTerminated(turn, handoffsAtTurn);
+                terminalCheckpointWritten = true;
+            } else {
+                collector.flushHeldNormally();
+            }
+            return new BatchSettlement.Terminated();
+        }
+        if (outcome instanceof ToolBatch.BatchOutcome.Suspended suspended) {
+            collector.flushHeldNormally();
+            return new BatchSettlement.Suspended(suspended.metadata());
+        }
+        collector.flushHeldNormally();
+        return new BatchSettlement.Normal();
     }
 
-    private void recordChildUsage(String source, String provider, String modelId, Usage usage) {
+    private int advanceHandoff(Handoff.Transfer transfer, int currentHandoffs, int maxHandoffs) {
+        int next = currentHandoffs + 1;
+        if (next > maxHandoffs) {
+            throw new JiException(
+                    JiException.Code.BUDGET_EXCEEDED,
+                    "Exceeded maxHandoffs (" + maxHandoffs + ") at tool " + transfer.toolName());
+        }
+        applyHandoff(transfer, next);
+        return next;
+    }
+
+    private void recordUsage(String source, String provider, String modelId, Usage usage, boolean persist) {
         if (usage == null || usage.totalTokens() <= 0) return;
         totalUsage.accumulateAndGet(usage, Usage::plus);
         usageBreakdown
                 .computeIfAbsent(new UsageKey(source, provider, modelId), ignored -> new AtomicReference<>(Usage.ZERO))
                 .accumulateAndGet(usage, Usage::plus);
-        session.history().appendUsage(source, provider, modelId, usage);
+        if (persist) session.history().appendUsage(source, provider, modelId, usage);
         UsageSink upstream = config.usageSink();
         if (upstream != null) upstream.record(source, provider, modelId, usage);
         checkBudget();
@@ -827,75 +687,6 @@ final class Run {
         return value instanceof String s ? s : "";
     }
 
-    private record ResumeOutcome(
-            boolean suspended,
-            Map<String, String> suspendMetadata,
-            boolean handoffApplied,
-            boolean terminated,
-            int handoffsDelta) {}
-
-    private ResumeOutcome resumePendingTools(SessionCheckpoint resumeFrom, int currentTurn) {
-        List<Content.ToolCall> unpaired = session.history().checkpointView().unpairedToolCalls();
-        if (unpaired.isEmpty()) return new ResumeOutcome(false, Map.of(), false, false, 0);
-        ToolCatalog.Catalog catalog = resolveCatalog(session.state());
-        List<Message.ToolResult> results = new ArrayList<>();
-        BatchCollector collector = new BatchCollector();
-        ToolBatch.BatchResult batch = new ToolBatch(
-                        interceptors,
-                        session.id(),
-                        currentTurn,
-                        catalog.modelTools(),
-                        catalog.callableTools(),
-                        cancel,
-                        session.signals(),
-                        runContext,
-                        emit,
-                        agent.executor(),
-                        resumeFrom.approvalDecisions())
-                .run(
-                        agent.toolExecutionMode(),
-                        unpaired,
-                        config.parentToolCallId(),
-                        entry -> collector.onEntry(entry, results));
-        ToolBatch.BatchOutcome outcome = batch.outcome();
-        int delta = 0;
-        boolean handoffApplied = false;
-        boolean terminated = false;
-        boolean suspended = false;
-        Map<String, String> suspendMetadata = Map.of();
-        if (outcome instanceof ToolBatch.BatchOutcome.Failed failed) {
-            collector.flushHeldNormally();
-            throw failed.terminalError();
-        } else if (outcome instanceof ToolBatch.BatchOutcome.Handoff handoff) {
-            collector.flushHeldNormally();
-            int next = resumeFrom.handoffs() + 1;
-            if (next > agent.maxHandoffs()) {
-                throw new JiException(
-                        JiException.Code.BUDGET_EXCEEDED,
-                        "Exceeded maxHandoffs (" + agent.maxHandoffs() + ") at tool "
-                                + handoff.transfer().toolName());
-            }
-            applyHandoff(handoff.transfer(), next);
-            delta = 1;
-            handoffApplied = true;
-        } else if (outcome instanceof ToolBatch.BatchOutcome.Terminated) {
-            if (session.history().supportsCheckpoint()) {
-                collector.sealTerminated(currentTurn, resumeFrom.handoffs());
-                terminalCheckpointWritten = true;
-            } else {
-                collector.flushHeldNormally();
-            }
-            terminated = true;
-        } else if (outcome instanceof ToolBatch.BatchOutcome.Suspended suspendedOutcome) {
-            collector.flushHeldNormally();
-            suspended = true;
-            suspendMetadata = suspendedOutcome.metadata();
-        } else {
-            collector.flushHeldNormally();
-        }
-        return new ResumeOutcome(suspended, suspendMetadata, handoffApplied, terminated, delta);
-    }
-
     private void suspendRun(Map<String, String> metadata, int turn, int handoffs, boolean retainResumeDecisions) {
         if (!session.history().supportsCheckpoint()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "Session does not support durable suspend");
@@ -919,7 +710,7 @@ final class Run {
         SessionCheckpoint resumeFrom = config.resumeFrom();
         if (resumeFrom == null || resumeFrom.approvalDecisions().isEmpty()) return Map.of();
         Set<String> remaining = new HashSet<>();
-        for (Content.ToolCall call : AgentSession.unpairedToolCalls(history)) remaining.add(call.id());
+        for (Content.ToolCall call : SessionCheckpoint.View.unpairedToolCalls(history)) remaining.add(call.id());
         Map<String, Approval.Decision> retained = new LinkedHashMap<>();
         resumeFrom.approvalDecisions().forEach((toolCallId, decision) -> {
             if (remaining.contains(toolCallId)) retained.put(toolCallId, decision);
@@ -931,7 +722,7 @@ final class Run {
         Agent from = this.agent;
         Agent to = transfer.target();
         this.agent = to;
-        this.interceptors = mergeInterceptors(to, config);
+        this.interceptors = mergeInterceptors(config, to);
         this.runPromptBase = null;
         this.runPromptOverride = null;
         session.switchAgent(to, transfer.agentKey(), transfer.inputFilter());
@@ -1053,15 +844,17 @@ final class Run {
                         compactionSource(),
                         detailString(compaction, "provider"),
                         detailString(compaction, "modelId"),
-                        compaction.usage());
+                        compaction.usage(),
+                        false);
             }
-            applied.ifPresent(compacted -> {
+            return applied.map(compacted -> {
+                List<Message> visible = session.filterHistory(compacted);
                 history.clear();
-                history.addAll(compacted);
+                history.addAll(visible);
+                return visible;
             });
-            return applied;
         });
-        var call = new ModelCall(session.id(), turn, state.model(), req, initialTools, cancel, runContext, binding);
+        var call = new ModelCall(meta(turn), state.model(), req, initialTools, binding);
         AtomicReference<ToolCatalog.Catalog> finalCatalog = new AtomicReference<>(initialCatalog);
 
         Message.Assistant reply = Chain.execute(interceptors, AgentInterceptor::interceptModel, call, c -> {
@@ -1092,8 +885,6 @@ final class Run {
                     partial.apply(ev);
                     emit.accept(new AgentEvent.MessageUpdate(ev));
                 });
-            } catch (RuntimeException | Error err) {
-                throw err;
             } finally {
                 modelDurationMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - modelT0);
                 livePartial = null;
@@ -1129,36 +920,6 @@ final class Run {
         if (agent.maxTotalTokens() > 0 && totalUsage.get().totalTokens() >= agent.maxTotalTokens()) {
             throw new JiException(
                     JiException.Code.BUDGET_EXCEEDED, "Exceeded maxTotalTokens (" + agent.maxTotalTokens() + ")");
-        }
-    }
-
-    private static final class LivePartial {
-        private final String provider;
-        private final String model;
-        private final StringBuilder thinking = new StringBuilder();
-        private final StringBuilder text = new StringBuilder();
-        private final List<Content.ToolCall> toolCalls = new ArrayList<>();
-
-        LivePartial(String provider, String model) {
-            this.provider = provider;
-            this.model = model;
-        }
-
-        synchronized void apply(AssistantEvent event) {
-            switch (event) {
-                case AssistantEvent.ThinkingDelta(var d) -> thinking.append(d);
-                case AssistantEvent.TextDelta(var d) -> text.append(d);
-                case AssistantEvent.ToolCallEnd(var tc) -> toolCalls.add(tc);
-                case AssistantEvent.ToolCallDelta ignored -> {}
-            }
-        }
-
-        synchronized Message.Assistant snapshot() {
-            List<Content> blocks = new ArrayList<>(2 + toolCalls.size());
-            if (!thinking.isEmpty()) blocks.add(Content.thinking(thinking.toString()));
-            if (!text.isEmpty()) blocks.add(Content.text(text.toString()));
-            blocks.addAll(toolCalls);
-            return new Message.Assistant(blocks, provider, model, Usage.ZERO, StopReason.STOP, null);
         }
     }
 }

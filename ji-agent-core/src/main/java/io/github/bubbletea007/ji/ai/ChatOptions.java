@@ -44,7 +44,9 @@ public final class ChatOptions {
 
         record JsonSchema(String name, String description, Schema schema, boolean strict) implements ResponseFormat {
             public JsonSchema {
-                Objects.requireNonNull(name, "name");
+                if (name == null || name.isBlank()) {
+                    throw new IllegalArgumentException("ResponseFormat.JsonSchema name must be non-blank");
+                }
                 Objects.requireNonNull(schema, "schema");
             }
         }
@@ -170,7 +172,8 @@ public final class ChatOptions {
     public String toString() {
         return "ChatOptions[maxTokens=" + maxTokens + ", temperature=" + temperature + ", topP=" + topP
                 + ", stopSequences=" + stopSequences + ", thinkingLevel=" + thinkingLevel + ", toolChoice="
-                + toolChoice + ", responseFormat=" + responseFormat + ", extraBody=" + extraBody + "]";
+                + toolChoice + ", responseFormat=" + responseFormat + ", extraBody="
+                + SecretRedactor.redactObjectMap(extraBody) + "]";
     }
 
     public static final class Builder {

@@ -1,8 +1,5 @@
 package io.github.bubbletea007.ji.spring;
 
-import java.util.ArrayList;
-import java.util.List;
-
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -24,13 +21,12 @@ public class JiMcpAutoConfiguration {
     @ConditionalOnMissingBean
     McpPlugin jiMcpPlugin(JiProperties properties) {
         JiProperties.McpProps mcp = properties.mcp();
-        List<McpConnection.ServerConfig> configs = new ArrayList<>(mcp.servers().size());
-        mcp.servers().forEach((name, s) -> configs.add(toServerConfig(name, s)));
-        McpPlugin plugin = McpPlugin.connect(configs.toArray(McpConnection.ServerConfig[]::new));
-        if (mcp.prefixToolNames() != null) plugin = plugin.withPrefixToolNames(mcp.prefixToolNames());
-        if (mcp.maxOutputChars() >= 0) plugin = plugin.withMaxOutputChars(mcp.maxOutputChars());
-        if (mcp.trustAnnotations()) plugin = plugin.withTrustAnnotations(true);
-        return plugin;
+        McpPlugin.Builder builder = McpPlugin.builder();
+        mcp.servers().forEach((name, s) -> builder.server(toServerConfig(name, s)));
+        if (mcp.prefixToolNames() != null) builder.prefixToolNames(mcp.prefixToolNames());
+        if (mcp.maxOutputChars() >= 0) builder.maxOutputChars(mcp.maxOutputChars());
+        if (mcp.trustAnnotations()) builder.trustAnnotations(true);
+        return builder.connect();
     }
 
     static McpConnection.ServerConfig toServerConfig(String name, JiProperties.McpServerProps s) {

@@ -11,7 +11,7 @@ import java.util.function.UnaryOperator;
 
 /**
  * Stack-scoped around-interceptor for HTTP-backed {@link ChatModel}s, sharing {@link Chain} with
- * {@code AgentInterceptor} and {@code SessionInterceptor}.
+ * {@code AgentInterceptor}.
  */
 @FunctionalInterface
 public interface HttpInterceptor extends Chain.Step<HttpInterceptor.Call, Message.Assistant> {

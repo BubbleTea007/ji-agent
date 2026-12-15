@@ -36,6 +36,10 @@ public record ToolResult(List<Content> content, boolean isError, Effect effect, 
         }
     }
 
+    public static ToolResult of(List<Content> content) {
+        return new ToolResult(content, false, new Effect.None(), null, null);
+    }
+
     public static ToolResult text(String v) {
         return new ToolResult(List.of(Content.text(v == null ? "" : v)), false, new Effect.None(), null, null);
     }
@@ -65,7 +69,7 @@ public record ToolResult(List<Content> content, boolean isError, Effect effect, 
 
     /**
      * Requests a durable suspension of the current run. The tool call is left unpaired in the
-     * session tree; the caller resumes it via {@code AgentSession.submitActions(...)}.
+     * session log; the caller resumes it via {@code AgentSession.resume(ResumeInput)}.
      */
     public static ToolResult suspended(String reason) {
         return suspended(reason, Map.of());
@@ -85,10 +89,6 @@ public record ToolResult(List<Content> content, boolean isError, Effect effect, 
     /** True when this result is a suspension request rather than a completed tool execution. */
     public boolean isSuspended() {
         return effect instanceof Effect.Suspend;
-    }
-
-    Map<String, String> suspendMetadata() {
-        return effect instanceof Effect.Suspend signal ? signal.metadata() : Map.of();
     }
 
     public String text() {

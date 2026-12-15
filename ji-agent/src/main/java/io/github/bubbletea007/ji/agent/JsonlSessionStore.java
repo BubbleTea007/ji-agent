@@ -1,26 +1,23 @@
 package io.github.bubbletea007.ji.agent;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
-import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -36,15 +33,19 @@ import io.github.bubbletea007.ji.session.SessionStore;
 
 /**
  * Append-only JSONL file-backed {@link SessionStore} storing a v1 {@link SessionHeader} on line 1
- * followed by {@link SessionEntry} tree nodes, with streaming single-pass reads, batched appends,
- * per-JVM stripe locking combined with cross-process {@link FileChannel#lock()} mutual exclusion,
- * optional {@code fsync}, strict session-ID validation, symlink rejection, O(1) mtime lookups, and
- * self-healing recovery of truncated trailing lines after a process crash.
+ * followed by linear {@link SessionEntry} records, with cross-process {@link FileLock} mutual
+ * exclusion, O(1) tail-leaf verification for conditional appends, atomic header updates, optional
+ * {@code fsync}, strict session-ID validation, symlink rejection, and self-healing recovery of
+ * truncated trailing lines after a process crash.
  */
+@SuppressWarnings("try")
 public final class JsonlSessionStore implements SessionStore {
     private static final int LOCK_STRIPES = 64;
     private static final ReentrantLock[] LOCK_STRIPES_ARRAY = createStripes();
     private static final Pattern VALID_ID = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?");
+    private static final Set<PosixFilePermission> OWNER_DIR_PERMS = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> OWNER_FILE_PERMS = PosixFilePermissions.fromString("rw-------");
+    private static final int TAIL_READ_INITIAL = 8192;
 
     private final Path directory;
     private final boolean fsync;
@@ -95,12 +96,13 @@ public final class JsonlSessionStore implements SessionStore {
         return withLock(sessionId, "read header", file -> {
             ensureNoSymlink(file);
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
-            try (var reader = new BufferedReader(new InputStreamReader(
-                    Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
-                String line = nextNonBlank(reader);
-                if (line == null) return Optional.empty();
+            try (FileChannel ch = WorkspaceFs.openChannelNoFollow(file, StandardOpenOption.READ);
+                    FileLock ignored = ch.lock(0L, Long.MAX_VALUE, true)) {
+                LineReader reader = new LineReader(ch);
+                LineSlice first = reader.nextNonBlank();
+                if (first == null) return Optional.empty();
                 try {
-                    return Optional.of(SessionHeader.fromJson(line));
+                    return Optional.of(SessionHeader.fromJson(first.text()));
                 } catch (JiException e) {
                     return Optional.empty();
                 }
@@ -112,9 +114,65 @@ public final class JsonlSessionStore implements SessionStore {
     public void writeHeader(String sessionId, SessionHeader header) {
         Objects.requireNonNull(header, "header");
         withLock(sessionId, "write header", file -> {
-            ensureNoSymlink(file);
-            if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > 0) return null;
-            appendRaw(file, header.toJson() + "\n");
+            ensureFile(file);
+            try (FileChannel ch = WorkspaceFs.openChannelNoFollow(
+                            file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                    FileLock ignored = ch.lock()) {
+                if (ch.size() > 0) return null;
+                writeAll(ch, (header.toJson() + "\n").getBytes(StandardCharsets.UTF_8));
+                if (fsync) ch.force(false);
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public void updateHeader(String sessionId, SessionHeader header) {
+        Objects.requireNonNull(header, "header");
+        withLock(sessionId, "update header", file -> {
+            ensureFile(file);
+            Path tmp = directory.resolve(sessionId + ".jsonl.tmp." + System.nanoTime());
+            byte[] headerBytes = (header.toJson() + "\n").getBytes(StandardCharsets.UTF_8);
+            try (FileChannel ch = WorkspaceFs.openChannelNoFollow(
+                            file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                    FileLock ignored = ch.lock()) {
+                long restOffset = 0;
+                if (ch.size() > 0) {
+                    LineReader reader = new LineReader(ch);
+                    LineSlice first = reader.nextNonBlank();
+                    if (first != null) {
+                        try {
+                            SessionHeader.fromJson(first.text());
+                            restOffset = first.endOffset();
+                        } catch (JiException notHeader) {
+                            restOffset = 0;
+                        }
+                    }
+                }
+                try (FileChannel out = WorkspaceFs.openChannelNoFollow(
+                        tmp,
+                        StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                    writeAll(out, headerBytes);
+                    long remaining = ch.size() - restOffset;
+                    long pos = restOffset;
+                    while (remaining > 0) {
+                        long transferred = ch.transferTo(pos, remaining, out);
+                        if (transferred <= 0) break;
+                        pos += transferred;
+                        remaining -= transferred;
+                    }
+                    if (fsync) out.force(false);
+                }
+                try {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
             return null;
         });
     }
@@ -136,30 +194,34 @@ public final class JsonlSessionStore implements SessionStore {
         }
         Optional<SessionHeader> header = Optional.empty();
         List<SessionEntry> result = new ArrayList<>();
-        boolean truncatedTail = false;
-        try (var reader = new BufferedReader(
-                new InputStreamReader(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
-            String current = nextNonBlank(reader);
+        long truncateAt = -1;
+        try (FileChannel ch = WorkspaceFs.openChannelNoFollow(file, StandardOpenOption.READ);
+                FileLock ignored = ch.lock(0L, Long.MAX_VALUE, true)) {
+            LineReader reader = new LineReader(ch);
+            long lastGoodOffset = 0;
+            LineSlice current = reader.nextNonBlank();
             if (current != null) {
                 try {
-                    header = Optional.of(SessionHeader.fromJson(current));
-                    current = nextNonBlank(reader);
+                    header = Optional.of(SessionHeader.fromJson(current.text()));
+                    lastGoodOffset = current.endOffset();
+                    current = reader.nextNonBlank();
                 } catch (JiException headerError) {
-                    // Headerless or legacy first-entry line: parse it as an ordinary entry below.
+                    // Headerless or legacy first-entry line: parse as an ordinary entry below.
                 }
             }
             while (current != null) {
-                String next = nextNonBlank(reader);
+                LineSlice next = reader.nextNonBlank();
                 try {
-                    SessionEntry entry = SessionEntry.fromJson(current);
+                    SessionEntry entry = SessionEntry.fromJson(current.text());
                     if (!(header.isEmpty()
                             && entry instanceof SessionEntry.Unknown u
                             && SessionHeader.TYPE.equals(u.rawType()))) {
                         result.add(entry);
                     }
+                    lastGoodOffset = current.endOffset();
                 } catch (JiException e) {
                     if (next == null) {
-                        truncatedTail = true;
+                        truncateAt = lastGoodOffset;
                         break;
                     }
                     throw e;
@@ -167,7 +229,7 @@ public final class JsonlSessionStore implements SessionStore {
                 current = next;
             }
         }
-        if (truncatedTail) truncateTrailingCorruptLine(file);
+        if (truncateAt >= 0) truncateTrailingCorruptLine(file, truncateAt);
         return new SessionStore.SessionData(header, result);
     }
 
@@ -211,13 +273,9 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     @Override
-    public boolean leaseSupported() {
-        return false;
-    }
-
-    @Override
     public void delete(String sessionId) {
         withLock(sessionId, "delete", file -> {
+            ensureNoSymlink(file);
             Files.deleteIfExists(file);
             return null;
         });
@@ -250,9 +308,6 @@ public final class JsonlSessionStore implements SessionStore {
         }
     }
 
-    private static final Set<PosixFilePermission> OWNER_DIR_PERMS = PosixFilePermissions.fromString("rwx------");
-    private static final Set<PosixFilePermission> OWNER_FILE_PERMS = PosixFilePermissions.fromString("rw-------");
-
     private void ensureNoSymlink(Path file) throws IOException {
         if (Files.isSymbolicLink(directory)) {
             throw new JiException(JiException.Code.SESSION, "Refusing to use symlink session directory: " + directory);
@@ -272,11 +327,10 @@ public final class JsonlSessionStore implements SessionStore {
     private void appendRaw(Path file, String payload) throws IOException {
         ensureFile(file);
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
-        try (FileChannel ch = openChannelNoFollow(
+        try (FileChannel ch = WorkspaceFs.openChannelNoFollow(
                         file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
                 FileLock ignored = ch.lock()) {
-            ByteBuffer buf = ByteBuffer.wrap(bytes);
-            while (buf.hasRemaining()) ch.write(buf);
+            writeAll(ch, bytes);
             if (fsync) ch.force(false);
         }
     }
@@ -300,157 +354,150 @@ public final class JsonlSessionStore implements SessionStore {
     }
 
     private boolean conditionalAppendRaw(Path file, String expectedLeafId, String payload) throws IOException {
+        ensureNoSymlink(file);
+        if (expectedLeafId != null && !Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
         ensureFile(file);
-        try (FileChannel ch = openChannelNoFollow(
+        try (FileChannel ch = WorkspaceFs.openChannelNoFollow(
                         file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock ignored = ch.lock()) {
-            if (!isChildlessLeafLocked(ch, expectedLeafId)) return false;
-            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            if (!matchesTailLocked(ch, expectedLeafId)) return false;
             ch.position(ch.size());
-            ByteBuffer buf = ByteBuffer.wrap(bytes);
-            while (buf.hasRemaining()) ch.write(buf);
+            writeAll(ch, payload.getBytes(StandardCharsets.UTF_8));
             if (fsync) ch.force(false);
             return true;
         }
     }
 
-    private static boolean isChildlessLeafLocked(FileChannel ch, String expectedLeafId) throws IOException {
-        if (ch.size() <= 0) return expectedLeafId == null;
-        ch.position(0);
-        BufferedReader reader =
-                new BufferedReader(new InputStreamReader(Channels.newInputStream(ch), StandardCharsets.UTF_8));
-        boolean any = false;
-        boolean found = false;
-        String line;
-        while ((line = reader.readLine()) != null) {
-            line = line.strip();
-            if (line.isEmpty()) continue;
-            SessionEntry entry;
-            try {
-                entry = SessionEntry.fromJson(line);
-            } catch (JiException e) {
-                return false;
-            }
-            if (entry instanceof SessionEntry.Unknown unknown && SessionHeader.TYPE.equals(unknown.rawType())) {
-                continue;
-            }
-            any = true;
-            if (expectedLeafId == null) return false;
-            if (expectedLeafId.equals(entry.id())) found = true;
-            if (expectedLeafId.equals(entry.parentId())) return false;
-        }
-        return expectedLeafId == null ? !any : found;
-    }
-
-    private static FileChannel openChannelNoFollow(Path file, OpenOption... options) throws IOException {
-        Set<OpenOption> opts = new LinkedHashSet<>(Arrays.asList(options));
-        opts.add(LinkOption.NOFOLLOW_LINKS);
+    /** O(1) tail-line verification for linear tapes: reads only the last non-blank line from EOF. */
+    private static boolean matchesTailLocked(FileChannel ch, String expectedLeafId) throws IOException {
+        String lastLine = readLastNonBlankLine(ch);
+        if (lastLine == null) return expectedLeafId == null;
+        SessionEntry tail;
         try {
-            return FileChannel.open(file, opts);
-        } catch (UnsupportedOperationException e) {
-            if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-                throw new IOException("Filesystem refused NOFOLLOW_LINKS on POSIX platform: " + file, e);
-            }
-            if (Files.isSymbolicLink(file)) {
-                throw new IOException("Refusing to follow symbolic link: " + file);
-            }
-            opts.remove(LinkOption.NOFOLLOW_LINKS);
-            return FileChannel.open(file, opts);
-        }
-    }
-
-    /**
-     * Best-effort truncation of an incomplete trailing line. The decision is re-validated under the
-     * exclusive file lock: if the last line now parses as a complete {@link SessionEntry}, a
-     * concurrent writer finished it after this reader's stale snapshot and nothing is truncated.
-     */
-    void truncateTrailingCorruptLine(Path file) {
-        try (FileChannel ch = openChannelNoFollow(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
-                FileLock ignored = ch.lock()) {
-            long size = ch.size();
-            if (size <= 0) return;
-            long contentEnd = lastContentByteOffset(ch, size);
-            if (contentEnd < 0) {
-                ch.truncate(0);
-                if (fsync) ch.force(false);
-                return;
-            }
-            long lineStart = lastNewlineOffset(ch, contentEnd) + 1;
-            if (lineIsComplete(ch, lineStart, contentEnd + 1)) return;
-            ch.truncate(lineStart);
-            if (fsync) ch.force(false);
-        } catch (OverlappingFileLockException ignored) {
-            // Another lock holder inside this JVM owns the file; self-healing is not our job here.
-        } catch (IOException ignored) {
-        }
-    }
-
-    private static final int REVERSE_SCAN_BLOCK = 4096;
-
-    /** Returns the offset of the last byte that is not JSONL-insignificant whitespace, or {@code -1}. */
-    private static long lastContentByteOffset(FileChannel ch, long size) throws IOException {
-        long found = scanBackward(ch, size - 1, b -> b != '\n' && b != '\r' && b != ' ' && b != '\t');
-        return found < 0 ? -1 : found;
-    }
-
-    /** Returns the offset of the newline terminating the previous line, or {@code -1} when absent. */
-    private static long lastNewlineOffset(FileChannel ch, long contentEnd) throws IOException {
-        return scanBackward(ch, contentEnd - 1, b -> b == '\n');
-    }
-
-    @FunctionalInterface
-    private interface BytePredicate {
-        boolean test(byte value);
-    }
-
-    private static long scanBackward(FileChannel ch, long endInclusive, BytePredicate predicate) throws IOException {
-        long pos = endInclusive;
-        ByteBuffer buf = ByteBuffer.allocate(REVERSE_SCAN_BLOCK);
-        while (pos >= 0) {
-            long start = Math.max(0, pos - REVERSE_SCAN_BLOCK + 1);
-            int len = (int) (pos - start + 1);
-            buf.clear();
-            buf.limit(len);
-            long readPos = start;
-            while (buf.hasRemaining()) {
-                int read = ch.read(buf, readPos);
-                if (read < 0) break;
-                readPos += read;
-            }
-            int filled = buf.position();
-            for (int i = filled - 1; i >= 0; i--) {
-                if (predicate.test(buf.get(i))) return start + i;
-            }
-            pos = start - 1;
-        }
-        return -1;
-    }
-
-    /** Re-parses the last line under the lock; a successful parse means a peer completed the write. */
-    private static boolean lineIsComplete(FileChannel ch, long start, long end) throws IOException {
-        int length = Math.toIntExact(end - start);
-        if (length <= 0) return false;
-        ByteBuffer buf = ByteBuffer.allocate(length);
-        ch.position(start);
-        while (buf.hasRemaining() && ch.read(buf) >= 0) {
-            // FileChannel.read may perform short reads; keep filling.
-        }
-        String line = new String(buf.array(), 0, buf.position(), StandardCharsets.UTF_8).strip();
-        if (line.isEmpty()) return false;
-        try {
-            SessionEntry.fromJson(line);
-            return true;
+            tail = SessionEntry.fromJson(lastLine);
         } catch (JiException e) {
             return false;
         }
+        if (tail instanceof SessionEntry.Unknown u && SessionHeader.TYPE.equals(u.rawType())) {
+            return expectedLeafId == null;
+        }
+        return expectedLeafId != null && expectedLeafId.equals(tail.id());
     }
 
-    private static String nextNonBlank(BufferedReader reader) throws IOException {
-        String line;
-        while ((line = reader.readLine()) != null) {
-            if (!line.isBlank()) return line;
+    private static String readLastNonBlankLine(FileChannel ch) throws IOException {
+        long size = ch.size();
+        if (size <= 0) return null;
+        long end = size;
+        int window = TAIL_READ_INITIAL;
+        while (end > 0) {
+            long start = Math.max(0, end - window);
+            int len = Math.toIntExact(end - start);
+            byte[] buf = readRange(ch, start, len);
+            int right = len - 1;
+            while (right >= 0 && isLineWhitespace(buf[right])) right--;
+            if (right < 0) {
+                end = start;
+                continue;
+            }
+            int left = right;
+            while (left >= 0 && buf[left] != '\n') left--;
+            if (left >= 0 || start == 0) {
+                int lineStart = left + 1;
+                return new String(buf, lineStart, right - lineStart + 1, StandardCharsets.UTF_8).strip();
+            }
+            // The last non-blank line exceeds the current window; double window from the trimmed end.
+            end = start + right + 1;
+            window = Math.min(Integer.MAX_VALUE / 2, window * 2);
         }
         return null;
+    }
+
+    private static byte[] readRange(FileChannel ch, long start, int len) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(len);
+        long pos = start;
+        while (buf.hasRemaining()) {
+            int n = ch.read(buf, pos);
+            if (n < 0) break;
+            pos += n;
+        }
+        return buf.position() == len ? buf.array() : java.util.Arrays.copyOf(buf.array(), buf.position());
+    }
+
+    private static boolean isLineWhitespace(byte b) {
+        return b == '\n' || b == '\r' || b == ' ' || b == '\t';
+    }
+
+    private static void writeAll(FileChannel ch, byte[] bytes) throws IOException {
+        ByteBuffer buf = ByteBuffer.wrap(bytes);
+        while (buf.hasRemaining()) ch.write(buf);
+    }
+
+    /**
+     * Re-validates the trailing line under an exclusive file lock before truncating to
+     * {@code lastGoodOffset}. If a peer completed the line after the reader snapshot, leaves it intact.
+     */
+    private void truncateTrailingCorruptLine(Path file, long lastGoodOffset) {
+        try (FileChannel ch = WorkspaceFs.openChannelNoFollow(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
+                FileLock ignored = ch.lock()) {
+            long size = ch.size();
+            if (size <= lastGoodOffset) return;
+            String tail = readLastNonBlankLine(ch);
+            if (tail != null) {
+                try {
+                    SessionEntry.fromJson(tail);
+                    return;
+                } catch (JiException stillCorrupt) {
+                    // Confirmed incomplete trailing line under exclusive lock.
+                }
+            }
+            ch.truncate(lastGoodOffset);
+            if (fsync) ch.force(false);
+        } catch (OverlappingFileLockException | IOException ignored) {
+        }
+    }
+
+    private record LineSlice(String text, long endOffset) {}
+
+    /** Single-pass UTF-8 line reader tracking exact byte offsets directly over a {@link FileChannel}. */
+    private static final class LineReader {
+        private final FileChannel ch;
+        private final ByteBuffer buf = ByteBuffer.allocate(8192);
+        private final ByteArrayOutputStream line = new ByteArrayOutputStream(512);
+        private long pos = 0;
+
+        LineReader(FileChannel ch) {
+            this.ch = ch;
+            this.buf.limit(0);
+        }
+
+        LineSlice nextNonBlank() throws IOException {
+            while (true) {
+                line.reset();
+                boolean sawAny = false;
+                while (true) {
+                    if (!buf.hasRemaining()) {
+                        buf.clear();
+                        int n = ch.read(buf, pos);
+                        if (n <= 0) {
+                            buf.limit(0);
+                            if (!sawAny) return null;
+                            break;
+                        }
+                        pos += n;
+                        buf.flip();
+                    }
+                    sawAny = true;
+                    byte b = buf.get();
+                    if (b == '\n') break;
+                    line.write(b);
+                }
+                long endOffset = pos - buf.remaining();
+                String text = line.toString(StandardCharsets.UTF_8);
+                if (!text.isBlank()) return new LineSlice(text, endOffset);
+            }
+        }
     }
 
     @FunctionalInterface

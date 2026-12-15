@@ -68,6 +68,7 @@ final class AcpRpc implements AutoCloseable {
     private final ReentrantLock writeLock = new ReentrantLock();
     private final AtomicLong nextId = new AtomicLong(1);
     private final ConcurrentHashMap<String, CompletableFuture<Object>> pending = new ConcurrentHashMap<>();
+    private final java.util.concurrent.Semaphore concurrencyLimit = new java.util.concurrent.Semaphore(64);
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -96,6 +97,7 @@ final class AcpRpc implements AutoCloseable {
         if (!closed.get()) writeFrame(JsonCodec.obj("jsonrpc", "2.0", "method", method, "params", params));
     }
 
+    @SuppressWarnings("try")
     Object sendRequest(String method, Map<String, Object> params, CancellationToken cancellation) {
         CancellationToken cancel = cancellation == null ? CancellationToken.none() : cancellation;
         cancel.throwIfCancelled();
@@ -104,6 +106,10 @@ final class AcpRpc implements AutoCloseable {
         String key = idKey(id);
         CompletableFuture<Object> future = new CompletableFuture<>();
         pending.put(key, future);
+        if (closed.get()) {
+            pending.remove(key, future);
+            throw new RpcException(ERR_INTERNAL, "ACP transport is closed");
+        }
         try (CancellationToken.Subscription ignored = cancel.onCancel(() -> future.cancel(true))) {
             writeFrame(JsonCodec.obj("jsonrpc", "2.0", "id", id, "method", method, "params", params));
             return future.get();
@@ -168,24 +174,43 @@ final class AcpRpc implements AutoCloseable {
             return;
         }
 
+        if ("initialize".equals(method)) {
+            executeRequest(id, method, params, onRequest);
+            return;
+        }
         workers.execute(() -> {
             try {
-                Object result = onRequest.handle(method, params);
-                sendResult(id, result == null ? Map.of() : result);
-            } catch (RpcException e) {
-                sendError(id, e.code(), e.getMessage());
-            } catch (IllegalArgumentException e) {
-                sendError(id, ERR_INVALID_PARAMS, e.getMessage());
-            } catch (JiException e) {
-                int code = e.code() == JiException.Code.ABORTED ? ERR_REQUEST_CANCELLED : ERR_INTERNAL;
-                sendError(id, code, e.getMessage());
-            } catch (Throwable t) {
-                sendError(
-                        id,
-                        ERR_INTERNAL,
-                        t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                concurrencyLimit.acquire();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                sendError(id, ERR_REQUEST_CANCELLED, "Request interrupted");
+                return;
+            }
+            try {
+                executeRequest(id, method, params, onRequest);
+            } finally {
+                concurrencyLimit.release();
             }
         });
+    }
+
+    private void executeRequest(Object id, String method, Map<String, Object> params, RequestHandler onRequest) {
+        try {
+            Object result = onRequest.handle(method, params);
+            sendResult(id, result == null ? Map.of() : result);
+        } catch (RpcException e) {
+            sendError(id, e.code(), e.getMessage());
+        } catch (IllegalArgumentException e) {
+            sendError(id, ERR_INVALID_PARAMS, e.getMessage());
+        } catch (JiException e) {
+            int code = e.code() == JiException.Code.ABORTED ? ERR_REQUEST_CANCELLED : ERR_INTERNAL;
+            sendError(id, code, e.getMessage());
+        } catch (Throwable t) {
+            sendError(
+                    id,
+                    ERR_INTERNAL,
+                    t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        }
     }
 
     private void handleResponse(Object id, Map<String, Object> msg) {
@@ -206,13 +231,12 @@ final class AcpRpc implements AutoCloseable {
 
     private void sendError(Object id, int code, String message) {
         if (!closed.get()) {
-            writeFrame(JsonCodec.obj(
-                    "jsonrpc",
-                    "2.0",
-                    "id",
-                    id,
-                    "error",
-                    JsonCodec.obj("code", code, "message", message == null ? "Error" : message)));
+            // Preserve explicit "id": null as required by JSON-RPC 2.0 for parse/invalid-request errors.
+            Map<String, Object> frame = new LinkedHashMap<>(4);
+            frame.put("jsonrpc", "2.0");
+            frame.put("id", id);
+            frame.put("error", JsonCodec.obj("code", code, "message", message == null ? "Error" : message));
+            writeFrame(frame);
         }
     }
 
@@ -233,6 +257,7 @@ final class AcpRpc implements AutoCloseable {
     }
 
     private static String idKey(Object id) {
+        if (id == null) return "null";
         return id instanceof Number n ? "n:" + n.longValue() : "s:" + id;
     }
 
@@ -248,5 +273,9 @@ final class AcpRpc implements AutoCloseable {
         pending.forEach((k, f) -> f.completeExceptionally(new RpcException(ERR_INTERNAL, "ACP connection closed")));
         pending.clear();
         workers.shutdownNow();
+        try {
+            reader.close();
+        } catch (IOException ignored) {
+        }
     }
 }

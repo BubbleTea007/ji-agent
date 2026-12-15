@@ -2,7 +2,7 @@
 
 **English** | [简体中文](integration-guide.zh-CN.md) | [Back to README](../README.md)
 
-> The agent execution loop, append-only session tree, non-destructive compaction, and composable interceptor architecture of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi). Every API, configuration property, and behavior documented below corresponds strictly to the current implementation in this repository.
+> The agent execution loop, append-only JSONL sessions, non-destructive compaction, and composable interceptor architecture of `ji-agent` are inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi). Every API, configuration property, and behavior documented below corresponds strictly to the current implementation in this repository.
 
 ---
 
@@ -14,8 +14,8 @@
 4. [Building Agents, Tools & Structured Outputs (`ji.core`)](#4-building-agents-tools--structured-outputs-jicore)
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
-7. [Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-tree--compaction-agentsession--jisession)
-8. [Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)](#8-workspace-tools-mcp-acp--eval-ji-agent-ji-acp-ji-eval)
+7. [Multi-Turn Sessions, Append-Only Persistence & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-persistence--compaction-agentsession--jisession)
+8. [Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-mcp`, `ji-acp`, `ji-eval`)](#8-workspace-tools-mcp-acp--eval-ji-agent-ji-mcp-ji-acp-ji-eval)
 9. [Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)](#9-spring-boot-4-auto-configuration-ji-spring-boot-starter)
 10. [Error Codes (`JiException`) & Enforced Architecture Boundaries](#10-error-codes-jiexception--enforced-architecture-boundaries)
 11. [Production Observability & Multi-Tenant Security](#11-production-observability--multi-tenant-security)
@@ -29,21 +29,23 @@
 
 | Use Case | Module(s) to Add |
 |---|---|
-| Pure in-memory / server-side agent with zero file or process I/O (including `Interceptors` & `ToolSearch`) | `ji-agent-core` |
+| Pure in-memory / server-side agent with zero file or process I/O (including `ji.middleware` `Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`) | `ji-agent-core` |
 | Path-confined workspace file tools (`read`/`write`/`edit`/`ls`/`find`/`grep`) + opt-in non-OS-sandboxed `bash`, `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
-| Connecting to MCP servers | `ji-agent` + `io.modelcontextprotocol.sdk:mcp` (marked `<optional>true</optional>` in `ji-agent`) |
+| Connecting to MCP servers | `ji-mcp` (depends on `ji-agent-core` and official `io.modelcontextprotocol.sdk:mcp`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
 | Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |
-| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (add `ji-agent` explicitly for `Workspace`, `JsonlSessionStore`, and declarative MCP; `ji.workspace.path` or `ji.session.dir` configured without it fails fast at startup) |
+| Spring Boot 4 auto-configuration | `ji-spring-boot-starter` (add `ji-agent` explicitly for `Workspace`/`JsonlSessionStore` and `ji-mcp` for declarative MCP; configuring them without the corresponding module fails fast at startup) |
 
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Chain`, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
-* `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff`), `RunContext`, `AgentTool`, `ToolSearch`, `AgentInterceptor`, `Interceptors`, `Approval`, `SignalBus`.
-* `ji.session`: append-only `SessionManager`, `SessionStore`, `SessionInterceptor`; `Compactor` lives in `ji.core` alongside `Compaction`.
-* `ji.agent` / `ji.mcp`: `Workspace`, `StandardTools`, `WorkspaceResources`, `JsonlSessionStore`, `McpPlugin`.
+* `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff` and symmetric durable `resume()` / `resume(ResumeInput)`), `RunContext`, `AgentTool`, `AgentInterceptor`, `Approval`, `SessionCheckpoint`.
+* `ji.middleware`: built-in middleware built strictly on `ji.ai` + `ji.core` public APIs (`Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`).
+* `ji.session`: linear append-only `SessionManager`, `SessionStore`, `SessionHeader`, `SessionEntry` (6 variants), `SessionEvent`, and prefix `fork()`.
+* `ji.agent`: `Workspace`, `StandardTools`, `WorkspaceResources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
+* `ji.mcp`: standalone MCP client module (`McpPlugin`, `McpConnection`).
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
-* `ji.spring`: Spring Boot 4 auto-configuration, `AgentBuilderCustomizer`, `SessionManagerBuilderCustomizer`, and `@ConfigurationProperties`.
+* `ji.spring`: Spring Boot 4 auto-configuration, `ModelsBuilderCustomizer`, prototype `Agent.Builder`, `AgentBuilderCustomizer`, `SessionManagerBuilderCustomizer`, zero-extra-dep Micrometer `Observation` interceptor, and `@ConfigurationProperties`.
 
 ---
 
@@ -69,17 +71,16 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <artifactId>ji-agent-core</artifactId>
   </dependency>
 
-  <!-- Optional: Workspace tools, JsonlSessionStore, and MCP bridge -->
+  <!-- Optional: Workspace tools & JsonlSessionStore -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
   </dependency>
 
-  <!-- Optional: add explicitly only when using McpPlugin against real MCP servers -->
+  <!-- Optional: standalone MCP client bridge (brings in official io.modelcontextprotocol.sdk:mcp) -->
   <dependency>
-    <groupId>io.modelcontextprotocol.sdk</groupId>
-    <artifactId>mcp</artifactId>
-    <version>2.2.0</version>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-mcp</artifactId>
   </dependency>
 
   <!-- Optional: Agent Client Protocol (ACP v1) IDE stdio server -->
@@ -428,7 +429,7 @@ Approval.decide(bus, requestId, Approval.Decision.approved());
 
 ### 6.3 Durable Suspend / Resume (`SessionCheckpoint`)
 
-For long-running approvals or external client tools, use the value-driven suspension path instead of blocking a virtual thread. `Approval.durable()` and `Interceptors.suspendOn(...)` return `ToolResult.suspended(...)` when a decision is missing; the tool call stays unpaired in the session tree and the run ends with `AgentResponse.isSuspended()`:
+For long-running approvals or external client tools, use the value-driven suspension path instead of blocking a virtual thread. `Approval.durable()` and `Interceptors.suspendOn(...)` return `ToolResult.suspended(...)` when a decision is missing; the tool call stays unpaired in the session log and the run ends with `AgentResponse.isSuspended()`:
 
 ```java
 Agent agent = Agent.builder(model)
@@ -447,7 +448,7 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
         // Later, from any pod sharing the same SessionStore:
         AgentSession resumed = sessions.open("deploy-1");
-        resumed.submitActions(new ResumeInput(
+        resumed.resume(new ResumeInput(
                         List.of(), // externally completed ToolResults, if any
                         Map.of(pending.toolCalls().get(0).toolCallId(),
                                 Approval.Decision.approved())))
@@ -458,14 +459,15 @@ try (SessionManager sessions = SessionManager.builder(agent, store).build()) {
 
 Recovery contract:
 
-* `run()/stream()/resume()` fail fast with `JiException(SESSION)` while a checkpoint is `SUSPENDED`/`CLAIMED`, a tool call is unpaired, a termination marker is unsettled, or a handoff marker has no `State`; use `submitActions(...)` or `recover()`.
-* `submitActions(...)` atomically appends `CLAIMED` plus any external `ToolResult`s via `SessionStore.appendIfLeaf(...)`; `recover()` handles a crash after `CLAIMED` or an orphan assistant, atomically persists a resolved handoff `State` with the next `CLAIMED`/`COMPLETED`, and never accepts a `SUSPENDED` checkpoint.
+* `run()/stream()` fail fast with `JiException(SESSION)` while a session is `SUSPENDED` or `INTERRUPTED` (e.g., unpaired tool call, unsettled termination, or pending handoff).
+* `resume(ResumeInput)` resumes a `SUSPENDED` session by atomically appending `CLAIMED` plus any external `ToolResult`s via `SessionStore.appendIfLeaf(...)`.
+* `resume()` handles normal continuation when `IDLE` as well as crash recovery when `INTERRUPTED` (re-running unpaired tool calls at-least-once or finishing a pending handoff/termination); calling zero-arg `resume()` on a `SUSPENDED` session fails fast so caller decisions are never bypassed.
 * External tools can return `ToolResult.suspended(...)` directly; the client result is supplied in `ResumeInput.toolResults()` and is not re-executed.
-* `AgentResponse.isSuspended()` plus `pendingExecution()` is the supported status surface; `pendingExecution()` reports only checkpoint/unpaired/termination/handoff states. A normal non-checkpointed run after `COMPLETED` is continued with `run()/resume()`, not `recover()`; the underlying provider `StopReason` is not faked.
+* `AgentResponse.isSuspended()` plus `pendingExecution()` is the supported status surface; `pendingExecution()` reports `SUSPENDED` / `INTERRUPTED` states without faking the underlying provider `StopReason`.
 
 ---
 
-## 7. Multi-Turn Sessions, Append-Only Tree & Compaction (`AgentSession` & `ji.session`)
+## 7. Multi-Turn Sessions, Append-Only Persistence & Compaction (`AgentSession` & `ji.session`)
 
 ### 7.1 Stateful Sessions & Live Steering
 
@@ -488,9 +490,9 @@ try (AgentSession session = agent.newSession("chat-1")) {
 }
 ```
 
-### 7.2 Append-Only Tree Persistence (`SessionManager` + `JsonlSessionStore`)
+### 7.2 Linear Append-Only Persistence & Prefix Fork (`SessionManager` + `JsonlSessionStore`)
 
-All session mutations append immutable entries to JSONL without deleting history. `JsonlSessionStore` preserves unknown entry types (`SessionEntry.Unknown`) for forward compatibility and self-heals truncated trailing crash lines automatically:
+All session mutations append immutable entries linearly to JSONL without deleting history (`SessionEntry` has 6 variants: `Message`, `Compaction`, `State`, `Checkpoint`, `UsageRecord`, and forward-compatible `Unknown`). `JsonlSessionStore` self-heals truncated trailing crash lines automatically and updates `SessionHeader` (`title`, `parentSessionId`, `parentEntryId`, `metadata`) atomically:
 
 ```java
 SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
@@ -498,14 +500,9 @@ SessionStore store = new JsonlSessionStore(Path.of("./sessions"));
 try (SessionManager sessions = SessionManager.builder(agent, store)
                 .cwd(Path.of(".").toAbsolutePath().toString())
                 .modelRegistry(ModelRegistry.of(primaryModel, fastModel))
-                .interceptor(SessionInterceptor.aroundCompact((call, next) -> {
-                    // Runs before the default summarizer LLM: return Optional.empty() to veto,
-                    // or call.withCompaction(custom) to supply a custom summary
-                    return next.proceed(call);
-                }))
                 .onEvent(ev -> {
                     // Started / StateChanged / Compacted / CompactFailed /
-                    // TreeNavigated / Forked / Renamed / Reset / Closed
+                    // Forked / Renamed / Reset / Evicted / Closed
                 })
                 .onError(err -> log.warn("session listener failed", err)) // explicit handlers replace agent.errorHandler()
                 .build();
@@ -515,23 +512,16 @@ try (SessionManager sessions = SessionManager.builder(agent, store)
     String checkpoint = sessions.leafId("session-1");
     session.run("Elaborate on Option A.");
 
-    // 1) Navigate back to checkpoint non-destructively with an optional branch summary
-    sessions.navigateWithSummary(session, checkpoint, "Evaluated Option A.", null);
-    session.run("Try Option B instead.");
-
-    // 2) Fork a branch into a new independent session
+    // 1) Fork any prefix entry into a new independent session (replaces in-place tree navigation)
     try (AgentSession forked = sessions.fork(session, checkpoint, "session-1-fork")) {
-        forked.run("Explore Option C in the forked session.");
+        forked.run("Explore Option B in the forked session.");
     }
 
-    // 3) Labels, renaming, non-destructive context edits, auxiliary usage accounting, and tree inspection
-    sessions.appendLabel("session-1", checkpoint, "auth-checkpoint");
+    // 2) Rename (atomic header update), auxiliary usage accounting, and history inspection
     sessions.rename(session, "Auth module design");
-    sessions.appendContextEdit("session-1", checkpoint, null); // null hides target entry from model context
-    sessions.appendCustom("session-1", "audit", Map.of("reviewer", "alice"));
-    sessions.appendUsage("session-1", "classifier", "openai", "gpt-6-luna", new Usage(120, 20, 0, 0, 0, 140));
-    Usage total = sessions.totalUsage("session-1"); // aggregates turns, compactions, branch summaries, subagents & appendUsage
-    List<SessionManager.TreeNode> tree = sessions.tree("session-1");
+    sessions.appendUsage("session-1", "classifier", "openai", "gpt-5.4-mini", new Usage(120, 20, 0, 0, 0, 140));
+    Usage total = sessions.totalUsage("session-1"); // aggregates turns, compactions & appendUsage
+    List<SessionEntry> entries = sessions.entries("session-1");
 }
 ```
 
@@ -548,7 +538,7 @@ SessionManager sessions = SessionManager.builder(agent, store)
 sessions.evictIdleOlderThan(Duration.ofMinutes(30)); // host-scheduled; no background thread
 ```
 
-* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` and `supportsConditionalAppend()` provide a branch-local conditional append: `expectedLeafId` must be childless, and `null` is valid only for an empty session. `leaseSupported()` reports whether the store can fence across hosts (`JsonlSessionStore` returns `false`).
+* `SessionStore.appendIfLeaf(sessionId, expectedLeafId, entries)` and `supportsConditionalAppend()` provide an O(1) tail conditional append: `expectedLeafId` must match the current tail entry ID (`null` is valid only for an empty session). `JsonlSessionStore` enforces single-host mutual exclusion via JVM stripe locks + `FileChannel.lock()` and does not provide cross-host distributed fencing.
 * `SessionEvent.Evicted` (not `Closed`) is emitted for idle eviction; `SessionManager.Builder.onError(...)` still covers listener failures.
 
 ### 7.3 Automatic & Manual Compaction (`Compactor`)
@@ -573,7 +563,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 
 ---
 
-## 8. Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-acp`, `ji-eval`)
+## 8. Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-mcp`, `ji-acp`, `ji-eval`)
 
 ### 8.1 `Workspace` Plugin
 
@@ -601,7 +591,7 @@ For untrusted or multi-tenant workloads, replace the default host runner (not an
 ```java
 Workspace ws = Workspace.allTools(Path.of("./repo"))
         .withCommandRunner(new MyContainerRunner())     // implements CommandRunner
-        .withSandboxPolicy(SandboxPolicy.host(Path.of("./repo"))
+        .withSandboxPolicy(SandboxPolicy.host()
                 .withNetwork(SandboxPolicy.NetworkAccess.DENY)
                 .withWritableRoots(List.of(Path.of("./repo"))));
 ```
@@ -612,17 +602,18 @@ Workspace ws = Workspace.allTools(Path.of("./repo"))
 * **`READ_ONLY`** (default): path-confined `read` (line-sliced text & base64 multimodal image reads), `ls`, `find` (glob matching with hierarchical `.gitignore`/`.ignore` support), `grep` (regex search with hierarchical `.gitignore`/`.ignore`, `glob` filter, `contextLines`, and output bounds).
 * **`ALL`** (opt-in via `Workspace.allTools(path)` or `.allTools()`): adds path-confined `write` and `edit` (exact match with unique line-trimmed fallback, CRLF preservation, and unified diff output), plus `bash` delegated to the configured `CommandRunner` (default: `/bin/sh -c` with progress streaming, timeout, and cancellation kill; sensitive environment variables are stripped by default — `OPENAI_*`/`ANTHROPIC_*`/`GEMINI_*`/`GOOGLE_API_*`/`AWS_*`/`AZURE_*`/`GCP_*` prefixes and names containing `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`PRIVATE_KEY`/`CREDENTIAL`, configure exemptions/full inheritance only via `SandboxPolicy.withEnvironment(inherit, allowlist)` on a `Workspace` policy — **the default host runner is not OS-sandboxed**; pair with `Approval` or an isolated `CommandRunner` + `SandboxPolicy` when running untrusted commands).
 
-### 8.2 MCP Bridge (`McpPlugin`)
+### 8.2 MCP Bridge (`ji-mcp` / `McpPlugin`)
 
-Requires adding `io.modelcontextprotocol.sdk:mcp` to your application dependencies. Supports Stdio and Streamable HTTP transports across both session-based and stateless `2026-07-28` protocols (`Protocol.AUTO` automatic fallback, or `.stateless()` direct `server/discover`), automatic `listTools` pagination, `ToolAnnotations` propagation, automatic demotion to `Exposure.DEFERRED` for tools with provider-hostile parameter names (e.g. `$vectorSearch`), and cumulative output truncation (default 20,000 chars):
+Add the standalone `io.github.bubbletea007:ji-mcp` module (which brings in `io.modelcontextprotocol.sdk:mcp` directly). Supports Stdio and Streamable HTTP transports across both session-based and stateless `2026-07-28` protocols (`Protocol.AUTO` narrow negotiation fallback, or `.stateless()` direct `server/discover`), bounded `listTools` pagination with cycle detection, `ToolAnnotations` propagation, automatic demotion to `Exposure.DEFERRED` for tools with provider-hostile parameter names (e.g. `$vectorSearch`), duplicate tool-name fail-fast, and cumulative output truncation (default 20,000 chars):
 
 ```java
-try (McpPlugin mcp = McpPlugin.connect(
-                McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."),
-                McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
-                        .stateless()) // optional: direct stateless MCP 2026-07-28 (default AUTO negotiates)
-        .withPrefixToolNames(true)
-        .withMaxOutputChars(20_000)) {
+try (McpPlugin mcp = McpPlugin.builder()
+        .server(McpConnection.ServerConfig.Stdio.of("fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."))
+        .server(McpConnection.ServerConfig.Http.withBearerToken("remote", "https://mcp.example.com/mcp", () -> token)
+                .stateless()) // optional: direct stateless MCP 2026-07-28 (default AUTO negotiates)
+        .prefixToolNames(true)
+        .maxOutputChars(20_000)
+        .connect()) {
 
     Agent agent = Agent.builder(model)
             .plugin(mcp)
@@ -708,7 +699,7 @@ ji:
       ttfb-timeout: 60s                  # optional; response-headers timeout (default 60s)
       idle-timeout: 120s                 # optional; SSE inter-chunk idle gap (default 2m)
       # total-timeout: 10m               # optional; end-to-end budget (unset = no total cap)
-      max-sse-frame-bytes: 4194304       # optional; SSE frame/line cap (default 4 MiB, min 1024)
+      max-sse-frame-bytes: 4MB             # optional; DataSize SSE frame/line cap (default 4 MiB, min 1 KiB)
       http-proxy: ""                       # optional HTTP proxy, e.g. http://127.0.0.1:7890
       max-retries: 2                       # max retry attempts (0 disables retries)
       primary: true                        # marks this ChatModel bean @Primary
@@ -769,11 +760,11 @@ ji:
 
 ### 9.2 Auto-Wiring & Extension Points
 
-1. **Named `ChatModel` beans & `ModelRegistry`**: each `ji.models.<name>` entry registers a `ChatModel` bean named `<name>` (failing fast on bean-name collisions), aggregates all `ChatModel` beans into `ModelRegistry`, and injects ordered `HttpInterceptor` beans into all managed models.
-2. **`Agent` aggregation**: automatically collects all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true`), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scans non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK proxy safe).
+1. **Named `ChatModel` beans, `ModelsBuilderCustomizer` & `ModelRegistry`**: each `ji.models.<name>` entry registers a `ChatModel` bean named `<name>` (failing fast on bean-name collisions or multiple `primary: true` entries; backs off if you define your own `@Bean ChatModel`), applies `ModelsBuilderCustomizer` beans (e.g., to inject a custom `HttpClient` or `RetryPolicy`), aggregates all `ChatModel` beans into `ModelRegistry`, and injects ordered `HttpInterceptor` beans into all managed models.
+2. **Prototype `Agent.Builder`, singleton `Agent` & Micrometer `Observation`**: exposes a `@Scope("prototype") Agent.Builder` (for request/tenant-scoped derivations) alongside the singleton `Agent`, automatically collecting all `AgentTool<?>`, `AgentInterceptor` (including `Compactor` when `ji.session.compaction.enabled=true` and an automatic Micrometer `Observation` interceptor `ji.agent.run`/`ji.agent.model`/`ji.agent.tool` whenever `ObservationRegistry` is on the classpath), `AgentPlugin` (including `Workspace` and declarative `McpPlugin` when `ji.mcp.servers.*` is configured), and `AgentEvent.Listener` beans, plus scanning non-`@Lazy` singleton beans for `@Tool` methods (CGLIB and JDK dynamic proxy safe, skipping `ScopedProxyFactoryBean`, failing fast on duplicate tool names).
    * **Avoiding circular dependencies**: if a `@Tool`-annotated Spring bean injects `Agent`, mark the injection `@Lazy Agent`, or set `ji.agent.scan-tool-beans=false` and register explicit `@Bean AgentTool<?>` beans.
-3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionInterceptor` and `SessionEvent.Listener` beans.
-4. **Conditional activation**: `ji-agent` is an optional starter dependency. `Workspace` activates on `ji.workspace.path`; configuring it (or `ji.session.dir`) without `ji-agent` now **fails fast** with an actionable message. For MCP: when no `ji.mcp.servers.*` are configured the plugin backs off; when servers **are** configured but either the MCP SDK or `ji-agent` is absent, startup **fails fast** naming both optional modules.
+3. **`SessionManager` auto-wiring**: activates when a single `Agent` and a `SessionStore` exist (auto-closed on context shutdown), wiring all `SessionEvent.Listener` beans and `SessionManagerBuilderCustomizer` beans.
+4. **Conditional activation & fail-fast diagnostics**: `ji-agent` and `ji-mcp` are optional starter dependencies. `Workspace` activates on non-blank `ji.workspace.path` (and `JsonlSessionStore` on non-blank `ji.session.dir`); configuring either without `ji-agent` **fails fast** with a `JiConfigurationException` rendered by `JiFailureAnalyzer`. For MCP: when no `ji.mcp.servers.*` are configured the plugin backs off; when servers **are** configured without `ji-mcp` (or `io.modelcontextprotocol.sdk:mcp`), startup **fails fast** with an actionable message.
 5. **JVM target**: `ji-spring-boot-starter` currently targets standard JVM runtimes (Java 21+ with Virtual Threads) and does not yet ship GraalVM Native Image / Spring AOT runtime hints.
 
 ---
@@ -798,10 +789,10 @@ ji:
 
 ### 10.2 ArchUnit Guardrails
 
-Run `./mvnw clean verify` to execute all tests and 11 ArchUnit tests ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
-* `ji-agent-core` forbids `java.nio.file`, `java.io.File`, `ProcessBuilder`, `Runtime`, Spring, MCP SDK, `ji.acp`, `ji.eval`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional add-ons (`ji.agent`, `ji.mcp`, `ji.acp`, `ji.eval`) are strictly mutually independent.
-* Public API signatures across all modules (including recursive generic type arguments) never expose `tools.jackson.*` or `io.modelcontextprotocol.*`.
-* Zero `internal` packages, zero package cycles, and zero direct `System.out` / `System.err` calls in SDK production code.
+Run `./mvnw clean verify` to execute all tests and 14 ArchUnit rules ([ArchitectureTest.java](../arch-tests/src/test/java/io/github/bubbletea007/ji/arch/ArchitectureTest.java)):
+* `ji-agent-core` enforces a strict 4-package DAG (`ji.ai -> ji.core -> {ji.session, ji.middleware}`) with zero backdoors (`ji.middleware` uses only public `ji.ai`/`ji.core` APIs) and forbids filesystem/process I/O (`java.nio.file`, `java.io.File`, `FileInputStream/OutputStream/Reader/Writer`, `RandomAccessFile`, `ProcessBuilder`, `Runtime`, `Process`, `ProcessHandle`), Spring, MCP SDK, `ji.acp`, `ji.eval`, OkHttp, Kotlin, SLF4J, and Jackson 2; optional modules (`ji-agent`, `ji-mcp`, `ji-acp`, `ji-eval`) are strictly mutually independent.
+* Public API signatures across all modules (including arrays, superclasses, interfaces, recursive generic type arguments, `throws`, and annotations) never expose `tools.jackson.*`, `com.fasterxml.jackson.*`, or `io.modelcontextprotocol.*`.
+* Public concrete classes in core/extension modules are `final`, zero `internal` packages exist, zero package cycles exist, and zero direct `System.out` / `System.err` calls appear in SDK production code.
 
 ---
 
@@ -857,7 +848,7 @@ For raw HTTP transport metrics (status codes, retry counts, provider `request-id
 
 ### 11.3 Known Limitations (0.4.0)
 
-* **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput. `leaseSupported()` is `false` (single-writer host); `appendIfLeaf(...)` provides local conditional append but not cross-host fencing.
+* **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion across all read/write paths and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput. `appendIfLeaf(...)` provides local O(1) tail conditional append, not cross-host distributed fencing.
 * **MCP scope**: `McpPlugin` exposes MCP **tools** (`listTools`/`callTool`, annotations, pagination, stateless `2026-07-28` fallback). MCP resources, prompts, roots, sampling, and elicitation are not currently integrated.
 * **ACP scope**: `AcpServer` implements ACP v1 core session/prompt/permission/config/plan/diff/fs flows, but `session/list` returns the full filtered list without cursor pagination and does not invoke client-side terminal APIs.
 * **`@Tool` discovery**: Only `public` methods are scanned (including public interface/superclass methods behind JDK/CGLIB proxies), and classes with parameterized `@Tool` methods must be compiled with `-parameters`. For reflection-free registration, use `AgentTool.of(name, desc, Schema, decoder, handler)` or `AgentTool.ofMap(...)`.
@@ -865,4 +856,4 @@ For raw HTTP transport metrics (status codes, retry counts, provider `request-id
 * **`AgentSession` lifecycle**: `Agent` is immutable and thread-safe for singleton sharing; an `AgentSession` is designed for single-owner conversational use, and `AgentSession#close()` performs a graceful blocking abort-and-wait (`awaitDone()`) until an in-flight run exits (tools should honor `ctx.cancellation()`).
 * **Durable resume scope**: only top-level tool calls participate in the checkpoint state machine; a nested `ctx.callTool(...)` that returns `ToolResult.suspended(...)` fails closed as `ToolResult.error`. `AgentResponse` gained `logicalRunId` / `usageBreakdown` / `suspended`; see the 0.4.0 migration notes in `CHANGELOG.md`.
 * **Session eviction**: `evictIdleOlderThan(...)` and `maxActiveSessions(...)` are pull-based; ji-agent starts no background scheduler, and a cap may be transiently exceeded while every active session is running.
-* **Spring Boot starter**: Does not ship GraalVM native/AOT hints or built-in Micrometer/Observation auto-configuration (use the `AgentInterceptor` bridge pattern in Section 11.1).
+* **Spring Boot starter**: Auto-configures Micrometer `Observation` instrumentation (`ji.agent.run`/`model`/`tool`) automatically when `ObservationRegistry` is present, but does not yet ship GraalVM native/AOT runtime hints.

@@ -34,8 +34,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Enforces single-dependency core purity, strict cycle-free layering, zero dependency leakage
- * (including generic type arguments), and zero banned runtime APIs across {@code ji-agent}.
+ * Enforces single-dependency core purity, 6-module zero-split-package topology, strict cycle-free
+ * 4-package core DAG ({@code ji.ai -> ji.core -> {ji.session, ji.middleware}}), zero dependency
+ * leakage (including arrays, generics, superclasses, throws, and annotations), and zero banned
+ * runtime APIs across {@code ji-agent}.
  */
 class ArchitectureTest {
     private static JavaClasses classes;
@@ -66,9 +68,9 @@ class ArchitectureTest {
         packageToRoots.forEach((packageName, roots) ->
                 assertEquals(1, roots.size(), () -> "Split package '" + packageName + "' is provided by " + roots));
         assertEquals(
-                Set.of("ji-agent-core", "ji-agent", "ji-acp", "ji-eval", "ji-spring-boot-starter"),
+                Set.of("ji-agent-core", "ji-agent", "ji-mcp", "ji-acp", "ji-eval", "ji-spring-boot-starter"),
                 modules,
-                "Expected exactly the five published module roots, found: " + modules);
+                "Expected exactly the six published module roots, found: " + modules);
         assertTrue(packageToRoots.size() > 0, "No project packages were scanned");
     }
 
@@ -141,6 +143,20 @@ class ArchitectureTest {
     }
 
     @Test
+    void jiAutoConfigurationNeverImportsOptionalAddons() {
+        noClasses()
+                .that()
+                .haveNameMatching("io\\.github\\.bubbletea007\\.ji\\.spring\\.JiAutoConfiguration(\\$.*)?")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.mcp..",
+                        "io.modelcontextprotocol..")
+                .check(classes);
+    }
+
+    @Test
     void zeroThirdPartyAiSdksOkHttpKotlinJackson2OrSchemaValidatorLibrariesAnywhere() {
         noClasses()
                 .that()
@@ -153,7 +169,9 @@ class ArchitectureTest {
                         "okhttp3..",
                         "kotlin..",
                         "com.networknt..",
-                        "com.fasterxml.jackson.databind..")
+                        "com.fasterxml.jackson.databind..",
+                        "com.fasterxml.jackson.core..",
+                        "com.fasterxml.jackson.datatype..")
                 .check(classes);
     }
 
@@ -164,7 +182,8 @@ class ArchitectureTest {
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.ai..",
                         "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..")
+                        "io.github.bubbletea007.ji.session..",
+                        "io.github.bubbletea007.ji.middleware..")
                 .should()
                 .dependOnClassesThat()
                 .resideInAnyPackage(
@@ -183,13 +202,38 @@ class ArchitectureTest {
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.ai..",
                         "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..")
+                        "io.github.bubbletea007.ji.session..",
+                        "io.github.bubbletea007.ji.middleware..")
                 .should()
                 .dependOnClassesThat()
                 .haveFullyQualifiedName("java.io.File")
                 .orShould()
                 .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.FileInputStream")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.FileOutputStream")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.FileReader")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.FileWriter")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.RandomAccessFile")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.io.FileDescriptor")
+                .orShould()
+                .dependOnClassesThat()
                 .haveFullyQualifiedName("java.lang.ProcessBuilder")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.lang.Process")
+                .orShould()
+                .dependOnClassesThat()
+                .haveFullyQualifiedName("java.lang.ProcessHandle")
                 .orShould()
                 .dependOnClassesThat()
                 .haveFullyQualifiedName("java.lang.Runtime")
@@ -197,13 +241,16 @@ class ArchitectureTest {
     }
 
     @Test
-    void acyclicCoreLayeringAiNeverDependsUpwardAndCoreNeverDependsOnSession() {
+    void acyclicCoreDagAiToCoreToSessionAndMiddleware() {
         noClasses()
                 .that()
                 .resideInAPackage("io.github.bubbletea007.ji.ai..")
                 .should()
                 .dependOnClassesThat()
-                .resideInAnyPackage("io.github.bubbletea007.ji.core..", "io.github.bubbletea007.ji.session..")
+                .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.core..",
+                        "io.github.bubbletea007.ji.session..",
+                        "io.github.bubbletea007.ji.middleware..")
                 .check(classes);
 
         noClasses()
@@ -211,7 +258,23 @@ class ArchitectureTest {
                 .resideInAPackage("io.github.bubbletea007.ji.core..")
                 .should()
                 .dependOnClassesThat()
+                .resideInAnyPackage("io.github.bubbletea007.ji.session..", "io.github.bubbletea007.ji.middleware..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji.middleware..")
+                .should()
+                .dependOnClassesThat()
                 .resideInAPackage("io.github.bubbletea007.ji.session..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji.session..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage("io.github.bubbletea007.ji.middleware..")
                 .check(classes);
     }
 
@@ -313,13 +376,14 @@ class ArchitectureTest {
                         "io.github.bubbletea007.ji.ai..",
                         "io.github.bubbletea007.ji.core..",
                         "io.github.bubbletea007.ji.session..",
+                        "io.github.bubbletea007.ji.middleware..",
                         "io.github.bubbletea007.ji.agent..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.eval..")
                 .and()
                 .haveNameNotMatching(
-                        "io\\.github\\.bubbletea007\\.ji\\.(ai\\.(Schema|TypeToken|JsonCodec)|core\\.AgentTools)(\\$.*)?")
+                        "io\\.github\\.bubbletea007\\.ji\\.(ai\\.(Schema|SchemaDeriver|TypeToken|JsonCodec)|core\\.AgentTools)(\\$.*)?")
                 .should()
                 .dependOnClassesThat()
                 .resideInAPackage("java.lang.reflect..")
@@ -338,7 +402,29 @@ class ArchitectureTest {
     }
 
     @Test
-    void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingGenericsAndAnnotations() {
+    void publicConcreteClassesOutsideSpringAreFinal() {
+        classes()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji..")
+                .and()
+                .resideOutsideOfPackages("io.github.bubbletea007.ji.spring..", "io.github.bubbletea007.ji.examples..")
+                .and()
+                .arePublic()
+                .and()
+                .areNotInterfaces()
+                .and()
+                .areNotEnums()
+                .and()
+                .areNotRecords()
+                .and()
+                .doNotHaveModifier(JavaModifier.ABSTRACT)
+                .should()
+                .haveModifier(JavaModifier.FINAL)
+                .check(classes);
+    }
+
+    @Test
+    void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingArraysGenericsAndThrows() {
         List<String> forbiddenPrefixes =
                 List.of("io.modelcontextprotocol.", "tools.jackson.", "com.fasterxml.jackson.");
 
@@ -352,8 +438,28 @@ class ArchitectureTest {
                                 clazz.getAnnotations(),
                                 forbiddenPrefixes,
                                 events);
+                        clazz.getSuperclass()
+                                .ifPresent(s -> checkJavaType(
+                                        clazz,
+                                        "class " + clazz.getFullName() + " superclass",
+                                        s,
+                                        forbiddenPrefixes,
+                                        events,
+                                        new HashSet<>()));
+                        for (JavaType iface : clazz.getInterfaces()) {
+                            checkJavaType(
+                                    clazz,
+                                    "class " + clazz.getFullName() + " interface",
+                                    iface,
+                                    forbiddenPrefixes,
+                                    events,
+                                    new HashSet<>());
+                        }
+                        boolean checkProtected = !clazz.getModifiers().contains(JavaModifier.FINAL);
                         for (JavaMethod method : clazz.getMethods()) {
-                            if (!method.getModifiers().contains(JavaModifier.PUBLIC)
+                            boolean visible = method.getModifiers().contains(JavaModifier.PUBLIC)
+                                    || (checkProtected && method.getModifiers().contains(JavaModifier.PROTECTED));
+                            if (!visible
                                     || method.getModifiers().contains(JavaModifier.SYNTHETIC)
                                     || method.getModifiers().contains(JavaModifier.BRIDGE)) continue;
                             checkAnnotations(
@@ -378,6 +484,15 @@ class ArchitectureTest {
                                         events,
                                         new HashSet<>());
                             }
+                            for (JavaClass thrown : method.getExceptionTypes()) {
+                                checkJavaType(
+                                        clazz,
+                                        "method " + method.getFullName() + " throws",
+                                        thrown,
+                                        forbiddenPrefixes,
+                                        events,
+                                        new HashSet<>());
+                            }
                             method.getParameters()
                                     .forEach(p -> checkAnnotations(
                                             clazz,
@@ -387,8 +502,9 @@ class ArchitectureTest {
                                             events));
                         }
                         for (JavaConstructor ctor : clazz.getConstructors()) {
-                            if (!ctor.getModifiers().contains(JavaModifier.PUBLIC)
-                                    || ctor.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            boolean visible = ctor.getModifiers().contains(JavaModifier.PUBLIC)
+                                    || (checkProtected && ctor.getModifiers().contains(JavaModifier.PROTECTED));
+                            if (!visible || ctor.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
                             checkAnnotations(
                                     clazz,
                                     "constructor " + ctor.getFullName(),
@@ -404,6 +520,15 @@ class ArchitectureTest {
                                         events,
                                         new HashSet<>());
                             }
+                            for (JavaClass thrown : ctor.getExceptionTypes()) {
+                                checkJavaType(
+                                        clazz,
+                                        "constructor " + ctor.getFullName() + " throws",
+                                        thrown,
+                                        forbiddenPrefixes,
+                                        events,
+                                        new HashSet<>());
+                            }
                             ctor.getParameters()
                                     .forEach(p -> checkAnnotations(
                                             clazz,
@@ -413,8 +538,9 @@ class ArchitectureTest {
                                             events));
                         }
                         for (JavaField field : clazz.getFields()) {
-                            if (!field.getModifiers().contains(JavaModifier.PUBLIC)
-                                    || field.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            boolean visible = field.getModifiers().contains(JavaModifier.PUBLIC)
+                                    || (checkProtected && field.getModifiers().contains(JavaModifier.PROTECTED));
+                            if (!visible || field.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
                             checkAnnotations(
                                     clazz,
                                     "field " + field.getFullName(),
@@ -466,7 +592,9 @@ class ArchitectureTest {
             ConditionEvents events,
             Set<JavaType> seen) {
         if (type == null || !seen.add(type)) return;
-        String rawName = type.toErasure().getName();
+        JavaClass erasure = type.toErasure();
+        JavaClass base = erasure.isArray() ? erasure.getBaseComponentType() : erasure;
+        String rawName = base.getName();
         for (String prefix : forbiddenPrefixes) {
             if (rawName.startsWith(prefix)) {
                 events.add(SimpleConditionEvent.violated(owner, site + " exposes forbidden type " + rawName));

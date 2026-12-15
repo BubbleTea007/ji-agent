@@ -85,7 +85,6 @@ public interface AgentTool<I> {
         private final String parentToolCallId;
         private final String toolName;
         private final CancellationToken cancellation;
-        private final SignalBus signals;
         private final RunContext runContext;
         private final Consumer<ToolResult> progressSink;
         private final ToolCaller toolCaller;
@@ -96,7 +95,6 @@ public interface AgentTool<I> {
                 String parentToolCallId,
                 String toolName,
                 CancellationToken cancellation,
-                SignalBus signals,
                 RunContext runContext,
                 Consumer<ToolResult> progressSink,
                 ToolCaller toolCaller) {
@@ -105,7 +103,6 @@ public interface AgentTool<I> {
             this.parentToolCallId = parentToolCallId;
             this.toolName = Objects.requireNonNull(toolName, "toolName");
             this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
-            this.signals = signals;
             this.runContext = runContext == null ? new RunContext() : runContext;
             this.progressSink = progressSink;
             this.toolCaller = toolCaller;
@@ -137,10 +134,6 @@ public interface AgentTool<I> {
 
         public CancellationToken cancellation() {
             return cancellation;
-        }
-
-        public SignalBus signals() {
-            return signals;
         }
 
         public RunContext runContext() {
@@ -181,7 +174,6 @@ public interface AgentTool<I> {
             private String sessionId;
             private String parentToolCallId;
             private CancellationToken cancellation;
-            private SignalBus signals;
             private RunContext runContext;
             private Consumer<ToolResult> progressSink;
             private ToolCaller toolCaller;
@@ -203,11 +195,6 @@ public interface AgentTool<I> {
 
             public Builder cancellation(CancellationToken value) {
                 this.cancellation = value;
-                return this;
-            }
-
-            public Builder signals(SignalBus value) {
-                this.signals = value;
                 return this;
             }
 
@@ -233,7 +220,6 @@ public interface AgentTool<I> {
                         parentToolCallId,
                         toolName,
                         cancellation,
-                        signals,
                         runContext,
                         progressSink,
                         toolCaller);
@@ -292,6 +278,21 @@ public interface AgentTool<I> {
         return withConcurrency(ToolConcurrency.SEQUENTIAL);
     }
 
+    default AgentTool<I> parallel() {
+        return withConcurrency(ToolConcurrency.PARALLEL);
+    }
+
+    default AgentTool<I> idempotent() {
+        Metadata cur = metadata();
+        Annotations a = cur.annotations();
+        Annotations updated = new Annotations(a.readOnly(), a.destructive(), true, a.openWorld());
+        return withMetadata(new Metadata(updated, cur.exposure(), cur.promptGuidelines()));
+    }
+
+    default AgentTool<I> deferred() {
+        return withExposure(Exposure.DEFERRED);
+    }
+
     default AgentTool<I> readOnly() {
         Metadata cur = metadata();
         Annotations a = cur.annotations();
@@ -348,6 +349,18 @@ public interface AgentTool<I> {
                 Objects.requireNonNull(decoder, "decoder"),
                 Objects.requireNonNull(handler, "handler"),
                 Function.identity());
+    }
+
+    /** Zero-argument tool factory for tools requiring no input parameters. */
+    static AgentTool<Void> of(String name, String description, java.util.function.Supplier<ToolResult> handler) {
+        Objects.requireNonNull(handler, "handler");
+        return of(name, description, Schema.emptyObject(), ignored -> null, (ignored, ctx) -> handler.get());
+    }
+
+    /** Context-free typed tool factory deriving {@link Schema} and decoding from {@code inputType}. */
+    static <I> AgentTool<I> of(String name, String description, Class<I> inputType, Function<I, ToolResult> handler) {
+        Objects.requireNonNull(handler, "handler");
+        return of(name, description, inputType, (input, ctx) -> handler.apply(input));
     }
 
     /** Convenience typed tool factory deriving {@link Schema} and input decoding from {@code inputType} via reflection. */

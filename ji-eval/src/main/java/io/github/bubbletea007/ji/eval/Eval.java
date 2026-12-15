@@ -5,14 +5,18 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.function.Function;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.AgentResponse;
@@ -47,7 +51,10 @@ public final class Eval {
         }
 
         public Case withMetadata(Map<String, Object> extra) {
-            return new Case(name, input, expected, extra, graders);
+            if (extra == null || extra.isEmpty()) return this;
+            Map<String, Object> merged = new LinkedHashMap<>(metadata);
+            merged.putAll(extra);
+            return new Case(name, input, expected, merged, graders);
         }
 
         public Case withGraders(Grader... extra) {
@@ -134,6 +141,44 @@ public final class Eval {
             return assertPassRate(1.0);
         }
 
+        /** Renders a machine-readable JSON representation of this report for CI artifacts. */
+        public String toJson() {
+            List<Map<String, Object>> caseRows = new ArrayList<>(results.size());
+            for (CaseResult r : results) {
+                List<Map<String, Object>> gradeRows = r.grades().stream()
+                        .map(g -> JsonCodec.obj(
+                                "name", g.name(), "passed", g.passed(), "score", g.score(), "reason", g.reason()))
+                        .toList();
+                caseRows.add(JsonCodec.obj(
+                        "name",
+                        r.evalCase().name(),
+                        "passed",
+                        r.passed(),
+                        "averageScore",
+                        r.averageScore(),
+                        "durationMs",
+                        r.duration().toMillis(),
+                        "turns",
+                        r.response() != null ? r.response().turns() : 0,
+                        "tokens",
+                        r.response() != null ? r.response().usage().totalTokens() : 0L,
+                        "error",
+                        r.error() != null ? r.error().toString() : null,
+                        "grades",
+                        gradeRows));
+            }
+            return JsonCodec.write(JsonCodec.obj(
+                    "suiteName", suiteName,
+                    "total", total(),
+                    "passed", passedCount(),
+                    "failed", failedCount(),
+                    "passRate", passRate(),
+                    "averageScore", averageScore(),
+                    "totalDurationMs", totalDuration.toMillis(),
+                    "totalUsage", JsonCodec.encodeUsage(totalUsage()),
+                    "results", caseRows));
+        }
+
         /** Renders a compact, CI-log-friendly summary table of every case and failure reason. */
         public String summary() {
             Usage usage = totalUsage();
@@ -191,6 +236,7 @@ public final class Eval {
         private final List<Grader> globalGraders = new ArrayList<>();
         private final List<Case> cases = new ArrayList<>();
         private int concurrency = 1;
+        private CancellationToken cancellation = CancellationToken.none();
 
         private SuiteBuilder(String name) {
             this.name = Objects.requireNonNull(name, "name");
@@ -244,6 +290,11 @@ public final class Eval {
             return this;
         }
 
+        public SuiteBuilder cancellation(CancellationToken cancellation) {
+            this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
+            return this;
+        }
+
         public Report run() {
             if (executor == null) throw new IllegalStateException("Eval target is required");
             Instant suiteStart = Instant.now();
@@ -253,30 +304,39 @@ public final class Eval {
             List<CaseResult> results;
             if (concurrency == 1 || snapshot.size() <= 1) {
                 results = new ArrayList<>(snapshot.size());
-                for (Case c : snapshot) results.add(runOne(c, sharedGraders));
+                for (Case c : snapshot) {
+                    cancellation.throwIfCancelled();
+                    results.add(runOne(c, sharedGraders));
+                }
             } else {
                 Semaphore permits = new Semaphore(concurrency);
-                List<CompletableFuture<CaseResult>> futures = new ArrayList<>(snapshot.size());
-                for (Case c : snapshot) {
-                    CompletableFuture<CaseResult> f = new CompletableFuture<>();
-                    Thread.ofVirtual().name("ji-eval-" + c.name()).start(() -> {
-                        try {
+                List<Future<CaseResult>> futures = new ArrayList<>(snapshot.size());
+                try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                    for (Case c : snapshot) {
+                        futures.add(pool.submit(() -> {
+                            cancellation.throwIfCancelled();
                             permits.acquire();
                             try {
-                                f.complete(runOne(c, sharedGraders));
+                                cancellation.throwIfCancelled();
+                                return runOne(c, sharedGraders);
                             } finally {
                                 permits.release();
                             }
+                        }));
+                    }
+                    results = new ArrayList<>(snapshot.size());
+                    for (int i = 0; i < futures.size(); i++) {
+                        try {
+                            results.add(futures.get(i).get());
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
-                            f.complete(new CaseResult(c, null, List.of(), e, Duration.ZERO));
-                        } catch (Throwable t) {
-                            f.complete(new CaseResult(c, null, List.of(), t, Duration.ZERO));
+                            results.add(new CaseResult(snapshot.get(i), null, List.of(), e, Duration.ZERO));
+                        } catch (java.util.concurrent.ExecutionException e) {
+                            Throwable cause = e.getCause() != null ? e.getCause() : e;
+                            results.add(new CaseResult(snapshot.get(i), null, List.of(), cause, Duration.ZERO));
                         }
-                    });
-                    futures.add(f);
+                    }
                 }
-                results = futures.stream().map(CompletableFuture::join).toList();
             }
             return new Report(name, results, Duration.between(suiteStart, Instant.now()));
         }

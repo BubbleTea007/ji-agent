@@ -107,6 +107,7 @@ public final class Models {
         private String httpProxy;
         private HttpClient httpClient;
         private Integer defaultMaxTokens;
+        private ChatOptions defaultOptions;
         private int contextWindow;
         private boolean reasoning;
         private ApiMode apiMode;
@@ -206,6 +207,12 @@ public final class Models {
             return this;
         }
 
+        /** Sets default per-request {@link ChatOptions} merged beneath call-time options. */
+        public Builder defaultOptions(ChatOptions value) {
+            defaultOptions = value;
+            return this;
+        }
+
         public Builder apiMode(ApiMode value) {
             apiMode = Objects.requireNonNull(value, "apiMode");
             return this;
@@ -238,7 +245,12 @@ public final class Models {
 
         public ChatModel build() {
             if (modelInfo == null && (model == null || model.isBlank())) {
-                throw new IllegalArgumentException(wire.defaultProvider + " model id is required");
+                throw new JiException(JiException.Code.INVALID_CONFIG, wire.defaultProvider + " model id is required");
+            }
+            if (apiMode != null && wire != Wire.OPENAI) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "apiMode is only supported for OpenAI models (provider wire: " + wire.defaultProvider + ")");
             }
             if (httpClient != null) {
                 if (httpProxy != null && !httpProxy.isBlank()) {
@@ -258,6 +270,17 @@ public final class Models {
             String url = (baseUrl == null || baseUrl.isBlank()) ? wire.defaultBaseUrl : baseUrl;
             final String fixedKey = apiKey;
             Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> fixedKey;
+            ChatOptions effectiveDefaults = defaultOptions != null ? defaultOptions : ChatOptions.defaults();
+            if (defaultMaxTokens != null && effectiveDefaults.maxTokens() == null) {
+                effectiveDefaults = effectiveDefaults.toBuilder()
+                        .maxTokens(defaultMaxTokens)
+                        .build();
+            }
+            if (!extraBody.isEmpty()) {
+                ChatOptions.Builder ob = effectiveDefaults.toBuilder();
+                extraBody.forEach(ob::extraBody);
+                effectiveDefaults = ob.build();
+            }
             HttpChatModel.Config cfg = new HttpChatModel.Config(
                     info,
                     url,
@@ -266,10 +289,9 @@ public final class Models {
                     maxSseFrameBytes,
                     httpProxy,
                     httpClient,
-                    defaultMaxTokens,
+                    effectiveDefaults,
                     keySup,
-                    interceptors,
-                    extraBody);
+                    interceptors);
             boolean official = isHost(cfg.baseUrl(), wire.officialHost);
 
             return switch (wire) {

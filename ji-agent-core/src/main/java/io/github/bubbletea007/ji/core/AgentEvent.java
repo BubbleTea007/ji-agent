@@ -58,17 +58,27 @@ public sealed interface AgentEvent
 
         static Listener safe(Consumer<? super AgentEvent> listener, Consumer<Throwable> onError) {
             if (listener == null || listener == NONE) return NONE;
-            if (listener instanceof SafeListener safe && onError == null) return safe;
-            return (SafeListener) event -> {
-                if (event == null) return;
-                try {
-                    listener.accept(event);
-                } catch (RuntimeException err) {
-                    if (onError != null) {
-                        try {
-                            onError.accept(err);
-                        } catch (RuntimeException ignored) {
-                            // Observers and diagnostic handlers must never alter run outcomes.
+            if (listener instanceof SafeListener safe && (onError == null || onError == safe.errorHandler())) {
+                return safe;
+            }
+            return new SafeListener() {
+                @Override
+                public Consumer<Throwable> errorHandler() {
+                    return onError;
+                }
+
+                @Override
+                public void accept(AgentEvent event) {
+                    if (event == null) return;
+                    try {
+                        listener.accept(event);
+                    } catch (RuntimeException err) {
+                        if (onError != null) {
+                            try {
+                                onError.accept(err);
+                            } catch (RuntimeException ignored) {
+                                // Observers and diagnostic handlers must never alter run outcomes.
+                            }
                         }
                     }
                 }
@@ -146,4 +156,8 @@ public sealed interface AgentEvent
 @FunctionalInterface
 interface SafeListener extends AgentEvent.Listener {
     SafeListener NONE = event -> {};
+
+    default Consumer<Throwable> errorHandler() {
+        return null;
+    }
 }

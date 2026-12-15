@@ -43,8 +43,17 @@ public final class CancellationToken implements AutoCloseable {
     private final boolean cancellable;
     private final Object lock = new Object();
     private volatile boolean cancelled;
-    private List<Runnable> listeners;
+    private List<ListenerNode> listeners;
     private List<Runnable> detachActions;
+
+    private static final class ListenerNode {
+        final Runnable listener;
+        final java.util.concurrent.atomic.AtomicBoolean active = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        ListenerNode(Runnable listener) {
+            this.listener = listener;
+        }
+    }
 
     public CancellationToken() {
         this(true);
@@ -93,9 +102,10 @@ public final class CancellationToken implements AutoCloseable {
         if (timeout == null || timeout.isZero() || timeout.isNegative() || child.isCancelled()) {
             return child;
         }
+        Runnable fireCancel = () -> Thread.ofVirtual().name("ji-cancel-timeout").start(child::cancel);
         ScheduledFuture<?> future = timeout.getSeconds() >= MAX_NANOS_SECONDS
-                ? schedule(child::cancel, timeout.getSeconds(), TimeUnit.SECONDS)
-                : schedule(child::cancel, timeout.toNanos(), TimeUnit.NANOSECONDS);
+                ? schedule(fireCancel, timeout.getSeconds(), TimeUnit.SECONDS)
+                : schedule(fireCancel, timeout.toNanos(), TimeUnit.NANOSECONDS);
         synchronized (child.lock) {
             if (child.cancelled) {
                 future.cancel(false);
@@ -117,7 +127,7 @@ public final class CancellationToken implements AutoCloseable {
 
     public void cancel() {
         if (!cancellable) return;
-        List<Runnable> toRun;
+        List<ListenerNode> toRun;
         List<Runnable> toDetach;
         synchronized (lock) {
             if (cancelled) return;
@@ -127,7 +137,11 @@ public final class CancellationToken implements AutoCloseable {
             toDetach = detachActions;
             detachActions = null;
         }
-        runAllSafe(toRun);
+        if (toRun != null) {
+            for (ListenerNode node : toRun) {
+                if (node.active.compareAndSet(true, false)) runSafe(node.listener);
+            }
+        }
         runAllSafe(toDetach);
     }
 
@@ -154,25 +168,28 @@ public final class CancellationToken implements AutoCloseable {
     public Subscription onCancel(Runnable listener) {
         Objects.requireNonNull(listener, "listener");
         if (!cancellable) return Subscription.EMPTY;
+        ListenerNode node = null;
         boolean runNow;
         synchronized (lock) {
             runNow = cancelled;
             if (!runNow) {
                 if (listeners == null) listeners = new ArrayList<>(2);
-                listeners.add(listener);
+                node = new ListenerNode(listener);
+                listeners.add(node);
             }
         }
         if (runNow) {
             runSafe(listener);
             return Subscription.EMPTY;
         }
-        return () -> removeListener(listener);
+        ListenerNode registered = node;
+        return () -> removeListener(registered);
     }
 
-    private void removeListener(Runnable listener) {
-        if (!cancellable || listener == null) return;
+    private void removeListener(ListenerNode node) {
+        if (!cancellable || node == null || !node.active.compareAndSet(true, false)) return;
         synchronized (lock) {
-            if (listeners != null) listeners.remove(listener);
+            if (listeners != null) listeners.remove(node);
         }
     }
 
@@ -196,6 +213,7 @@ public final class CancellationToken implements AutoCloseable {
         return awaitFuture(future, true);
     }
 
+    @SuppressWarnings("try")
     private <T> T awaitFuture(CompletableFuture<T> future, boolean cancelOwned) {
         Objects.requireNonNull(future, "future");
         throwIfCancelled();
@@ -256,10 +274,10 @@ public final class CancellationToken implements AutoCloseable {
         Objects.requireNonNull(action, "action");
         throwIfCancelled();
         Thread current = Thread.currentThread();
-        Object lock = new Object();
+        Object stateLock = new Object();
         int[] state = {0}; // 0=RUNNING, 1=CANCELLED, 2=COMPLETED
         Subscription subscription = onCancel(() -> {
-            synchronized (lock) {
+            synchronized (stateLock) {
                 if (state[0] == 0) {
                     state[0] = 1;
                     current.interrupt();
@@ -271,7 +289,7 @@ public final class CancellationToken implements AutoCloseable {
         boolean cancelledByToken;
         boolean interruptedExternal = false;
         try {
-            synchronized (lock) {
+            synchronized (stateLock) {
                 cancelledByToken = state[0] == 1;
             }
             if (cancelledByToken) {
@@ -285,7 +303,7 @@ public final class CancellationToken implements AutoCloseable {
                 failure = t;
             }
         } finally {
-            synchronized (lock) {
+            synchronized (stateLock) {
                 cancelledByToken = state[0] == 1;
                 state[0] = 2;
             }
@@ -316,6 +334,7 @@ public final class CancellationToken implements AutoCloseable {
     }
 
     /** Sleeps for {@code duration}, aborting immediately with {@link JiException.Code#ABORTED} if cancelled. */
+    @SuppressWarnings("try")
     public void sleep(Duration duration) {
         long ms = duration == null ? 0 : duration.toMillis();
         if (ms <= 0) {

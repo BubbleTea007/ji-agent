@@ -14,9 +14,10 @@ class ToolResultSuspendedTest {
 
         assertThat(result.isSuspended()).isTrue();
         assertThat(result.isError()).isFalse();
-        assertThat(result.effect()).isInstanceOf(ToolResult.Effect.Suspend.class);
-        assertThat(result.usage()).isEqualTo(io.github.bubbletea007.ji.ai.Usage.ZERO);
-        assertThat(result.suspendMetadata()).containsEntry("toolCallId", "c1");
+        assertThat(result.effect())
+                .isInstanceOfSatisfying(
+                        ToolResult.Effect.Suspend.class,
+                        s -> assertThat(s.metadata()).containsEntry("toolCallId", "c1"));
         assertThat(result.text()).isEqualTo("need client input");
     }
 }

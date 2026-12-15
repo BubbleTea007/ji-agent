@@ -65,16 +65,35 @@ class JiAgentTest {
                 .contains("+    hello ji-agent");
         assertThat(reader.read("hello.txt", Optional.empty(), Optional.empty()).text())
                 .contains("2:     hello ji-agent");
-        assertThat(reader.grep("ji-agent", Optional.empty(), Optional.of("*.txt"), Optional.of(1))
+        assertThat(reader.grep(
+                                "ji-agent",
+                                Optional.empty(),
+                                Optional.of("**/*.txt"),
+                                Optional.of(1),
+                                CancellationToken.none())
                         .text())
                 .contains("hello.txt-1-line 0")
                 .contains("hello.txt:2:    hello ji-agent")
                 .contains("hello.txt-3-line 2");
+        assertThat(reader.find(Optional.empty(), Optional.of("**/*.txt")).text())
+                .contains("hello.txt");
         assertThat(reader.ls(Optional.empty()).text()).contains("hello.txt");
 
-        // Hierarchical .gitignore / .ignore rules (dir-only, glob, negation, nested, ancestor) are honored
-        // automatically
-        Files.writeString(workspace.resolve(".gitignore"), "target/\n*.log\n!keep.log\n");
+        // Edit trailing-newline trimmed match does not double newlines
+        assertThat(writer.write("trim.txt", "  alpha\n  beta\n").isError()).isFalse();
+        assertThat(writer.edit("trim.txt", "    alpha\n  beta\n", "gamma\nbeta\n")
+                        .isError())
+                .isFalse();
+        assertThat(Files.readString(workspace.resolve("trim.txt"))).isEqualTo("gamma\nbeta\n");
+
+        // Valid in-workspace symlink is readable by grep without throwing
+        Files.createSymbolicLink(workspace.resolve("alias.txt"), workspace.resolve("trim.txt"));
+        assertThat(reader.grep("gamma", Optional.empty(), Optional.empty(), Optional.empty(), CancellationToken.none())
+                        .text())
+                .contains("alias.txt:1:gamma");
+
+        // Hierarchical .gitignore / .ignore rules (including malformed class patterns) are honored safely
+        Files.writeString(workspace.resolve(".gitignore"), "target/\n*.log\n!keep.log\n[unclosed\n[z-a]\n");
         Files.createDirectories(workspace.resolve("target/classes"));
         Files.writeString(workspace.resolve("target/classes/gen.txt"), "ignored-build-noise");
         Files.writeString(workspace.resolve("debug.log"), "ignored-log-noise");
@@ -91,10 +110,15 @@ class JiAgentTest {
                 .doesNotContain("target")
                 .doesNotContain("debug.log")
                 .doesNotContain("local_tmp.txt");
-        assertThat(reader.grep("noise", Optional.empty(), Optional.empty(), Optional.empty())
+        assertThat(reader.grep("noise", Optional.empty(), Optional.empty(), Optional.empty(), CancellationToken.none())
                         .text())
                 .isEmpty();
-        assertThat(reader.grep("kept-important-log", Optional.empty(), Optional.empty(), Optional.empty())
+        assertThat(reader.grep(
+                                "kept-important-log",
+                                Optional.empty(),
+                                Optional.empty(),
+                                Optional.empty(),
+                                CancellationToken.none())
                         .text())
                 .contains("keep.log:1:kept-important-log");
         assertThat(reader.find(Optional.of("sub"), Optional.empty()).text())
@@ -136,7 +160,12 @@ class JiAgentTest {
             assertThatThrownBy(() -> reader.read("leak.txt", Optional.empty(), Optional.empty()))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("escapes workspace");
-            assertThat(reader.grep("TOP_SECRET_VALUE", Optional.empty(), Optional.empty(), Optional.empty())
+            assertThat(reader.grep(
+                                    "TOP_SECRET_VALUE",
+                                    Optional.empty(),
+                                    Optional.empty(),
+                                    Optional.empty(),
+                                    CancellationToken.none())
                             .text())
                     .doesNotContain("TOP_SECRET_VALUE");
             assertThatThrownBy(() -> writer.write("dangling.txt", "pwned"))
@@ -266,7 +295,7 @@ class JiAgentTest {
             Files.writeString(outsideSecret, "DO_NOT_TOUCH\n");
             Files.createSymbolicLink(symlinkSession, outsideSecret);
             assertThat(store.listIds()).doesNotContain("symlink_escape");
-            assertThatThrownBy(() -> store.append("symlink_escape", new SessionEntry.Info("i1", null, null, "pwned")))
+            assertThatThrownBy(() -> store.append("symlink_escape", entry("i1", null)))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("symlink");
             assertThatThrownBy(() -> store.load("symlink_escape"))
@@ -292,7 +321,7 @@ class JiAgentTest {
         assertThat(fsyncStore.fsync()).isTrue();
         fsyncStore.writeHeader(
                 "sync_1", io.github.bubbletea007.ji.session.SessionHeader.create("sync_1", workspace.toString(), null));
-        fsyncStore.append("sync_1", new SessionEntry.Info("e1", null, null, "Durable"));
+        fsyncStore.append("sync_1", entry("e1", null));
         assertThat(fsyncStore.lastUpdatedAt("sync_1")).isPresent();
         assertThat(fsyncStore.load("sync_1")).hasSize(1);
     }
@@ -331,21 +360,8 @@ class JiAgentTest {
         };
     }
 
-    private static SessionEntry.Custom entry(String id, String parentId) {
-        return new SessionEntry.Custom(id, parentId, Instant.now(), "test", Map.of("k", "v"));
-    }
-
-    @Test
-    void storeTailHealingKeepsCompleteEntryWrittenByAnotherProcess() throws Exception {
-        JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("heal-complete"));
-        store.append("s1", entry("e1", null));
-        store.append("s1", entry("e2", "e1"));
-        Path file = store.directory().resolve("s1.jsonl");
-
-        byte[] before = Files.readAllBytes(file);
-        store.truncateTrailingCorruptLine(file);
-
-        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    private static SessionEntry.Message entry(String id, String parentId) {
+        return new SessionEntry.Message(id, parentId, Instant.now(), Message.user(id));
     }
 
     @Test
@@ -354,22 +370,22 @@ class JiAgentTest {
         store.append("s1", entry("e1", null));
         Path file = store.directory().resolve("s1.jsonl");
         Files.write(
-                file, "{\"type\":\"custom\",\"id\":\"e2\"".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+                file,
+                "{\"type\":\"message\",\"id\":\"e2\"".getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.APPEND);
 
         assertThat(store.load("s1")).extracting(SessionEntry::id).containsExactly("e1");
         assertThat(Files.readString(file)).doesNotContain("\"e2\"");
     }
 
     @Test
-    void storeTailHealingClearsWhitespaceOnlyFile() throws Exception {
+    void storeLoadsWhitespaceOnlyFileAsEmpty() throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("heal-blank"));
         Files.createDirectories(store.directory());
         Path file = store.directory().resolve("s1.jsonl");
         Files.writeString(file, " \n\t\n");
 
-        store.truncateTrailingCorruptLine(file);
-
-        assertThat(Files.size(file)).isZero();
+        assertThat(store.load("s1")).isEmpty();
     }
 
     @Test

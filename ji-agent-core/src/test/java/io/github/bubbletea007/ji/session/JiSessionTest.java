@@ -3,9 +3,7 @@ package io.github.bubbletea007.ji.session;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -22,8 +20,8 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.Compaction;
-import io.github.bubbletea007.ji.core.Compactor;
 import io.github.bubbletea007.ji.core.Handoff;
+import io.github.bubbletea007.ji.middleware.Compactor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,24 +61,17 @@ class JiSessionTest {
     }
 
     @Test
-    void appendOnlyTreeStateRestorationBranchingLabelsForkAndSessionInterceptors() {
+    void appendOnlyLinearTapeStateRestorationForkRenameAndReset() {
         FauxChatModel modelA = new FauxChatModel(ModelInfo.of("test", "model-a")).enqueueText("A1");
         FauxChatModel modelB = new FauxChatModel(ModelInfo.of("test", "model-b"))
                 .enqueueText("B1")
                 .enqueueText("B2");
         SessionStore store = SessionStore.inMemory();
         List<String> events = new ArrayList<>();
-        AtomicBoolean vetoFirstReset = new AtomicBoolean(true);
-
-        SessionInterceptor interceptors = SessionInterceptor.aroundNavigate((call, next) -> next.proceed(
-                        call.withSummary("Hook branch summary", null).withDetails(Map.of("src", "hook"))))
-                .andThen(SessionInterceptor.aroundReset(
-                        (call, next) -> !vetoFirstReset.getAndSet(false) && next.proceed(call)));
 
         Agent agent = Agent.of(modelA, "Prompt A");
         try (SessionManager manager = SessionManager.builder(agent, store)
                 .modelRegistry(ModelRegistry.of(modelA, modelB))
-                .interceptor(interceptors)
                 .onEvent(e -> {
                     switch (e) {
                         case SessionEvent.Started(var s, var r) -> events.add("start:" + s.id() + ":" + r);
@@ -104,38 +95,31 @@ class JiSessionTest {
 
                 manager.rename(s, "Demo Session");
                 assertThat(manager.sessionName("s1")).contains("Demo Session");
-                manager.appendLabel("s1", checkpoint, "cp-1");
-                assertThat(manager.label("s1", checkpoint)).contains("cp-1");
+                assertThat(manager.header("s1").orElseThrow().title()).isEqualTo("Demo Session");
                 manager.appendUsage("s1", "classifier", "test", "model-a", new Usage(10, 5, 0, 0, 0, 15));
                 assertThat(manager.totalUsage("s1").totalTokens()).isGreaterThanOrEqualTo(15);
 
-                // Fork preserves State restoration, fork event ordering, and labels targeting branch entries
+                // Fork at leaf preserves State restoration and fork event ordering
                 try (AgentSession forked = manager.fork(s, leaf, "s1-fork")) {
                     assertThat(forked.model()).isSameAs(modelB);
                     assertThat(forked.thinkingLevel()).isEqualTo(ThinkingLevel.HIGH);
-                    assertThat(manager.label("s1-fork", checkpoint)).contains("cp-1");
+                    assertThat(manager.header("s1-fork").orElseThrow().parentEntryId())
+                            .isEqualTo(leaf);
                 }
 
-                // Navigate records BranchSummary with fromId, fromInterceptor, details and restores branch state
-                assertThat(manager.navigate(s, checkpoint)).isTrue();
-                SessionEntry.BranchSummary bs =
-                        (SessionEntry.BranchSummary) manager.entries("s1").getLast();
-                assertThat(bs.fromId()).isNotBlank();
-                assertThat(bs.fromInterceptor()).isTrue();
-                assertThat(bs.details()).containsEntry("src", "hook");
-                assertThat(s.model()).isSameAs(modelA);
+                // Prefix fork at earlier checkpoint restores modelA
+                try (AgentSession earlier = manager.fork(s, checkpoint, "s1-earlier")) {
+                    assertThat(earlier.model()).isSameAs(modelA);
+                    assertThat(earlier.messages()).hasSize(2);
+                }
 
-                // Vetoed reset preserves queued messages; second reset succeeds
-                s.followUp("keep-me");
-                assertThat(s.reset()).isFalse();
-                assertThat(s.hasQueuedMessages()).isTrue();
+                // Reset clears messages and queue while keeping user-selected model preference
+                s.followUp("discard-me");
                 assertThat(s.reset()).isTrue();
                 assertThat(s.messages()).isEmpty();
                 assertThat(s.hasQueuedMessages()).isFalse();
+                assertThat(s.model()).isSameAs(modelB);
             }
-
-            // Reopen restores state and iterative tree() succeeds
-            assertThat(manager.tree("s1")).isNotEmpty();
         }
 
         int forkStart = events.indexOf("start:s1-fork:FORK");
@@ -148,25 +132,8 @@ class JiSessionTest {
     }
 
     @Test
-    void compactorRunsSessionInterceptorBeforeSummarizerEmitsCompactFailedAndRecoversOverflow() {
-        // 1. Vetoing SessionInterceptor prevents summarizer LLM call completely
-        FauxChatModel vetoSummarizer = new FauxChatModel().enqueueText("Should never be called");
-        FauxChatModel main1 = new FauxChatModel().enqueueText("R1").enqueueText("R2");
-        Agent agent1 = Agent.builder(main1)
-                .interceptor(Compactor.of(vetoSummarizer, 10, 20).withContextWindow(40))
-                .build();
-        try (SessionManager mgr = SessionManager.builder(agent1, SessionStore.inMemory())
-                        .interceptor(SessionInterceptor.aroundCompact((call, next) -> Optional.empty()))
-                        .build();
-                AgentSession s = mgr.open("veto-compact")) {
-            s.run("A".repeat(120));
-            s.run("B".repeat(120));
-            assertThat(vetoSummarizer.requests()).isEmpty();
-            assertThat(s.messages())
-                    .noneMatch(m -> m instanceof Message.User u && u.text().contains("[Conversation summary]"));
-        }
-
-        // 2. Summarizer failure emits SessionEvent.CompactFailed
+    void compactorEmitsCompactFailedAndRecoversOverflow() {
+        // 1. Summarizer failure emits SessionEvent.CompactFailed
         FauxChatModel failingSummarizer = new FauxChatModel().onRequest((c, o) -> {
             throw new JiException(JiException.Code.PROVIDER, "summarizer down");
         });
@@ -185,7 +152,7 @@ class JiSessionTest {
             assertThat(failedEvent.get()).hasMessageContaining("summarizer down");
         }
 
-        // 3. Overflow auto-compact-and-retry emits ONE MessageStart and preserves history on consecutive compactions
+        // 2. Overflow auto-compact-and-retry emits ONE MessageStart and preserves history on consecutive compactions
         FauxChatModel okSummarizer = new FauxChatModel().enqueueText("Recovered summary.");
         int[] attempts = {0};
         FauxChatModel overflowModel = new FauxChatModel().onRequest((c, o) -> {
@@ -232,20 +199,16 @@ class JiSessionTest {
     }
 
     @Test
-    void sessionWireFormatPreservesUnknownEntriesExplicitTombstonesHeaderTypeAndContextEdits() {
-        // 1. SessionHeader carries "type":"session" without leaking Jackson annotations
-        SessionHeader header = SessionHeader.create("s-wire", "/tmp/work", "s-parent");
+    void sessionWireFormatPreservesUnknownEntriesHeaderFieldsAndConsecutiveCompaction() {
+        // 1. SessionHeader carries "type":"session", title, parentEntryId, metadata without leaking Jackson
+        SessionHeader header = SessionHeader.create("s-wire", "/tmp/work", "s-parent", "e-9")
+                .withTitle("Wire Demo")
+                .withMetadata(Map.of("env", "test"));
         String headerJson = header.toJson();
         assertThat(headerJson).contains("\"type\":\"session\"").contains("\"version\":1");
         assertThat(SessionHeader.fromJson(headerJson)).isEqualTo(header);
 
-        // 2. Explicit null tombstones on ContextEdit and Label
-        assertThat(new SessionEntry.ContextEdit("e1", null, null, "t1", null).toJson())
-                .contains("\"replacement\":null");
-        assertThat(new SessionEntry.Label("l1", "e1", null, "t1", null).toJson())
-                .contains("\"label\":null");
-
-        // 3. Unknown future entry keeps DAG intact and round-trips losslessly on fork
+        // 2. Unknown future entry keeps linear tape intact and round-trips losslessly on fork
         SessionStore store = SessionStore.inMemory();
         SessionEntry m1 = new SessionEntry.Message("n1", null, null, Message.user("hello"));
         String futureJson =
@@ -262,9 +225,6 @@ class JiSessionTest {
         try (SessionManager manager = SessionManager.of(Agent.of(new FauxChatModel().enqueueText("next")), store);
                 AgentSession session = manager.open("future-1")) {
             assertThat(session.messages()).hasSize(2);
-            manager.appendContextEdit("future-1", "n1", List.of(Content.text("[REDACTED]")));
-            assertThat(((Message.User) manager.projectContext("future-1").getFirst()).text())
-                    .isEqualTo("[REDACTED]");
 
             // Keep-from-0 second compaction retains entries rather than dropping them
             manager.compact(session, new Compaction("s1", 1, 10, null, null));
@@ -279,7 +239,7 @@ class JiSessionTest {
     }
 
     @Test
-    void handoffStatePersistsAcrossReopenAndRestoresOnBranchNavigation() {
+    void handoffStatePersistsAcrossReopenAndPrefixForkRestoresPreHandoffAgent() {
         FauxChatModel triageModel = new FauxChatModel(ModelInfo.of("test", "triage"))
                 .enqueueText("Triage hi")
                 .enqueueToolCall("h1", "transfer_to_billing", Map.of("reason", "refund"));
@@ -318,16 +278,17 @@ class JiSessionTest {
             assertThat(s2.systemPrompt()).isEqualTo("Billing specialist");
             assertThat(s2.run("status?").text()).isEqualTo("Billing follow-up");
 
-            // Navigating back before the handoff restores the initial triage Agent
-            assertThat(reopened.navigate(s2, preHandoff)).isTrue();
-            assertThat(s2.agent()).isSameAs(triage);
-            assertThat(s2.model()).isSameAs(triageModel);
-            assertThat(s2.systemPrompt()).isEqualTo("Triage router");
+            // Forking from before the handoff restores the initial triage Agent
+            try (AgentSession forked = reopened.fork(s2, preHandoff, "handoff-pre")) {
+                assertThat(forked.agent()).isSameAs(triage);
+                assertThat(forked.model()).isSameAs(triageModel);
+                assertThat(forked.systemPrompt()).isEqualTo("Triage router");
+            }
         }
     }
 
     @Test
-    void handoffCompactionAndBranchNavigationPreserveActiveSpecialistAndSummary() {
+    void handoffCompactionAndPrefixForkPreserveActiveSpecialistAndSummary() {
         FauxChatModel triageModel = new FauxChatModel(ModelInfo.of("test", "triage"))
                 .enqueueText("Triage ready")
                 .enqueueToolCall("h1", "transfer_to_billing", Map.of("reason", "invoice"));
@@ -375,15 +336,15 @@ class JiSessionTest {
                         .anyMatch(m -> m instanceof Message.User u && u.text().contains("Billing summary preserved."));
             }
 
-            // Navigating back before handoff restores triage seamlessly.
-            assertThat(mgr.navigateWithSummary(s, preHandoff, "Tried billing branch", null))
-                    .isTrue();
-            assertThat(s.agent()).isSameAs(triage);
+            // Forking from before handoff restores triage seamlessly.
+            try (AgentSession pre = mgr.fork(s, preHandoff, "hc-1-pre")) {
+                assertThat(pre.agent()).isSameAs(triage);
+            }
         }
     }
 
     @Test
-    void sessionEntryCodecRoundTripsAllPolymorphicEntryTypes() {
+    void sessionEntryCodecRoundTripsAllSixEntryTypesAndRejectsCorruptCheckpoint() {
         java.time.Instant ts = java.time.Instant.parse("2026-06-01T12:00:00Z");
         io.github.bubbletea007.ji.ai.Usage usage = new io.github.bubbletea007.ji.ai.Usage(10, 5, 2, 1, 3, 15);
         io.github.bubbletea007.ji.core.SessionState.Snapshot snap =
@@ -418,24 +379,10 @@ class JiSessionTest {
                                 null)),
                 new SessionEntry.Message(
                         "e4", "e3", ts, Message.toolResult("tc1", "lookup", List.of(Content.text("ok")), false)),
-                new SessionEntry.Compaction("e5", "e4", ts, "sum", "e4", 42, usage, Map.of("k", "v"), snap, true),
-                new SessionEntry.BranchSummary("e6", "e2", ts, "e5", "branch sum", usage, Map.of("b", 1), false),
-                new SessionEntry.ContextEdit(
-                        "e7", "e6", ts, "e2", List.of(Content.text("redacted"), Content.image("YWJj", "image/png"))),
-                new SessionEntry.ContextEdit("e8", "e7", ts, "e3", null),
-                new SessionEntry.Custom("e9", "e8", ts, "my_ext", Map.of("flag", true)),
-                new SessionEntry.CustomMessage(
-                        "e10",
-                        "e9",
-                        ts,
-                        "note",
-                        List.of(Content.text("memo"), Content.image("ZGVm", "image/png")),
-                        Map.of("src", "ui")),
-                new SessionEntry.State("e11", "e10", ts, snap),
-                new SessionEntry.Label("e12", "e11", ts, "e2", "checkpoint"),
-                new SessionEntry.Info("e13", "e12", ts, "My Session"),
-                new SessionEntry.UsageRecord("e14", "e13", ts, "tool:sub", "openai", "gpt-5", usage),
-                new SessionEntry.Unknown("future_v9", "e15", "e14", ts, Map.of("extra", 7)));
+                new SessionEntry.Compaction("e5", "e4", ts, "sum", "e4", 42, usage, Map.of("k", "v"), snap),
+                new SessionEntry.State("e6", "e5", ts, snap),
+                new SessionEntry.UsageRecord("e7", "e6", ts, "tool:sub", "openai", "gpt-5", usage),
+                new SessionEntry.Unknown("future_v9", "e8", "e7", ts, Map.of("extra", 7)));
 
         for (SessionEntry original : samples) {
             String json = original.toJson();
@@ -448,15 +395,22 @@ class JiSessionTest {
                 Map.of("message", Message.user("hi"), "blocks", List.of(Content.text("ok"))));
         assertThat(wrappedJson).contains("\"role\":\"user\"").contains("\"type\":\"text\"");
 
-        // Corrupt timestamps in both SessionHeader and SessionEntry must throw JiException(INVALID_JSON).
+        // Corrupt timestamps and missing checkpoint phase must throw JiException(INVALID_JSON).
         assertThatThrownBy(() -> SessionHeader.fromJson(
                         "{\"type\":\"session\",\"version\":1,\"id\":\"s1\",\"timestamp\":\"not-a-date\"}"))
                 .isInstanceOfSatisfying(
                         io.github.bubbletea007.ji.ai.JiException.class,
                         e -> assertThat(e.code())
                                 .isEqualTo(io.github.bubbletea007.ji.ai.JiException.Code.INVALID_JSON));
-        assertThatThrownBy(() -> SessionEntry.fromJson(
-                        "{\"type\":\"session_info\",\"id\":\"e1\",\"timestamp\":\"not-a-date\",\"name\":\"x\"}"))
+        assertThatThrownBy(
+                        () -> SessionEntry.fromJson("{\"type\":\"usage\",\"id\":\"e1\",\"timestamp\":\"not-a-date\"}"))
+                .isInstanceOfSatisfying(
+                        io.github.bubbletea007.ji.ai.JiException.class,
+                        e -> assertThat(e.code())
+                                .isEqualTo(io.github.bubbletea007.ji.ai.JiException.Code.INVALID_JSON));
+        assertThatThrownBy(
+                        () -> SessionEntry.fromJson(
+                                "{\"type\":\"checkpoint\",\"id\":\"e1\",\"timestamp\":\"2026-06-01T12:00:00Z\",\"runId\":\"r1\"}"))
                 .isInstanceOfSatisfying(
                         io.github.bubbletea007.ji.ai.JiException.class,
                         e -> assertThat(e.code())
@@ -516,7 +470,7 @@ class JiSessionTest {
     }
 
     @Test
-    void concurrentUpdateStateAndNavigateNeverDeadlock() throws Exception {
+    void concurrentUpdateStateAndForkNeverDeadlock() throws Exception {
         FauxChatModel model =
                 new FauxChatModel(ModelInfo.of("test", "m")).enqueueText("one").enqueueText("two");
         Agent agent = Agent.of(model);
@@ -541,7 +495,11 @@ class JiSessionTest {
             Thread t2 = Thread.ofVirtual().start(() -> {
                 try {
                     start.await();
-                    for (int i = 0; i < 60; i++) mgr.navigate(s, anchor);
+                    for (int i = 0; i < 20; i++) {
+                        try (AgentSession forked = mgr.fork(s, anchor, "lock-order-fork-" + i)) {
+                            assertThat(forked.messages()).hasSize(2);
+                        }
+                    }
                 } catch (Throwable t) {
                     err.compareAndSet(null, t);
                 }

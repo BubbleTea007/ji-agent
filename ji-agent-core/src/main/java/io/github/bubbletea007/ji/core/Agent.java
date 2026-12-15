@@ -207,7 +207,9 @@ public final class Agent implements AgentRunner {
                             : parentPrefix + "/tool:" + name;
                     AgentStream s = stream(input.task())
                             .cancellation(ctx.cancellation())
-                            .parentToolCallId(ctx.toolCallId());
+                            .parentToolCallId(ctx.toolCallId())
+                            .onText(ctx::emitProgress)
+                            .onToolCall(tc -> ctx.emitProgress("[" + name + "] calling " + tc.name()));
                     if (sink != null) s.usage(sink, prefix);
                     if (overrideOptions != null) s.options(overrideOptions);
                     AgentResponse res = s.complete();

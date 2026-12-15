@@ -9,7 +9,7 @@ import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
-import io.github.bubbletea007.ji.core.Interceptors;
+import io.github.bubbletea007.ji.middleware.Interceptors;
 import io.github.bubbletea007.ji.session.SessionManager;
 
 /**
@@ -65,7 +65,7 @@ public final class Workspace implements AgentPlugin {
         this.loadResources = loadResources;
         this.fsyncSessions = fsyncSessions;
         this.commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
-        this.sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host(this.path) : sandboxPolicy;
+        this.sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host() : sandboxPolicy;
     }
 
     private Workspace copy(
@@ -74,7 +74,9 @@ public final class Workspace implements AgentPlugin {
             ToolsMode toolsMode,
             boolean confine,
             boolean loadResources,
-            boolean fsyncSessions) {
+            boolean fsyncSessions,
+            CommandRunner commandRunner,
+            SandboxPolicy sandboxPolicy) {
         return new Workspace(
                 path,
                 customSessionsDir,
@@ -88,16 +90,8 @@ public final class Workspace implements AgentPlugin {
 
     /** Creates a workspace defaulting to confined {@link ToolsMode#READ_ONLY} file tools. */
     public static Workspace of(Path path) {
-        Path normalized = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
         return new Workspace(
-                normalized,
-                null,
-                ToolsMode.READ_ONLY,
-                true,
-                true,
-                false,
-                CommandRunner.host(),
-                SandboxPolicy.host(normalized));
+                path, null, ToolsMode.READ_ONLY, true, true, false, CommandRunner.host(), SandboxPolicy.host());
     }
 
     public static Workspace readOnly(Path path) {
@@ -106,16 +100,7 @@ public final class Workspace implements AgentPlugin {
 
     /** Creates a workspace explicitly opting into {@link ToolsMode#ALL}, including {@code bash} (not an OS sandbox). */
     public static Workspace allTools(Path path) {
-        Path normalized = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
-        return new Workspace(
-                normalized,
-                null,
-                ToolsMode.ALL,
-                true,
-                true,
-                false,
-                CommandRunner.host(),
-                SandboxPolicy.host(normalized));
+        return new Workspace(path, null, ToolsMode.ALL, true, true, false, CommandRunner.host(), SandboxPolicy.host());
     }
 
     public Path path() {
@@ -155,17 +140,13 @@ public final class Workspace implements AgentPlugin {
         return commandRunner;
     }
 
-    /**
-     * The policy template passed to {@link #commandRunner()}; defaults to
-     * {@link SandboxPolicy#host(Path)}. Child workspaces inherit this template unchanged; the
-     * {@code bash} tool rebinds the effective policy working directory to the workspace path.
-     */
+    /** The policy passed to {@link #commandRunner()}; defaults to {@link SandboxPolicy#host()}. */
     public SandboxPolicy sandboxPolicy() {
         return sandboxPolicy;
     }
 
     public Workspace withTools(ToolsMode mode) {
-        return copy(path, customSessionsDir, mode, confine, loadResources, fsyncSessions);
+        return copy(path, customSessionsDir, mode, confine, loadResources, fsyncSessions, commandRunner, sandboxPolicy);
     }
 
     public Workspace allTools() {
@@ -181,44 +162,72 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withConfine(boolean confine) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions);
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
     }
 
     public Workspace withLoadResources(boolean loadResources) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions);
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
     }
 
     public Workspace withSessionsDirectory(Path directory) {
         return copy(
-                path, Objects.requireNonNull(directory, "directory"), toolsMode, confine, loadResources, fsyncSessions);
+                path,
+                Objects.requireNonNull(directory, "directory"),
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
     }
 
     /** Enables or disables {@code fsync} on the workspace's {@link JsonlSessionStore} (default {@code false}). */
     public Workspace withFsyncSessions(boolean fsync) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsync);
+        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsync, commandRunner, sandboxPolicy);
     }
 
     /** Replaces the {@code bash} execution backend. The default is the local, non-sandboxed host runner. */
     public Workspace withCommandRunner(CommandRunner runner) {
-        return new Workspace(
-                path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, runner, sandboxPolicy);
+        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, runner, sandboxPolicy);
     }
 
     /** Replaces the {@link SandboxPolicy} passed to the {@code bash} runner. */
     public Workspace withSandboxPolicy(SandboxPolicy policy) {
-        return new Workspace(
-                path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, commandRunner, policy);
+        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, commandRunner, policy);
     }
 
     /**
      * Derives an isolated child workspace under {@code <path>/<name>} (and
-     * {@code <sessionsDir>/<name>}). The child inherits the command runner and sandbox policy
-     * template; {@code bash} binds the effective policy working directory to the child path.
+     * {@code <sessionsDir>/<name>}). The child inherits the command runner and sandbox policy.
      */
     public Workspace resolve(String name) {
         JsonlSessionStore.validateIdentifier(name, "workspace name");
         Path childSessions = customSessionsDir != null ? customSessionsDir.resolve(name) : null;
-        return copy(path.resolve(name), childSessions, toolsMode, confine, loadResources, fsyncSessions);
+        return copy(
+                path.resolve(name),
+                childSessions,
+                toolsMode,
+                confine,
+                loadResources,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
     }
 
     public WorkspaceResources resources() {

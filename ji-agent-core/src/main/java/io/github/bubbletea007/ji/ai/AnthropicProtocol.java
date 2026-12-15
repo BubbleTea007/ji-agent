@@ -145,6 +145,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 }
                 if (ev.hasNonNull("usage")) stream.usage(mergeUsage(ev.get("usage"), stream.usage()));
             }
+            case "message_stop" -> stream.markDone();
             case "error" -> {
                 JsonNode err = ev.path("error");
                 throw HttpChatModel.streamError(
@@ -165,7 +166,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 }
                 case Message.Assistant a -> {
                     var blocks = mapBlocks(a.content(), Objects.equals(provider, a.provider()));
-                    if (!blocks.isEmpty()) out.add(Map.of("role", "assistant", "content", blocks));
+                    if (!blocks.isEmpty()) HttpChatModel.appendGroupedRole(out, "assistant", "content", blocks);
                 }
                 case Message.ToolResult ignored -> {
                     List<Map<String, Object>> blocks = new ArrayList<>();

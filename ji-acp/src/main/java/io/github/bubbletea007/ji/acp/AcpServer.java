@@ -68,7 +68,9 @@ public final class AcpServer {
         this.title = b.title;
         this.sessionManager = b.sessionManager;
         this.sessionFactory = b.sessionFactory;
-        this.modelRegistry = b.modelRegistry;
+        this.modelRegistry = b.modelRegistry != null
+                ? b.modelRegistry
+                : (b.sessionManager != null ? b.sessionManager.modelRegistry() : null);
         this.loadSessionSupported = b.loadSessionSupported;
         this.exposeThinkingLevels = b.exposeThinkingLevels;
         this.approvalPolicy = b.approvalPolicy;
@@ -221,7 +223,11 @@ public final class AcpServer {
 
     private static final class Connection implements AutoCloseable {
         private record ManagedSession(
-                AgentSession session, AgentSession.Subscription stateSub, AtomicBoolean promptInFlight) {}
+                AgentSession session,
+                AgentSession.Subscription stateSub,
+                AtomicBoolean promptInFlight,
+                java.util.concurrent.atomic.AtomicReference<io.github.bubbletea007.ji.ai.CancellationToken>
+                        activeCancel) {}
 
         private final AcpServer server;
         private final AcpRpc rpc;
@@ -265,7 +271,12 @@ public final class AcpServer {
             if ("session/cancel".equals(method)) {
                 String sessionId = AcpCodec.str(params.get("sessionId"));
                 ManagedSession managed = sessionId != null ? sessions.get(sessionId) : null;
-                if (managed != null) managed.session().abort();
+                if (managed != null) {
+                    io.github.bubbletea007.ji.ai.CancellationToken token =
+                            managed.activeCancel().get();
+                    if (token != null) token.cancel();
+                    managed.session().abort();
+                }
             }
         }
 
@@ -442,11 +453,15 @@ public final class AcpServer {
             }
 
             AgentSession session = managed.session();
+            io.github.bubbletea007.ji.ai.CancellationToken promptCancel =
+                    new io.github.bubbletea007.ji.ai.CancellationToken();
+            managed.activeCancel().set(promptCancel);
             try {
                 if (tryHandleSlashCommand(sessionId, session, content)) {
                     return Map.of("stopReason", "end_turn");
                 }
                 AgentStream stream = session.stream(List.of(Message.user(content)))
+                        .cancellation(promptCancel)
                         .onEvent(event -> {
                             Map<String, Object> update = AcpCodec.encodeEventUpdate(event, session.agent());
                             if (update != null) sendUpdate(sessionId, update);
@@ -457,8 +472,10 @@ public final class AcpServer {
 
                 AgentResponse response = stream.complete();
                 int contextWindow = session.model().info().contextWindow();
-                if (response.usage().totalTokens() > 0 && contextWindow > 0) {
-                    sendUpdate(sessionId, AcpCodec.usageUpdate(response.usage().totalTokens(), contextWindow));
+                long usedTokens = AcpCodec.lastTurnContextTokens(response.newMessages());
+                if (usedTokens <= 0) usedTokens = response.usage().totalTokens();
+                if (usedTokens > 0 && contextWindow > 0) {
+                    sendUpdate(sessionId, AcpCodec.usageUpdate(usedTokens, contextWindow));
                 }
                 if (response.stopReason() == StopReason.ABORTED) {
                     return Map.of("stopReason", "cancelled");
@@ -474,6 +491,7 @@ public final class AcpServer {
                 }
                 throw new AcpRpc.RpcException(AcpRpc.ERR_INTERNAL, e.getMessage());
             } finally {
+                managed.activeCancel().compareAndSet(promptCancel, null);
                 managed.promptInFlight().set(false);
             }
         }
@@ -527,7 +545,13 @@ public final class AcpServer {
                     if (!opts.isEmpty()) sendUpdate(id, AcpCodec.configOptionUpdate(opts));
                 }
             });
-            ManagedSession prev = sessions.put(id, new ManagedSession(session, stateSub, new AtomicBoolean()));
+            ManagedSession prev = sessions.put(
+                    id,
+                    new ManagedSession(
+                            session,
+                            stateSub,
+                            new AtomicBoolean(),
+                            new java.util.concurrent.atomic.AtomicReference<>()));
             if (prev != null) prev.stateSub().close();
         }
 
@@ -578,8 +602,10 @@ public final class AcpServer {
 
         @Override
         public void close() {
-            sessions.forEach(this::closeManaged);
-            sessions.clear();
+            for (String id : List.copyOf(sessions.keySet())) {
+                ManagedSession removed = sessions.remove(id);
+                if (removed != null) closeManaged(id, removed);
+            }
             rpc.close();
         }
     }

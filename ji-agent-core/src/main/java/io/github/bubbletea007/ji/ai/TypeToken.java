@@ -56,6 +56,13 @@ public abstract class TypeToken<T> {
     /** Parses and validates a model reply against this type's schema into {@code T}. */
     public T parse(Message.Assistant reply) {
         Objects.requireNonNull(reply, "reply");
+        if (reply.isRefusal()) {
+            throw new JiException(
+                    JiException.Code.GUARDRAIL,
+                    reply.errorMessage() != null && !reply.errorMessage().isBlank()
+                            ? "Model refused structured output request: " + reply.errorMessage()
+                            : "Model refused structured output request");
+        }
         if (reply.isError()) {
             var code = reply.stopReason() == StopReason.ABORTED ? JiException.Code.ABORTED : JiException.Code.PROVIDER;
             throw new JiException(
@@ -101,6 +108,11 @@ public abstract class TypeToken<T> {
                     "Structured output failed schema validation: " + String.join("; ", errors));
         }
         Object target = s.wrapped() && value instanceof Map<?, ?> m && m.containsKey("value") ? m.get("value") : value;
+        if (target == null && rawType() == java.util.Optional.class) {
+            @SuppressWarnings("unchecked")
+            T empty = (T) java.util.Optional.empty();
+            return empty;
+        }
         return JsonCodec.convert(target, type);
     }
 
@@ -115,17 +127,23 @@ public abstract class TypeToken<T> {
     private static String stripFences(String text) {
         if (text == null) return "";
         String t = text.trim();
-        if (t.startsWith("```") && t.endsWith("```") && t.length() >= 6) {
-            int nl = t.indexOf('\n');
-            if (nl > 0) {
-                t = t.substring(nl + 1, t.length() - 3);
-            } else {
-                int start = 3;
-                while (start < t.length() - 3 && Character.isLetterOrDigit(t.charAt(start))) start++;
-                t = t.substring(start, t.length() - 3);
+        int open = t.indexOf("```");
+        if (open >= 0) {
+            int close = t.lastIndexOf("```");
+            if (close > open) {
+                String inner = t.substring(open + 3, close);
+                int nl = inner.indexOf('\n');
+                if (nl >= 0) {
+                    inner = inner.substring(nl + 1);
+                } else {
+                    int start = 0;
+                    while (start < inner.length() && Character.isLetterOrDigit(inner.charAt(start))) start++;
+                    inner = inner.substring(start);
+                }
+                return inner.trim();
             }
         }
-        return t.trim();
+        return t;
     }
 
     @Override

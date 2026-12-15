@@ -21,6 +21,11 @@ public final class Vcr {
         return RecordingChatModel.of(delegate, cassette, mode, MatchMode.BY_REQUEST);
     }
 
+    /** Pure replay model cassette requiring no live delegate. */
+    public static RecordingChatModel replayModel(Path cassette) {
+        return RecordingChatModel.replay(cassette);
+    }
+
     /** AUTO tool cassette: replay when present, otherwise record live tool results. */
     public static RecordingTools tools(Path cassette) {
         return RecordingTools.auto(cassette);

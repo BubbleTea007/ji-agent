@@ -9,6 +9,7 @@ import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.middleware.Compactor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

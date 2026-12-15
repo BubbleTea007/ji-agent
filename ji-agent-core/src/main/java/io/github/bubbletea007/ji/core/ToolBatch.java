@@ -36,8 +36,8 @@ record ToolBatch(
         Map<String, AgentTool<?>> declaredTools,
         Map<String, AgentTool<?>> callableTools,
         CancellationToken cancel,
-        SignalBus bus,
         RunContext runContext,
+        Consumer<Throwable> errorHandler,
         Consumer<AgentEvent> emit,
         Executor executor,
         Map<String, Approval.Decision> resumedDecisions) {
@@ -260,9 +260,12 @@ record ToolBatch(
                 endEmitted[idx] = true;
             }
         }
-        for (int done = 0; done < submitted; done++) {
+        boolean interrupted = false;
+        int remaining = submitted;
+        while (remaining > 0) {
             try {
                 IndexedEntry finished = completion.take().get();
+                remaining--;
                 Entry e = finished.entry();
                 ordered[finished.index()] = e;
                 if (!e.result().isSuspended()) {
@@ -271,15 +274,16 @@ record ToolBatch(
                     endEmitted[finished.index()] = true;
                 }
             } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
+                interrupted = true;
                 cancel.cancel();
-                break;
             } catch (Exception ex) {
+                remaining--;
                 Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                 if (cause instanceof VirtualMachineError vme) throw vme;
                 if (cause instanceof JiException ji && isTerminal(ji)) cancel.cancel();
             }
         }
+        if (interrupted) Thread.currentThread().interrupt();
         Settlement settlement = new Settlement(!calls.isEmpty());
         for (int k = 0; k < calls.size(); k++) {
             if (ordered[k] == null) {
@@ -341,8 +345,8 @@ record ToolBatch(
             }
             Map<String, Object> validated =
                     tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(requestArguments));
-            ToolCall initial =
-                    new ToolCall(sessionId, turn, parentId, call, tool, validated, cancel, runContext, resumed);
+            CallMeta meta = new CallMeta(sessionId, turn, cancel, runContext, errorHandler);
+            ToolCall initial = new ToolCall(meta, parentId, call, tool, validated, resumed);
             ToolResult res = Chain.execute(
                     interceptors,
                     AgentInterceptor::interceptTool,
@@ -377,7 +381,7 @@ record ToolBatch(
             cancel.throwIfCancelled();
             Map<String, Object> args = tc.arguments() == validatedInitialArgs
                     ? validatedInitialArgs
-                    : tool.parameters().validateToolArguments(tool.name(), tc.arguments());
+                    : tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(tc.arguments()));
             AtomicInteger nestedSeq = new AtomicInteger();
             AgentTool.ToolCaller nestedCaller = (nestedName, nestedArgs) -> {
                 if (depth >= MAX_NESTING_DEPTH) {
@@ -411,7 +415,6 @@ record ToolBatch(
                     parentId,
                     call.name(),
                     cancel,
-                    bus,
                     runContext,
                     u -> {
                         if (progressOpen.get()) sink.accept(new AgentEvent.ToolExecutionProgress(call, u, parentId));
@@ -452,12 +455,13 @@ record ToolBatch(
     private static boolean isTerminal(JiException error) {
         return error.is(JiException.Code.ABORTED)
                 || error.is(JiException.Code.TIMEOUT)
-                || error.is(JiException.Code.GUARDRAIL);
+                || error.is(JiException.Code.GUARDRAIL)
+                || error.is(JiException.Code.INVALID_CONFIG);
     }
 
     private static String terminalReason(JiException error) {
         if (error.is(JiException.Code.TIMEOUT)) return "Operation timed out";
-        if (error.is(JiException.Code.GUARDRAIL)) return messageOf(error);
+        if (error.is(JiException.Code.GUARDRAIL) || error.is(JiException.Code.INVALID_CONFIG)) return messageOf(error);
         return "Operation aborted";
     }
 

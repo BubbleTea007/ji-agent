@@ -26,6 +26,9 @@ class ApprovalDurableTest {
 
         assertThat(result.isSuspended()).isTrue();
         assertThat(result.isError()).isFalse();
-        assertThat(result.suspendMetadata()).containsEntry("toolCallId", "c1");
+        assertThat(result.effect())
+                .isInstanceOfSatisfying(
+                        ToolResult.Effect.Suspend.class,
+                        s -> assertThat(s.metadata()).containsEntry("toolCallId", "c1"));
     }
 }

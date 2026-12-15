@@ -4,6 +4,7 @@ import java.util.Objects;
 
 /** Actionable configuration failure surfaced through {@link JiFailureAnalyzer}. */
 public final class JiConfigurationException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
 
     private final String description;
     private final String action;
@@ -17,9 +18,7 @@ public final class JiConfigurationException extends RuntimeException {
     public static JiConfigurationException missingDependency(String feature, String artifact, String hint) {
         String desc = "Configured " + Objects.requireNonNull(feature, "feature") + " requires "
                 + Objects.requireNonNull(artifact, "artifact") + ".";
-        String act = Objects.requireNonNull(hint, "hint")
-                + " Add the dependency, remove the property, or provide the corresponding custom bean.";
-        return new JiConfigurationException(desc, act);
+        return new JiConfigurationException(desc, Objects.requireNonNull(hint, "hint"));
     }
 
     public String description() {

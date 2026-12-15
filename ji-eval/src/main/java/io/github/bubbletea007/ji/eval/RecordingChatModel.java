@@ -116,15 +116,16 @@ public final class RecordingChatModel implements ChatModel {
         if (cancellation != null) cancellation.throwIfCancelled();
 
         String key = fingerprint(request);
-        int occurrence = engine.nextOccurrence(key);
 
         if (engine.isReplay()) {
+            int occurrence = engine.nextOccurrence(key);
             Message.Assistant replayed = engine.resolveReplay(null, key, occurrence);
             MockChatModel.emitReply(replayed, onEvent);
             return replayed;
         }
 
         Message.Assistant reply = delegate.chat(request, cancellation, onEvent);
+        int occurrence = engine.nextOccurrence(key);
         ModelInfo m = request.model() != null ? request.model() : info;
         engine.record(new CassetteEntry(key, occurrence, m.provider(), m.id(), reply));
         return reply;

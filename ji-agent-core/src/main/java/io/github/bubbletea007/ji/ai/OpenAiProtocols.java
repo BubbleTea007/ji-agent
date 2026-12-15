@@ -221,13 +221,13 @@ final class OpenAiProtocols {
     }
 
     private static Map<String, Object> toolFunction(ToolDefinition td, boolean responses) {
-        boolean strict = responses && td.strict() && td.parameters().strictCompatible();
+        boolean strict = td.strict() && td.parameters().strictCompatible();
         return obj(
                 "type", responses ? "function" : null,
                 "name", td.name(),
                 "description", td.description(),
                 "parameters", td.parameters().toMap(),
-                "strict", responses ? strict : null);
+                "strict", strict ? Boolean.TRUE : (responses ? Boolean.FALSE : null));
     }
 
     private static List<Map<String, Object>> mapChatMessages(Prompt ctx) {

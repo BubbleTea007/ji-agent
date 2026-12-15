@@ -17,6 +17,7 @@ final class AssistantStream {
     private String model;
     private Usage usage = Usage.ZERO;
     private String stopStatus;
+    private boolean sawTerminalSignal;
     private String error;
     private boolean hasToolCall;
     private int nextSyntheticToolIndex;
@@ -39,7 +40,14 @@ final class AssistantStream {
     }
 
     void stopStatus(String status) {
-        if (status != null && !status.isBlank()) this.stopStatus = status;
+        if (status != null && !status.isBlank()) {
+            this.stopStatus = status;
+            this.sawTerminalSignal = true;
+        }
+    }
+
+    void markDone() {
+        this.sawTerminalSignal = true;
     }
 
     void error(String message) {
@@ -66,10 +74,11 @@ final class AssistantStream {
         emit.accept(new AssistantEvent.ThinkingDelta(delta));
     }
 
-    /** Sets (replaces) the thinking signature metadata (e.g. OpenAI reasoning field name). */
-    void setThinkingSignature(String signature) {
-        if (activeThinking == null || signature == null) return;
+    /** Sets (replaces) the thinking signature metadata; returns {@code true} if applied to an active thinking block. */
+    boolean setThinkingSignature(String signature) {
+        if (activeThinking == null || signature == null) return false;
         thinkingSig = new StringBuilder(signature);
+        return true;
     }
 
     /** Appends an incremental thinking signature chunk (e.g. Anthropic {@code signature_delta}). */
@@ -118,13 +127,29 @@ final class AssistantStream {
     }
 
     void closeTool(int index, String overrideArguments) {
+        closeTool(index, overrideArguments, false);
+    }
+
+    private void closeTool(int index, String overrideArguments, boolean allowTruncatedArgs) {
         ToolSlot slot = tools.remove(index);
         if (slot == null) return;
         flushPending();
-        Content.ToolCall call = new Content.ToolCall(
-                slot.id,
-                slot.name,
-                JsonCodec.parseArguments(overrideArguments != null ? overrideArguments : slot.args.toString()));
+        String rawArgs = overrideArguments != null ? overrideArguments : slot.args.toString();
+        Map<String, Object> parsed;
+        if (rawArgs == null || rawArgs.isBlank()) {
+            parsed = Map.of();
+        } else {
+            Map<String, Object> maybe = JsonCodec.tryParseObject(rawArgs);
+            if (maybe != null) {
+                parsed = maybe;
+            } else if (allowTruncatedArgs) {
+                parsed = Map.of();
+            } else {
+                throw new JiException(
+                        JiException.Code.INVALID_JSON, "Malformed tool call arguments for '" + slot.name + "'");
+            }
+        }
+        Content.ToolCall call = new Content.ToolCall(slot.id, slot.name, parsed);
         blocks.add(call);
         hasToolCall = true;
         emit.accept(new AssistantEvent.ToolCallEnd(call));
@@ -148,9 +173,18 @@ final class AssistantStream {
     }
 
     Message.Assistant finish(String provider) {
-        new ArrayList<>(tools.keySet()).forEach(i -> closeTool(i, null));
-        flushPending();
+        if (!sawTerminalSignal && error == null) {
+            throw JiException.retryable(
+                    JiException.Code.PROVIDER,
+                    "Upstream SSE stream from " + provider + " ended prematurely without completion signal",
+                    null,
+                    null);
+        }
         StopReason reason = stopReason(stopStatus);
+        boolean allowTruncated = reason == StopReason.LENGTH;
+        new ArrayList<>(tools.keySet()).forEach(i -> closeTool(i, null, allowTruncated));
+        flushPending();
+        reason = stopReason(stopStatus);
         String errMsg = error != null
                 ? error
                 : ((reason == StopReason.ERROR || reason == StopReason.REFUSAL)

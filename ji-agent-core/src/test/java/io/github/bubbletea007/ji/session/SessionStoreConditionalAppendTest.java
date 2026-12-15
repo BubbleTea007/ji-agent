@@ -39,14 +39,14 @@ class SessionStoreConditionalAppendTest {
     }
 
     @Test
-    void childlessNonLastLeafAppendsStructurally() {
+    void linearTailMatchRejectsNonTailLeaf() {
         SessionStore store = SessionStore.inMemory();
         assertThat(store.appendIfLeaf("s", null, List.of(entry("e1", null)))).isTrue();
         assertThat(store.appendIfLeaf("s", "e1", List.of(entry("e2", "e1")))).isTrue();
-        store.append("s", entry("e3", "e1"));
+        store.append("s", entry("e3", "e2"));
 
-        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e4", "e2")))).isTrue();
-        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e5", "e2")))).isFalse();
+        assertThat(store.appendIfLeaf("s", "e2", List.of(entry("e4", "e2")))).isFalse();
+        assertThat(store.appendIfLeaf("s", "e3", List.of(entry("e4", "e3")))).isTrue();
         assertThat(store.load("s")).extracting(SessionEntry::id).containsExactly("e1", "e2", "e3", "e4");
     }
 

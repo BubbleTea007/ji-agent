@@ -679,4 +679,228 @@ class JiMcpTest {
                 McpConnection.Protocol.AUTO);
         assertThat(stdioCfg.toString()).doesNotContain("top-secret").contains("NODE_ENV=production");
     }
+
+    @Test
+    void mcpHardeningValidatesConfigCollisionsAndAutoFallbackNarrowing() {
+        // Blank names / non-positive timeouts rejected
+        assertThatThrownBy(() -> McpConnection.ServerConfig.Http.of(" ", "https://mcp.example.com"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> McpConnection.ServerConfig.Http.of("s", "https://mcp.example.com")
+                        .withTimeout(java.time.Duration.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() ->
+                        McpConnection.ServerConfig.Stdio.of("s", "npx").withTimeout(java.time.Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // URL query credentials redacted in toString()
+        var urlWithSecret = McpConnection.ServerConfig.Http.of("s", "https://mcp.example.com/sse?api_key=leak-123");
+        assertThat(urlWithSecret.toString()).doesNotContain("leak-123");
+
+        // Duplicate unprefixed tool names fail fast
+        McpConnection c1 = fakeSingleTool("s1", "search");
+        McpConnection c2 = fakeSingleTool("s2", "search");
+        assertThatThrownBy(() -> McpPlugin.of(false, c1, c2).discoverTools())
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+        assertThat(McpPlugin.of(true, c1, c2).discoverTools())
+                .extracting(AgentTool::name)
+                .containsExactly("s1__search", "s2__search");
+
+        // Protocol.AUTO skips stateless fallback on 401/403, timeout, or cancellation
+        assertThat(SdkMcpConnection.shouldFallbackToStateless(new RuntimeException("HTTP 401 Unauthorized")))
+                .isFalse();
+        assertThat(SdkMcpConnection.shouldFallbackToStateless(new RuntimeException("HTTP 403 Forbidden")))
+                .isFalse();
+        assertThat(SdkMcpConnection.shouldFallbackToStateless(new JiException(JiException.Code.ABORTED, "cancelled")))
+                .isFalse();
+        assertThat(SdkMcpConnection.shouldFallbackToStateless(new RuntimeException("JSON-RPC -32601 Method not found")))
+                .isTrue();
+    }
+
+    @Test
+    void mcpBuilderMapsNonTextContentDetectsCyclicPaginationAndSupportsIdempotentClose() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/ok", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            String respJson = switch (method) {
+                case "server/discover" ->
+                    JsonCodec.write(Map.of(
+                            "jsonrpc",
+                            "2.0",
+                            "id",
+                            id,
+                            "result",
+                            Map.of(
+                                    "protocolVersions", List.of("2026-07-28"),
+                                    "serverInfo", Map.of("name", "mock-rich", "version", "1.0.0"),
+                                    "capabilities", Map.of("tools", Map.of()))));
+                case "tools/list" ->
+                    JsonCodec.write(Map.of(
+                            "jsonrpc",
+                            "2.0",
+                            "id",
+                            id,
+                            "result",
+                            Map.of(
+                                    "tools",
+                                    List.of(Map.of(
+                                            "name",
+                                            "inspect",
+                                            "description",
+                                            "Returns mixed content",
+                                            "inputSchema",
+                                            Map.of("type", "object", "properties", Map.of()),
+                                            "annotations",
+                                            Map.of("readOnlyHint", true))))));
+                case "tools/call" ->
+                    JsonCodec.write(Map.of(
+                            "jsonrpc",
+                            "2.0",
+                            "id",
+                            id,
+                            "result",
+                            Map.of(
+                                    "content",
+                                    List.of(
+                                            Map.of("type", "text", "text", "summary"),
+                                            Map.of("type", "image", "mimeType", "image/png", "data", "aGVsbG8="),
+                                            Map.of("type", "audio", "mimeType", "audio/mpeg", "data", "AA=="),
+                                            Map.of("type", "resource_link", "uri", "file:///doc.md", "name", "doc.md"),
+                                            Map.of(
+                                                    "type",
+                                                    "resource",
+                                                    "resource",
+                                                    Map.of(
+                                                            "uri",
+                                                            "file:///bin.dat",
+                                                            "mimeType",
+                                                            "application/octet-stream",
+                                                            "blob",
+                                                            "AQID"))),
+                                    "isError",
+                                    false)));
+                default -> JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            };
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.getResponseHeaders().set("MCP-Protocol-Version", "2026-07-28");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (var os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.createContext("/cycle", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            String respJson = switch (method) {
+                case "server/discover" ->
+                    JsonCodec.write(Map.of(
+                            "jsonrpc",
+                            "2.0",
+                            "id",
+                            id,
+                            "result",
+                            Map.of(
+                                    "protocolVersions", List.of("2026-07-28"),
+                                    "serverInfo", Map.of("name", "mock-cycle", "version", "1.0.0"),
+                                    "capabilities", Map.of("tools", Map.of()))));
+                case "tools/list" ->
+                    JsonCodec.write(Map.of(
+                            "jsonrpc",
+                            "2.0",
+                            "id",
+                            id,
+                            "result",
+                            Map.of(
+                                    "tools",
+                                    List.of(Map.of(
+                                            "name",
+                                            "loop",
+                                            "description",
+                                            "Loop tool",
+                                            "inputSchema",
+                                            Map.of("type", "object", "properties", Map.of()))),
+                                    "nextCursor",
+                                    "page-1")));
+                default -> JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            };
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.getResponseHeaders().set("MCP-Protocol-Version", "2026-07-28");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (var os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        try {
+            McpPlugin plugin = McpPlugin.builder()
+                    .server(McpConnection.ServerConfig.Http.of("rich", base + "/ok")
+                            .stateless())
+                    .prefixToolNames(true)
+                    .maxOutputChars(500)
+                    .trustAnnotations(true)
+                    .connect();
+            try (plugin) {
+                List<AgentTool<?>> tools = plugin.discoverTools();
+                assertThat(tools).singleElement().satisfies(t -> {
+                    assertThat(t.name()).isEqualTo("rich__inspect");
+                    assertThat(t.metadata().annotations().readOnly()).isTrue();
+                });
+                @SuppressWarnings("unchecked")
+                AgentTool<Map<String, Object>> inspect = (AgentTool<Map<String, Object>>) tools.getFirst();
+                ToolResult res = inspect.execute(
+                        Map.of(),
+                        AgentTool.Context.builder("c1", "rich__inspect")
+                                .sessionId("s1")
+                                .build());
+                assertThat(res.content()).anyMatch(Content.Image.class::isInstance);
+                assertThat(res.text())
+                        .contains("summary")
+                        .contains("[audio content: audio/mpeg]")
+                        .contains("[unsupported MCP content: ResourceLink]")
+                        .contains("[binary resource: application/octet-stream (4 base64 chars)]");
+            }
+            // Idempotent close must not throw on second invocation.
+            plugin.close();
+
+            try (McpConnection cyclic = McpConnection.connect(
+                    McpConnection.ServerConfig.Http.of("cycle", base + "/cycle").stateless())) {
+                assertThatThrownBy(cyclic::listTools)
+                        .isInstanceOfSatisfying(
+                                JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TOOL))
+                        .hasMessageContaining("cyclic pagination cursor");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static McpConnection fakeSingleTool(String server, String toolName) {
+        return new McpConnection() {
+            @Override
+            public String serverName() {
+                return server;
+            }
+
+            @Override
+            public List<ToolDef> listTools() {
+                return List.of(new ToolDef(toolName, "desc", Schema.emptyObject()));
+            }
+
+            @Override
+            public CallResult callTool(String name, Map<String, Object> arguments, CancellationToken signal) {
+                return CallResult.text("ok");
+            }
+        };
+    }
 }

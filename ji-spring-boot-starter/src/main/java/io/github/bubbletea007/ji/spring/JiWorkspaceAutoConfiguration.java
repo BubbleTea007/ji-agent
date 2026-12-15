@@ -7,9 +7,9 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 
 import io.github.bubbletea007.ji.agent.CommandRunner;
 import io.github.bubbletea007.ji.agent.JsonlSessionStore;
@@ -24,7 +24,7 @@ import io.github.bubbletea007.ji.session.SessionStore;
 public class JiWorkspaceAutoConfiguration {
 
     @Bean
-    @ConditionalOnProperty(prefix = "ji.workspace", name = "path")
+    @Conditional(JiAutoConfiguration.OnWorkspacePathCondition.class)
     @ConditionalOnMissingBean
     Workspace jiWorkspace(
             JiProperties properties,
@@ -36,7 +36,7 @@ public class JiWorkspaceAutoConfiguration {
             case READ_ONLY -> Workspace.ToolsMode.READ_ONLY;
             case NONE -> Workspace.ToolsMode.NONE;
         };
-        Path path = Path.of(ws.path());
+        Path path = Path.of(ws.path().trim());
         Workspace workspace = Workspace.of(path)
                 .withTools(mode)
                 .withConfine(ws.confine())
@@ -44,23 +44,24 @@ public class JiWorkspaceAutoConfiguration {
                 .withFsyncSessions(properties.session().fsync());
         SandboxPolicy policy = sandboxPolicy.getIfAvailable();
         if (policy == null) {
-            policy = SandboxPolicy.host(path).withEnvironment(ws.inheritFullBashEnv(), ws.bashEnvAllowlist());
+            policy = SandboxPolicy.host().withEnvironment(ws.inheritFullBashEnv(), ws.bashEnvAllowlist());
         }
         workspace = workspace.withSandboxPolicy(policy);
         CommandRunner runner = commandRunner.getIfAvailable();
         if (runner != null) workspace = workspace.withCommandRunner(runner);
         String sessDir = properties.session().dir();
         if (sessDir != null && !sessDir.isBlank()) {
-            workspace = workspace.withSessionsDirectory(Path.of(sessDir));
+            workspace = workspace.withSessionsDirectory(Path.of(sessDir.trim()));
         }
         return workspace;
     }
 
     @Bean
-    @ConditionalOnProperty(prefix = "ji.session", name = "dir")
+    @Conditional(JiAutoConfiguration.OnSessionDirCondition.class)
     @ConditionalOnMissingBean(SessionStore.class)
     SessionStore jiJsonlSessionStore(JiProperties properties, ObjectProvider<Workspace> workspace) {
-        Path targetDir = Path.of(properties.session().dir()).toAbsolutePath().normalize();
+        Path targetDir =
+                Path.of(properties.session().dir().trim()).toAbsolutePath().normalize();
         Workspace ws = workspace.getIfAvailable();
         if (ws != null && ws.sessionsDirectory().equals(targetDir)) return ws.sessionStore();
         return new JsonlSessionStore(targetDir, properties.session().fsync());

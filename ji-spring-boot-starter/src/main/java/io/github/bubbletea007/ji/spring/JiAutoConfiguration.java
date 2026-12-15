@@ -1,10 +1,15 @@
 package io.github.bubbletea007.ji.spring;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
+import org.apache.commons.logging.Log;
+import org.apache.commons.logging.LogFactory;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.BeanFactoryUtils;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -12,6 +17,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.beans.factory.config.BeanPostProcessor;
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.beans.factory.config.RuntimeBeanReference;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
@@ -21,6 +27,7 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -30,16 +37,19 @@ import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguratio
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.thread.Threading;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
+import org.springframework.context.annotation.Scope;
 import org.springframework.core.env.Environment;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
@@ -47,29 +57,34 @@ import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.AgentTools;
-import io.github.bubbletea007.ji.core.Compactor;
+import io.github.bubbletea007.ji.middleware.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
-import io.github.bubbletea007.ji.session.SessionInterceptor;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
+
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 
 /**
  * Core lifecycle-safe Spring Boot 4 auto-configuration for {@code ji-agent}.
  *
  * <p>Consumes the named {@link ChatModel} beans registered by {@link JiModelsAutoConfiguration} and
  * the optional {@code Workspace}/{@code McpPlugin} beans registered by
- * {@link JiWorkspaceAutoConfiguration}/{@link JiMcpAutoConfiguration}, then exposes a thread-safe
- * singleton {@link Agent}, {@link ModelRegistry}, {@link SessionManager}, and the annotated
- * {@code @Tool} registrar. It intentionally does not import optional {@code ji-agent}/{@code ji.mcp}
- * types so core-only services can start without those modules.
+ * {@link JiWorkspaceAutoConfiguration}/{@link JiMcpAutoConfiguration}, then exposes a prototype
+ * {@link Agent.Builder}, a thread-safe singleton {@link Agent}, {@link ModelRegistry},
+ * {@link SessionManager}, optional Micrometer {@link Observation} instrumentation, and the
+ * proxy-safe annotated {@code @Tool} registrar. Intentionally does not import optional
+ * {@code ji-agent}/{@code ji-mcp} types so core-only services can start without those modules.
  */
 @AutoConfiguration(after = TaskExecutionAutoConfiguration.class)
 @EnableConfigurationProperties(JiProperties.class)
 public class JiAutoConfiguration {
 
+    private static final Log LOG = LogFactory.getLog(JiAutoConfiguration.class);
     private static final String DISCOVERED_TOOLS_PREFIX = "ji.discoveredTools#";
+    private static final String SCOPED_PROXY_CLASS = "org.springframework.aop.scope.ScopedProxyFactoryBean";
 
-    record DiscoveredTools(List<AgentTool<?>> tools) {}
+    record DiscoveredTools(String beanName, List<AgentTool<?>> tools) {}
 
     @Bean
     @ConditionalOnProperty(prefix = "ji.agent", name = "scan-tool-beans", havingValue = "true", matchIfMissing = true)
@@ -93,10 +108,44 @@ public class JiAutoConfiguration {
         return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
     }
 
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(ObservationRegistry.class)
+    @ConditionalOnProperty(
+            prefix = "ji.agent.observation",
+            name = "enabled",
+            havingValue = "true",
+            matchIfMissing = true)
+    static class ObservationConfiguration {
+
+        @Bean
+        @ConditionalOnBean(ObservationRegistry.class)
+        @ConditionalOnMissingBean(name = "jiObservationInterceptor")
+        AgentInterceptor jiObservationInterceptor(ObservationRegistry registry) {
+            return AgentInterceptor.aroundRun((call, next) -> Observation.createNotStarted("ji.agent.run", registry)
+                            .contextualName("ji.agent.run")
+                            .observe(() -> next.proceed(call)))
+                    .andThen(AgentInterceptor.aroundModel((call, next) -> {
+                        ModelInfo info = call.model().info();
+                        return Observation.createNotStarted("ji.agent.model", registry)
+                                .contextualName("ji.agent.model " + info.id())
+                                .lowCardinalityKeyValue("gen_ai.system", info.provider())
+                                .lowCardinalityKeyValue("gen_ai.request.model", info.id())
+                                .observe(() -> next.proceed(call));
+                    }))
+                    .andThen(AgentInterceptor.aroundTool((call, next) -> Observation.createNotStarted(
+                                    "ji.agent.tool", registry)
+                            .contextualName("ji.agent.tool " + call.toolCall().name())
+                            .lowCardinalityKeyValue(
+                                    "ji.tool.name", call.toolCall().name())
+                            .observe(() -> next.proceed(call))));
+        }
+    }
+
     @Bean
+    @Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
     @ConditionalOnBean(ChatModel.class)
     @ConditionalOnMissingBean
-    Agent jiAgent(
+    Agent.Builder jiAgentBuilder(
             JiProperties properties,
             ObjectProvider<ChatModel> primaryModel,
             Map<String, ChatModel> models,
@@ -118,6 +167,10 @@ public class JiAutoConfiguration {
         if (cfg.maxTokens() != null) options.maxTokens(cfg.maxTokens());
         if (cfg.temperature() != null) options.temperature(cfg.temperature());
 
+        List<AgentTool<?>> resolvedTools = collectToolsCheckingDuplicates(
+                tools.orderedStream().toList(),
+                cfg.scanToolBeans() ? discoveredTools.orderedStream().toList() : List.of());
+
         Agent.Builder builder = Agent.builder(model)
                 .systemPrompt(cfg.systemPrompt())
                 .options(options.build())
@@ -126,18 +179,48 @@ public class JiAutoConfiguration {
                 .maxHandoffs(cfg.maxHandoffs())
                 .runTimeout(cfg.runTimeout())
                 .maxTotalTokens(cfg.maxTotalTokens())
-                .tools(tools.orderedStream().toList())
+                .onError(err -> LOG.warn("ji-agent observer error", err))
+                .tools(resolvedTools)
                 .interceptors(interceptors.orderedStream().toList())
                 .plugins(plugins.orderedStream().toList());
         Executor executor =
                 resolveExecutor(cfg.executorMode(), applicationTaskExecutor, allExecutors, beanFactory, environment);
         if (executor != null) builder.executor(executor);
         eventListeners.orderedStream().forEach(builder::onEvent);
-        if (cfg.scanToolBeans()) {
-            discoveredTools.orderedStream().forEach(d -> builder.tools(d.tools()));
-        }
         customizers.orderedStream().forEach(c -> c.customize(builder));
+        return builder;
+    }
+
+    @Bean
+    @ConditionalOnBean(Agent.Builder.class)
+    @ConditionalOnMissingBean
+    Agent jiAgent(Agent.Builder builder) {
         return builder.build();
+    }
+
+    private static List<AgentTool<?>> collectToolsCheckingDuplicates(
+            List<AgentTool<?>> explicitTools, List<DiscoveredTools> discovered) {
+        List<AgentTool<?>> all = new ArrayList<>(explicitTools.size());
+        Set<String> seen = new LinkedHashSet<>();
+        for (AgentTool<?> tool : explicitTools) {
+            if (!seen.add(tool.name())) {
+                throw new JiConfigurationException(
+                        "Duplicate AgentTool bean name '" + tool.name() + "'.",
+                        "Rename one of the conflicting AgentTool beans.");
+            }
+            all.add(tool);
+        }
+        for (DiscoveredTools group : discovered) {
+            for (AgentTool<?> tool : group.tools()) {
+                if (!seen.add(tool.name())) {
+                    throw new JiConfigurationException(
+                            "Duplicate @Tool name '" + tool.name() + "' discovered on bean '" + group.beanName() + "'.",
+                            "Set an explicit unique @Tool(name = \"...\") or disable ji.agent.scan-tool-beans.");
+                }
+                all.add(tool);
+            }
+        }
+        return all;
     }
 
     @Bean
@@ -155,16 +238,17 @@ public class JiAutoConfiguration {
             SessionStore store,
             ModelRegistry modelRegistry,
             JiProperties properties,
-            ObjectProvider<SessionInterceptor> interceptors,
             ObjectProvider<SessionEvent.Listener> listeners,
             ObjectProvider<SessionManagerBuilderCustomizer> customizers) {
         SessionManager.Builder builder = SessionManager.builder(agent, store)
                 .modelRegistry(modelRegistry)
-                .interceptors(interceptors.orderedStream().toList())
                 .listeners(listeners.orderedStream().toList());
+        if (properties.session().maxActiveSessions() > 0) {
+            builder.maxActiveSessions(properties.session().maxActiveSessions());
+        }
         String cwd = properties.session().cwd();
         if (cwd == null || cwd.isBlank()) cwd = properties.workspace().path();
-        if (cwd != null && !cwd.isBlank()) builder.cwd(cwd);
+        if (cwd != null && !cwd.isBlank()) builder.cwd(cwd.trim());
         customizers.orderedStream().forEach(c -> c.customize(builder));
         return builder.build();
     }
@@ -179,8 +263,8 @@ public class JiAutoConfiguration {
             FailFast() {
                 throw JiConfigurationException.missingDependency(
                         "ji.mcp.servers.*",
-                        "both io.modelcontextprotocol.sdk:mcp and io.github.bubbletea007:ji-agent",
-                        "Add the optional MCP client SDK and ji-agent to the classpath.");
+                        "io.github.bubbletea007:ji-mcp (which brings io.modelcontextprotocol.sdk:mcp)",
+                        "Add io.github.bubbletea007:ji-mcp to the classpath, remove ji.mcp.servers.*, or provide a custom McpPlugin bean.");
             }
         }
 
@@ -208,12 +292,30 @@ public class JiAutoConfiguration {
             if (workspacePath) feature.append("ji.workspace.path");
             if (workspacePath && sessionDir) feature.append(" and ");
             if (sessionDir) feature.append("ji.session.dir");
-            String hint = "Add io.github.bubbletea007:ji-agent to the classpath.";
+            String hint = "Add io.github.bubbletea007:ji-agent to the classpath, or remove " + feature + ".";
             if (sessionDir) {
                 hint += " If you use a custom SessionStore, remove ji.session.dir instead.";
             }
             throw JiConfigurationException.missingDependency(
                     feature.toString(), "the optional ji-agent module (io.github.bubbletea007:ji-agent)", hint);
+        }
+    }
+
+    static final class OnWorkspacePathCondition extends SpringBootCondition {
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            return isConfigured(context.getEnvironment(), "ji.workspace.path")
+                    ? ConditionOutcome.match("Configured non-blank ji.workspace.path")
+                    : ConditionOutcome.noMatch("ji.workspace.path is absent or blank");
+        }
+    }
+
+    static final class OnSessionDirCondition extends SpringBootCondition {
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            return isConfigured(context.getEnvironment(), "ji.session.dir")
+                    ? ConditionOutcome.match("Configured non-blank ji.session.dir")
+                    : ConditionOutcome.noMatch("ji.session.dir is absent or blank");
         }
     }
 
@@ -236,8 +338,8 @@ public class JiAutoConfiguration {
     static final class OnMcpServersCondition extends SpringBootCondition {
         @Override
         public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            Map<String, JiProperties.McpServerProps> servers = Binder.get(context.getEnvironment())
-                    .bind("ji.mcp.servers", Bindable.mapOf(String.class, JiProperties.McpServerProps.class))
+            Map<String, Object> servers = Binder.get(context.getEnvironment())
+                    .bind("ji.mcp.servers", Bindable.mapOf(String.class, Object.class))
                     .orElse(Map.of());
             return servers.isEmpty()
                     ? ConditionOutcome.noMatch("No ji.mcp.servers.* entries configured")
@@ -247,27 +349,32 @@ public class JiAutoConfiguration {
 
     /**
      * Registers lightweight {@link DiscoveredTools} factory bean definitions for eager singleton
-     * beans declaring {@code @Tool} methods, preserving full AOP proxy semantics, respecting
-     * {@code @Lazy}, and avoiding manual {@code getBean()} calls inside {@code jiAgent}.
+     * beans declaring {@code @Tool} methods, preserving full AOP proxy semantics (both JDK dynamic
+     * proxies and CGLIB proxies), skipping {@code @Lazy} and scoped proxies (e.g. {@code @RequestScope}),
+     * and avoiding manual {@code getBean()} calls inside {@code jiAgentBuilder}.
      */
     static final class AnnotatedToolRegistrar implements BeanDefinitionRegistryPostProcessor {
         @Override
         public void postProcessBeanDefinitionRegistry(BeanDefinitionRegistry registry) {
             if (!(registry instanceof ConfigurableListableBeanFactory beanFactory)) return;
             for (String beanName : registry.getBeanDefinitionNames()) {
-                if (beanName.startsWith(DISCOVERED_TOOLS_PREFIX) || !beanFactory.containsBeanDefinition(beanName)) {
+                if (beanName.startsWith(DISCOVERED_TOOLS_PREFIX)
+                        || beanName.startsWith("scopedTarget.")
+                        || !beanFactory.containsBeanDefinition(beanName)) {
                     continue;
                 }
                 BeanDefinition bd = beanFactory.getBeanDefinition(beanName);
                 if (bd.isAbstract()
                         || !bd.isSingleton()
                         || bd.isLazyInit()
-                        || bd.getRole() == BeanDefinition.ROLE_INFRASTRUCTURE) {
+                        || bd.getRole() == BeanDefinition.ROLE_INFRASTRUCTURE
+                        || SCOPED_PROXY_CLASS.equals(bd.getBeanClassName())) {
                     continue;
                 }
                 Class<?> beanType = beanFactory.getType(beanName, false);
                 if (beanType == null
                         || Agent.class.isAssignableFrom(beanType)
+                        || Agent.Builder.class.isAssignableFrom(beanType)
                         || AgentTool.class.isAssignableFrom(beanType)
                         || AgentPlugin.class.isAssignableFrom(beanType)
                         || AgentInterceptor.class.isAssignableFrom(beanType)
@@ -281,7 +388,8 @@ public class JiAutoConfiguration {
                 toolDef.setBeanClass(JiAutoConfiguration.class);
                 toolDef.setFactoryMethodName("discoverTools");
                 toolDef.setTargetType(DiscoveredTools.class);
-                toolDef.getConstructorArgumentValues().addIndexedArgumentValue(0, new RuntimeBeanReference(beanName));
+                toolDef.getConstructorArgumentValues().addIndexedArgumentValue(0, beanName);
+                toolDef.getConstructorArgumentValues().addIndexedArgumentValue(1, new RuntimeBeanReference(beanName));
                 toolDef.setRole(BeanDefinition.ROLE_INFRASTRUCTURE);
                 registry.registerBeanDefinition(DISCOVERED_TOOLS_PREFIX + beanName, toolDef);
             }
@@ -291,8 +399,8 @@ public class JiAutoConfiguration {
         public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) {}
     }
 
-    static DiscoveredTools discoverTools(Object bean) {
-        return new DiscoveredTools(AgentTools.discover(bean));
+    static DiscoveredTools discoverTools(String beanName, Object bean) {
+        return new DiscoveredTools(beanName, AgentTools.discover(bean, AopUtils.getTargetClass(bean)));
     }
 
     static ChatModel resolvePrimaryModel(
@@ -332,10 +440,10 @@ public class JiAutoConfiguration {
     }
 
     /**
-     * Resolves the executor for {@code ji.agent.executor-mode}. {@code AUTO} only uses Boot's
-     * {@code applicationTaskExecutor} when virtual threads are enabled; it never falls back to an
-     * arbitrary user Executor (which may be a bounded platform pool). {@code SPRING} explicitly
-     * accepts the Boot bean, then the unique/primary Executor, and otherwise fails with candidates.
+     * Resolves the executor for {@code ji.agent.executor-mode}. {@code AUTO} uses Boot's
+     * {@code applicationTaskExecutor} only when {@link Threading#VIRTUAL} is active; {@code SPRING}
+     * honours a unique/{@code @Primary} {@link Executor} first, then falls back to
+     * {@code applicationTaskExecutor}, and otherwise fails with candidate names.
      */
     static Executor resolveExecutor(
             JiProperties.ExecutorMode configured,
@@ -347,12 +455,11 @@ public class JiAutoConfiguration {
         if (mode == JiProperties.ExecutorMode.VIRTUAL) return null;
         Executor bootExecutor = applicationTaskExecutor.getIfUnique();
         if (mode == JiProperties.ExecutorMode.AUTO) {
-            boolean virtualThreads = environment.getProperty("spring.threads.virtual.enabled", Boolean.class, false);
-            return virtualThreads ? bootExecutor : null;
+            return Threading.VIRTUAL.isActive(environment) ? bootExecutor : null;
         }
-        if (bootExecutor != null) return bootExecutor;
         Executor unique = allExecutors.getIfUnique();
         if (unique != null) return unique;
+        if (bootExecutor != null) return bootExecutor;
         String[] candidates =
                 BeanFactoryUtils.beanNamesForTypeIncludingAncestors(beanFactory, Executor.class, true, false);
         String detail = candidates.length == 0

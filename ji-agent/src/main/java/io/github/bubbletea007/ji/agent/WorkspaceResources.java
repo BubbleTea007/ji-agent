@@ -2,7 +2,6 @@ package io.github.bubbletea007.ji.agent;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -13,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Stream;
 
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 
@@ -86,7 +86,8 @@ public final class WorkspaceResources implements AgentPlugin {
 
     @Override
     public void configure(Agent.Builder builder) {
-        builder.appendSystemPrompt(renderSystemPromptSection());
+        String section = renderSystemPromptSection();
+        if (!section.isEmpty()) builder.appendSystemPrompt(section);
     }
 
     private static List<ContextFile> discoverContextFiles(Path workspace) {
@@ -94,12 +95,12 @@ public final class WorkspaceResources implements AgentPlugin {
         List<ContextFile> out = new ArrayList<>();
         for (String candidate : List.of("AGENTS.md", "CLAUDE.md")) {
             Path file = workspace.resolve(candidate);
-            if (WorkspaceFs.isConfinedRegularFile(root, file, true)) {
+            Path target = WorkspaceFs.resolveConfinedRegularFile(root, file, true);
+            if (target != null) {
                 try {
-                    if (Files.size(file) > MAX_RESOURCE_BYTES) continue;
-                    String text = Files.readString(file, StandardCharsets.UTF_8);
-                    if (!text.isBlank()) out.add(new ContextFile(file, text));
-                } catch (IOException ignored) {
+                    String text = WorkspaceFs.readUtf8NoFollowBounded(target, MAX_RESOURCE_BYTES);
+                    if (text != null && !text.isBlank()) out.add(new ContextFile(file, text));
+                } catch (IOException | JiException ignored) {
                 }
             }
         }
@@ -114,12 +115,14 @@ public final class WorkspaceResources implements AgentPlugin {
             Path realDir = WorkspaceFs.realOrNormalized(dir);
             if (!realDir.startsWith(realRoot)) continue;
             try (Stream<Path> walk = Files.walk(dir, 3)) {
-                List<Path> skillFiles = walk.filter(p -> WorkspaceFs.isConfinedRegularFile(realRoot, p, true))
-                        .filter(p -> p.getFileName().toString().equals("SKILL.md"))
+                List<Path> skillFiles = walk.filter(
+                                p -> p.getFileName().toString().equals("SKILL.md"))
                         .sorted(Comparator.comparing(Path::toString))
                         .toList();
                 for (Path file : skillFiles) {
-                    Skill skill = parseSkill(file);
+                    Path target = WorkspaceFs.resolveConfinedRegularFile(realRoot, file, true);
+                    if (target == null) continue;
+                    Skill skill = parseSkill(file, target);
                     if (skill != null) byName.putIfAbsent(skill.name(), skill);
                 }
             } catch (IOException | UncheckedIOException ignored) {
@@ -128,17 +131,18 @@ public final class WorkspaceResources implements AgentPlugin {
         return List.copyOf(byName.values());
     }
 
-    private static Skill parseSkill(Path file) {
+    private static Skill parseSkill(Path logicalFile, Path verifiedTarget) {
         try {
-            if (Files.size(file) > MAX_RESOURCE_BYTES) return null;
-            String raw = Files.readString(file, StandardCharsets.UTF_8);
+            String raw = WorkspaceFs.readUtf8NoFollowBounded(verifiedTarget, MAX_RESOURCE_BYTES);
+            if (raw == null) return null;
             Map<String, String> fm = parseFrontmatter(raw);
-            String fallbackName =
-                    file.getParent() != null ? file.getParent().getFileName().toString() : "skill";
+            String fallbackName = logicalFile.getParent() != null
+                    ? logicalFile.getParent().getFileName().toString()
+                    : "skill";
             String name = fm.getOrDefault("name", fallbackName);
             String desc = fm.getOrDefault("description", "");
-            return new Skill(name, desc, file);
-        } catch (IOException e) {
+            return new Skill(name, desc, logicalFile);
+        } catch (IOException | JiException e) {
             return null;
         }
     }

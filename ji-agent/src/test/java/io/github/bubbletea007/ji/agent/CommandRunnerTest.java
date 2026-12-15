@@ -27,8 +27,8 @@ class CommandRunnerTest {
     @Test
     void customRunnerReceivesCommandPolicyAndProgress() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ok", false));
-        StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host(workspace));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(0, "ok", false));
+        StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host());
 
         StringBuilder progress = new StringBuilder();
         ToolResult result = writer.bash("echo hi", Optional.of(5), context(progress::append));
@@ -38,16 +38,15 @@ class CommandRunnerTest {
         assertThat(progress).hasToString("streamed");
         assertThat(runner.lastCommand.commandLine()).isEqualTo("echo hi");
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(5));
-        assertThat(runner.lastPolicy.workingDirectory())
+        assertThat(runner.lastCommand.workingDirectory())
                 .isEqualTo(workspace.toAbsolutePath().normalize());
     }
 
     @Test
     void policyRequiringNetworkIsolationFailsClosedWhenRunnerCannotEnforceIt() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ran", false));
-        assertThatThrownBy(() ->
-                        writer(runner, SandboxPolicy.host(workspace).withNetwork(SandboxPolicy.NetworkAccess.DENY)))
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(0, "ran", false));
+        assertThatThrownBy(() -> writer(runner, SandboxPolicy.host().withNetwork(SandboxPolicy.NetworkAccess.DENY)))
                 .isInstanceOf(JiException.class)
                 .hasMessageContaining("cannot enforce network");
         assertThat(runner.lastCommand).isNull();
@@ -56,8 +55,8 @@ class CommandRunnerTest {
     @Test
     void capableRunnerAcceptsFilesystemAndNetworkIsolation() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(true, true, true, true), new CommandRunner.Result(0, "isolated", false));
-        SandboxPolicy policy = SandboxPolicy.host(workspace)
+                new CommandRunner.Capabilities(true, true), new CommandRunner.Result(0, "isolated", false));
+        SandboxPolicy policy = SandboxPolicy.host()
                 .withNetwork(SandboxPolicy.NetworkAccess.DENY)
                 .withWritableRoots(List.of(workspace))
                 .withReadOnlyRoots(List.of(Path.of("/usr")));
@@ -74,9 +73,8 @@ class CommandRunnerTest {
     @Test
     void timeoutFromRunnerMapsToToolError() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false),
-                new CommandRunner.Result(-1, "partial", true));
-        StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host(workspace));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(-1, "partial", true));
+        StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host());
 
         ToolResult result = writer.bash("sleep 10", Optional.of(1), context(null));
 
@@ -87,9 +85,9 @@ class CommandRunnerTest {
     @Test
     void bashTimeoutIsCappedByTheSandboxPolicy() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ok", false));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(0, "ok", false));
         StandardTools.WriteToolset writer =
-                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofSeconds(10)));
+                writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofSeconds(10)));
 
         writer.bash("echo hi", Optional.of(300), context(null));
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(10));
@@ -104,9 +102,9 @@ class CommandRunnerTest {
     @Test
     void bashTimeoutDefaultsToPolicyAboveLegacySixtySeconds() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false), new CommandRunner.Result(0, "ok", false));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(0, "ok", false));
         StandardTools.WriteToolset writer =
-                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofSeconds(120)));
+                writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofSeconds(120)));
 
         writer.bash("echo hi", Optional.empty(), context(null));
 
@@ -116,10 +114,9 @@ class CommandRunnerTest {
     @Test
     void bashTimeoutSupportsSubSecondPolicyAndFormatsMilliseconds() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false),
-                new CommandRunner.Result(-1, "partial", true));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(-1, "partial", true));
         StandardTools.WriteToolset writer =
-                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofMillis(500)));
+                writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofMillis(500)));
 
         ToolResult result = writer.bash("sleep 1", Optional.empty(), context(null));
 
@@ -130,10 +127,9 @@ class CommandRunnerTest {
     @Test
     void bashTimeoutFormatsFractionalSeconds() {
         RecordingRunner runner = new RecordingRunner(
-                new CommandRunner.Capabilities(false, false, false, false),
-                new CommandRunner.Result(-1, "partial", true));
+                new CommandRunner.Capabilities(false, false), new CommandRunner.Result(-1, "partial", true));
         StandardTools.WriteToolset writer =
-                writer(runner, SandboxPolicy.host(workspace).withMaxDuration(Duration.ofMillis(1500)));
+                writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofMillis(1500)));
 
         ToolResult result = writer.bash("sleep 2", Optional.empty(), context(null));
 
@@ -141,20 +137,42 @@ class CommandRunnerTest {
     }
 
     @Test
-    void hostRunnerUsesCommandWorkingDirectory() throws Exception {
+    void hostRunnerUsesCommandWorkingDirectoryValidatesPolicyAndDetachesStdin() throws Exception {
         Path commandDir = Files.createDirectory(workspace.resolve("command-dir"));
-        Path policyDir = Files.createDirectory(workspace.resolve("policy-dir"));
-        String command = System.getProperty("os.name", "").toLowerCase().contains("win") ? "cd" : "pwd";
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        String command = isWindows ? "cd" : "pwd";
 
         CommandRunner.Result result = CommandRunner.host()
                 .run(
                         new CommandRunner.Command(command, commandDir),
-                        SandboxPolicy.host(policyDir),
+                        SandboxPolicy.host(),
                         CancellationToken.none(),
                         null);
 
         assertThat(result.exitCode()).isZero();
         assertThat(Path.of(result.output().trim()).toRealPath()).isEqualTo(commandDir.toRealPath());
+
+        // Host runner validates SandboxPolicy even when invoked directly
+        assertThatThrownBy(() -> CommandRunner.host()
+                        .run(
+                                new CommandRunner.Command(command, commandDir),
+                                SandboxPolicy.host().withNetwork(SandboxPolicy.NetworkAccess.DENY),
+                                CancellationToken.none(),
+                                null))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+
+        // Detached stdin means commands reading stdin (like `cat`) exit immediately instead of hanging
+        if (!isWindows) {
+            CommandRunner.Result catRes = CommandRunner.host()
+                    .run(
+                            new CommandRunner.Command("cat", commandDir),
+                            SandboxPolicy.host().withMaxDuration(Duration.ofSeconds(3)),
+                            CancellationToken.none(),
+                            null);
+            assertThat(catRes.timedOut()).isFalse();
+            assertThat(catRes.exitCode()).isZero();
+        }
     }
 
     private StandardTools.WriteToolset writer(CommandRunner runner, SandboxPolicy policy) {

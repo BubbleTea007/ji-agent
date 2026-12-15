@@ -25,19 +25,18 @@ public interface CommandRunner {
 
     /**
      * Executes {@code command}. Implementations should throw {@link io.github.bubbletea007.ji.ai.JiException}
-     * with {@code ABORTED} on cancellation and {@code TOOL} on execution failure.
+     * with {@code ABORTED} on cancellation, {@code INVALID_CONFIG} when the policy exceeds capabilities,
+     * and {@code TOOL} on execution failure.
      */
     Result run(Command command, SandboxPolicy policy, CancellationToken cancellation, Consumer<String> progress);
 
-    /**
-     * A single command line and its actual working directory. The command working directory is
-     * authoritative for process execution; {@link SandboxPolicy#workingDirectory()} is the policy
-     * default used when constructing the command.
-     */
+    /** A single command line and its authoritative working directory. */
     record Command(String commandLine, Path workingDirectory) {
         public Command {
             Objects.requireNonNull(commandLine, "commandLine");
-            Objects.requireNonNull(workingDirectory, "workingDirectory");
+            workingDirectory = Objects.requireNonNull(workingDirectory, "workingDirectory")
+                    .toAbsolutePath()
+                    .normalize();
         }
     }
 
@@ -48,13 +47,9 @@ public interface CommandRunner {
         }
     }
 
-    /** Declared isolation dimensions. A {@code false} dimension must never be assumed. */
-    record Capabilities(
-            boolean filesystemIsolation,
-            boolean networkIsolation,
-            boolean environmentIsolation,
-            boolean resourceLimits) {
-        public static final Capabilities HOST = new Capabilities(false, false, false, false);
+    /** Declared OS isolation dimensions enforced by a runner. A {@code false} dimension must never be assumed. */
+    record Capabilities(boolean filesystemIsolation, boolean networkIsolation) {
+        public static final Capabilities HOST = new Capabilities(false, false);
     }
 
     /** The default runner: current-user process execution, no OS isolation. */

@@ -20,7 +20,7 @@ public record Compaction(
         OVERFLOW
     }
 
-    /** Metadata describing why a compaction was triggered, passed to {@code SessionInterceptor} prior to summarization. */
+    /** Metadata describing why a compaction was triggered. */
     public record Request(Reason reason, boolean willRetry, CancellationToken cancellation) {
         public Request {
             reason = reason == null ? Reason.MANUAL : reason;
@@ -40,6 +40,10 @@ public record Compaction(
         details = JsonCodec.deepCopyMap(details);
     }
 
+    public static Message summaryMessage(String summary) {
+        return Message.user("[Conversation summary]\n" + summary);
+    }
+
     /** Applies this compaction to an in-memory message list, preserving the tail from {@code keepFromIndex}. */
     public List<Message> applyTo(List<Message> messages) {
         Objects.requireNonNull(messages, "messages");
@@ -48,7 +52,7 @@ public record Compaction(
                     "keepFromIndex (" + keepFromIndex + ") exceeds message count (" + messages.size() + ")");
         }
         List<Message> out = new ArrayList<>(1 + messages.size() - keepFromIndex);
-        if (!summary.isBlank()) out.add(Message.user("[Conversation summary]\n" + summary));
+        if (!summary.isBlank()) out.add(summaryMessage(summary));
         out.addAll(messages.subList(keepFromIndex, messages.size()));
         return List.copyOf(out);
     }

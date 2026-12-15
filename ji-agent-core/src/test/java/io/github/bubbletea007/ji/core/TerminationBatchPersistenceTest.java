@@ -57,9 +57,7 @@ class TerminationBatchPersistenceTest {
                                     .isInstanceOfSatisfying(
                                             Message.ToolResult.class,
                                             tr -> assertThat(tr.toolCallId()).isEqualTo("c1")));
-            assertThat(entries)
-                    .noneMatch(e -> e instanceof SessionEntry.Custom custom
-                            && custom.customType().startsWith("ji."));
+            assertThat(entries).noneMatch(SessionEntry.Unknown.class::isInstance);
         }
     }
 

@@ -1,9 +1,14 @@
 package io.github.bubbletea007.ji.mcp;
 
+import java.net.http.HttpClient;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -35,23 +40,29 @@ import io.github.bubbletea007.ji.core.AgentTool;
  * protocols without leaking any SDK types across {@link McpConnection}.
  */
 final class SdkMcpConnection {
+    private static final int MAX_TOOL_PAGES = 100;
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final McpJsonMapper JSON = new JacksonMcpJsonMapper(MAPPER);
     private static final String CLIENT_VERSION = resolveVersion();
 
     private SdkMcpConnection() {}
 
-    static McpConnection connect(McpConnection.ServerConfig config) {
+    static McpConnection connect(McpConnection.ServerConfig config, CancellationToken signal) {
         Objects.requireNonNull(config, "config");
+        CancellationToken cancel = signal == null ? CancellationToken.none() : signal;
+        cancel.throwIfCancelled();
         return switch (config.protocol()) {
-            case SESSION -> connectSession(config);
-            case STATELESS -> connectStateless(config);
+            case SESSION -> connectSession(config, cancel);
+            case STATELESS -> connectStateless(config, cancel);
             case AUTO -> {
                 try {
-                    yield connectSession(config);
+                    yield connectSession(config, cancel);
                 } catch (JiException sessionErr) {
+                    if (cancel.isCancelled() || !shouldFallbackToStateless(sessionErr)) {
+                        throw sessionErr;
+                    }
                     try {
-                        yield connectStateless(config);
+                        yield connectStateless(config, cancel);
                     } catch (JiException statelessErr) {
                         sessionErr.addSuppressed(statelessErr);
                         throw sessionErr;
@@ -61,22 +72,60 @@ final class SdkMcpConnection {
         };
     }
 
-    private static McpConnection connectSession(McpConnection.ServerConfig config) {
-        McpSyncClient client = McpClient.sync(buildLegacyTransport(config))
-                .requestTimeout(config.timeout())
-                .clientInfo(new McpSchema.Implementation("ji-agent", CLIENT_VERSION))
-                .build();
+    /**
+     * Narrow fallback heuristic for {@link McpConnection.Protocol#AUTO}: skip redundant stateless
+     * retry on cancellation, auth failures (401/403), timeouts, or connection refusal.
+     */
+    static boolean shouldFallbackToStateless(Throwable error) {
+        if (error instanceof JiException je && je.is(JiException.Code.ABORTED)) return false;
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.net.ConnectException
+                    || cur instanceof java.net.UnknownHostException
+                    || cur instanceof java.net.http.HttpConnectTimeoutException
+                    || cur instanceof java.util.concurrent.TimeoutException) {
+                return false;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("401")
+                        || lower.contains("403")
+                        || lower.contains("unauthorized")
+                        || lower.contains("forbidden")
+                        || lower.contains("connection refused")
+                        || lower.contains("timed out")) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static McpConnection connectSession(McpConnection.ServerConfig config, CancellationToken cancel) {
+        McpSyncClient client = null;
         try {
-            client.initialize();
+            McpSyncClient built = McpClient.sync(buildLegacyTransport(config))
+                    .requestTimeout(config.timeout())
+                    .clientInfo(new McpSchema.Implementation("ji-agent", CLIENT_VERSION))
+                    .build();
+            client = built;
+            runCancellable(cancel, "initialize MCP server '" + config.name() + "'", () -> {
+                built.initialize();
+                return null;
+            });
+        } catch (JiException je) {
+            if (client != null) closeQuietly(client::closeGracefully);
+            throw je;
         } catch (RuntimeException error) {
-            closeQuietly(client::closeGracefully);
+            if (client != null) closeQuietly(client::closeGracefully);
             throw new JiException(
                     JiException.Code.TOOL, "Failed to initialize MCP server '" + config.name() + "'", error);
         }
+        McpSyncClient live = client;
         return new Adapter(
                 config.name(),
                 cursor -> {
-                    McpSchema.ListToolsResult r = cursor == null ? client.listTools() : client.listTools(cursor);
+                    McpSchema.ListToolsResult r = cursor == null ? live.listTools() : live.listTools(cursor);
                     if (r == null) return null;
                     List<McpConnection.ToolDef> defs = r.tools() == null
                             ? List.of()
@@ -96,7 +145,7 @@ final class SdkMcpConnection {
                     return new Page(defs, r.nextCursor());
                 },
                 (toolName, args) -> {
-                    McpSchema.CallToolResult raw = client.callTool(McpSchema.CallToolRequest.builder(toolName)
+                    McpSchema.CallToolResult raw = live.callTool(McpSchema.CallToolRequest.builder(toolName)
                             .arguments(args)
                             .build());
                     if (raw == null) return new McpConnection.CallResult(List.of(), null, false);
@@ -105,27 +154,36 @@ final class SdkMcpConnection {
                             toStructuredMap(raw.structuredContent()),
                             Boolean.TRUE.equals(raw.isError()));
                 },
-                client::closeGracefully);
+                live::closeGracefully);
     }
 
-    private static McpConnection connectStateless(McpConnection.ServerConfig config) {
-        io.modelcontextprotocol.modern.client.transport.McpClientTransport transport = buildModernTransport(config);
-        io.modelcontextprotocol.modern.client.McpSyncClient client =
-                io.modelcontextprotocol.modern.client.McpClient.sync(transport)
-                        .jsonMapper(JSON)
-                        .clientInfo(io.modelcontextprotocol.modern.McpSchema.Implementation.builder(
-                                        "ji-agent", CLIENT_VERSION)
-                                .build())
-                        .roundTimeout(config.timeout())
-                        .callTimeout(config.timeout())
-                        .build();
+    private static McpConnection connectStateless(McpConnection.ServerConfig config, CancellationToken cancel) {
+        io.modelcontextprotocol.modern.client.transport.McpClientTransport transport = null;
+        io.modelcontextprotocol.modern.client.McpSyncClient client;
         try {
-            client.discover();
+            transport = buildModernTransport(config);
+            client = io.modelcontextprotocol.modern.client.McpClient.sync(transport)
+                    .jsonMapper(JSON)
+                    .clientInfo(
+                            io.modelcontextprotocol.modern.McpSchema.Implementation.builder("ji-agent", CLIENT_VERSION)
+                                    .build())
+                    .roundTimeout(config.timeout())
+                    .callTimeout(config.timeout())
+                    .build();
+            io.modelcontextprotocol.modern.client.McpSyncClient built = client;
+            runCancellable(cancel, "discover stateless MCP server '" + config.name() + "'", () -> {
+                built.discover();
+                return null;
+            });
+        } catch (JiException je) {
+            if (transport instanceof AutoCloseable c) closeQuietly(c::close);
+            throw je;
         } catch (RuntimeException error) {
             if (transport instanceof AutoCloseable c) closeQuietly(c::close);
             throw new JiException(
                     JiException.Code.TOOL, "Failed to discover stateless MCP server '" + config.name() + "'", error);
         }
+        io.modelcontextprotocol.modern.client.transport.McpClientTransport liveTransport = transport;
         return new Adapter(
                 config.name(),
                 cursor -> {
@@ -158,7 +216,34 @@ final class SdkMcpConnection {
                             toStructuredMap(raw.structuredContent()),
                             Boolean.TRUE.equals(raw.isError()));
                 },
-                transport instanceof AutoCloseable c ? c::close : () -> {});
+                liveTransport instanceof AutoCloseable c ? c::close : () -> {});
+    }
+
+    private static <T> T runCancellable(CancellationToken signal, String label, Supplier<T> action) {
+        if (signal == null || signal == CancellationToken.none()) {
+            try {
+                return action.get();
+            } catch (JiException e) {
+                throw e;
+            } catch (RuntimeException error) {
+                throw new JiException(JiException.Code.TOOL, "Failed to " + label + ": " + error.getMessage(), error);
+            }
+        }
+        signal.throwIfCancelled();
+        try {
+            return signal.runInterruptibly(action::get);
+        } catch (JiException je) {
+            if (signal.isCancelled() && je.code() == JiException.Code.ABORTED) {
+                Throwable cause = je.getCause() != null ? je.getCause() : je;
+                if (cause instanceof JiException nested && nested.code() == JiException.Code.ABORTED) {
+                    throw nested;
+                }
+                throw new JiException(JiException.Code.ABORTED, "Cancelled while trying to " + label, cause);
+            }
+            throw je;
+        } catch (RuntimeException error) {
+            throw new JiException(JiException.Code.TOOL, "Failed to " + label + ": " + error.getMessage(), error);
+        }
     }
 
     private record Page(List<McpConnection.ToolDef> tools, String nextCursor) {}
@@ -178,6 +263,7 @@ final class SdkMcpConnection {
         private final Function<String, Page> pageFetcher;
         private final ToolCaller caller;
         private final QuietClose closer;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
         Adapter(String serverName, Function<String, Page> pageFetcher, ToolCaller caller, QuietClose closer) {
             this.serverName = serverName;
@@ -193,68 +279,55 @@ final class SdkMcpConnection {
 
         @Override
         public List<ToolDef> listTools() {
-            try {
-                List<ToolDef> defs = new ArrayList<>();
-                String cursor = null;
-                do {
-                    Page page = pageFetcher.apply(cursor);
-                    if (page == null) break;
-                    defs.addAll(page.tools());
-                    cursor = page.nextCursor();
-                } while (cursor != null && !cursor.isBlank());
-                return List.copyOf(defs);
-            } catch (RuntimeException error) {
-                throw new JiException(
-                        JiException.Code.TOOL, "Failed to list tools from MCP server '" + serverName + "'", error);
-            }
+            return listTools(CancellationToken.none());
+        }
+
+        @Override
+        public List<ToolDef> listTools(CancellationToken signal) {
+            CancellationToken cancel = signal == null ? CancellationToken.none() : signal;
+            cancel.throwIfCancelled();
+            List<ToolDef> defs = new ArrayList<>();
+            Set<String> seenCursors = new HashSet<>();
+            String cursor = null;
+            int pages = 0;
+            do {
+                if (++pages > MAX_TOOL_PAGES) {
+                    throw new JiException(
+                            JiException.Code.TOOL,
+                            "MCP server '" + serverName + "' exceeded maximum tool pagination limit (" + MAX_TOOL_PAGES
+                                    + ")");
+                }
+                String currentCursor = cursor;
+                Page page = runCancellable(
+                        cancel,
+                        "list tools from MCP server '" + serverName + "'",
+                        () -> pageFetcher.apply(currentCursor));
+                if (page == null) break;
+                defs.addAll(page.tools());
+                cursor = page.nextCursor();
+                if (cursor != null && !cursor.isBlank() && !seenCursors.add(cursor)) {
+                    throw new JiException(
+                            JiException.Code.TOOL,
+                            "MCP server '" + serverName + "' returned cyclic pagination cursor: " + cursor);
+                }
+            } while (cursor != null && !cursor.isBlank());
+            return List.copyOf(defs);
         }
 
         @Override
         public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal) {
-            if (signal == null || signal == CancellationToken.none()) {
-                return runCall(
-                        serverName, toolName, () -> caller.call(toolName, arguments == null ? Map.of() : arguments));
-            }
-            signal.throwIfCancelled();
-            try {
-                return signal.runInterruptibly(() -> caller.call(toolName, arguments == null ? Map.of() : arguments));
-            } catch (JiException je) {
-                if (signal.isCancelled() && je.code() == JiException.Code.ABORTED) {
-                    Throwable cause = je.getCause() != null ? je.getCause() : je;
-                    if (cause instanceof JiException nested && nested.code() == JiException.Code.ABORTED) {
-                        throw nested;
-                    }
-                    throw new JiException(
-                            JiException.Code.ABORTED,
-                            "MCP tool '" + toolName + "' on server '" + serverName + "' was cancelled",
-                            cause);
-                }
-                throw je;
-            } catch (RuntimeException error) {
-                throw new JiException(
-                        JiException.Code.TOOL,
-                        "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + error.getMessage(),
-                        error);
-            }
+            Map<String, Object> args = arguments == null ? Map.of() : arguments;
+            return runCancellable(
+                    signal,
+                    "invoke MCP tool '" + toolName + "' on server '" + serverName + "'",
+                    () -> caller.call(toolName, args));
         }
 
         @Override
         public void close() {
-            closeQuietly(closer);
-        }
-    }
-
-    private static McpConnection.CallResult runCall(
-            String serverName, String toolName, Supplier<McpConnection.CallResult> action) {
-        try {
-            return action.get();
-        } catch (JiException e) {
-            throw e;
-        } catch (RuntimeException error) {
-            throw new JiException(
-                    JiException.Code.TOOL,
-                    "MCP tool '" + toolName + "' on server '" + serverName + "' failed: " + error.getMessage(),
-                    error);
+            if (closed.compareAndSet(false, true)) {
+                closeQuietly(closer);
+            }
         }
     }
 
@@ -262,13 +335,27 @@ final class SdkMcpConnection {
         if (raw == null || raw.isEmpty()) return List.of();
         List<Content> blocks = new ArrayList<>(raw.size());
         for (McpSchema.Content item : raw) {
-            if (item instanceof McpSchema.TextContent t) blocks.add(new Content.Text(t.text()));
-            else if (item instanceof McpSchema.ImageContent img)
+            if (item == null) continue;
+            if (item instanceof McpSchema.TextContent t) {
+                blocks.add(new Content.Text(t.text()));
+            } else if (item instanceof McpSchema.ImageContent img) {
                 blocks.add(new Content.Image(img.data(), img.mimeType()));
-            else if (item instanceof McpSchema.EmbeddedResource er
-                    && er.resource() instanceof McpSchema.TextResourceContents trc)
-                blocks.add(new Content.Text(trc.text()));
-            else if (item != null) blocks.add(new Content.Text(item.toString()));
+            } else if (item instanceof McpSchema.EmbeddedResource er) {
+                if (er.resource() instanceof McpSchema.TextResourceContents trc) {
+                    blocks.add(new Content.Text(trc.text()));
+                } else if (er.resource() instanceof McpSchema.BlobResourceContents brc) {
+                    String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
+                    int len = brc.blob() != null ? brc.blob().length() : 0;
+                    blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                } else {
+                    blocks.add(Content.text("[embedded resource]"));
+                }
+            } else if (item instanceof McpSchema.AudioContent audio) {
+                blocks.add(Content.text("[audio content: " + audio.mimeType() + "]"));
+            } else {
+                blocks.add(Content.text(
+                        "[unsupported MCP content: " + item.getClass().getSimpleName() + "]"));
+            }
         }
         return blocks;
     }
@@ -277,14 +364,27 @@ final class SdkMcpConnection {
         if (raw == null || raw.isEmpty()) return List.of();
         List<Content> blocks = new ArrayList<>(raw.size());
         for (io.modelcontextprotocol.modern.McpSchema.Content item : raw) {
-            if (item instanceof io.modelcontextprotocol.modern.McpSchema.TextContent t)
+            if (item == null) continue;
+            if (item instanceof io.modelcontextprotocol.modern.McpSchema.TextContent t) {
                 blocks.add(new Content.Text(t.text()));
-            else if (item instanceof io.modelcontextprotocol.modern.McpSchema.ImageContent img)
+            } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.ImageContent img) {
                 blocks.add(new Content.Image(img.data(), img.mimeType()));
-            else if (item instanceof io.modelcontextprotocol.modern.McpSchema.EmbeddedResource er
-                    && er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.TextResourceContents trc)
-                blocks.add(new Content.Text(trc.text()));
-            else if (item != null) blocks.add(new Content.Text(item.toString()));
+            } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.EmbeddedResource er) {
+                if (er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.TextResourceContents trc) {
+                    blocks.add(new Content.Text(trc.text()));
+                } else if (er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.BlobResourceContents brc) {
+                    String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
+                    int len = brc.blob() != null ? brc.blob().length() : 0;
+                    blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                } else {
+                    blocks.add(Content.text("[embedded resource]"));
+                }
+            } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.AudioContent audio) {
+                blocks.add(Content.text("[audio content: " + audio.mimeType() + "]"));
+            } else {
+                blocks.add(Content.text(
+                        "[unsupported MCP content: " + item.getClass().getSimpleName() + "]"));
+            }
         }
         return blocks;
     }
@@ -322,6 +422,9 @@ final class SdkMcpConnection {
                 var reqBuilder = java.net.http.HttpRequest.newBuilder();
                 http.headers().forEach(reqBuilder::header);
                 var tb = HttpClientStreamableHttpTransport.builder(http.url())
+                        .clientBuilder(HttpClient.newBuilder()
+                                .connectTimeout(http.timeout())
+                                .followRedirects(HttpClient.Redirect.NEVER))
                         .jsonMapper(JSON)
                         .requestBuilder(reqBuilder);
                 if (http.headerSupplier() != null) {

@@ -26,6 +26,8 @@ import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ToolDefinition;
 import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.middleware.Interceptors;
+import io.github.bubbletea007.ji.middleware.ToolSearch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

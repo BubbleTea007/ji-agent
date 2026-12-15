@@ -166,9 +166,27 @@ class ProvidersTest {
                 null,
                 "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read_b\",\"arguments\":\"{\\\"k\\\":\\\"2\\\"}\"}}]}}]}");
         assertThat(streamTimeline).containsExactly("delta:read_a", "end:read_a", "delta:read_b");
+        ccStream.markDone();
         assertThat(ccStream.finish("deepseek").toolCalls())
                 .extracting(Content.ToolCall::name)
                 .containsExactly("read_a", "read_b");
+
+        // Premature SSE EOF without completion signal must fail as retryable provider error
+        AssistantStream truncatedStream = new AssistantStream("deepseek-v4-pro", null);
+        truncatedStream.text("halfway...");
+        assertThatThrownBy(() -> truncatedStream.finish("deepseek")).isInstanceOfSatisfying(JiException.class, e -> {
+            assertThat(e.code()).isEqualTo(JiException.Code.PROVIDER);
+            assertThat(e.retryable()).isTrue();
+        });
+
+        // Malformed tool-call JSON on non-LENGTH completion must fail with INVALID_JSON instead of {}
+        AssistantStream malformedTool = new AssistantStream("deepseek-v4-pro", null);
+        malformedTool.openTool(0, "c_bad", "read");
+        malformedTool.toolDelta(0, "{\"path\": \"unterminated");
+        malformedTool.stopStatus("tool_calls");
+        assertThatThrownBy(() -> malformedTool.finish("deepseek"))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_JSON));
     }
 
     @Test

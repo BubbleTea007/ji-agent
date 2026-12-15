@@ -10,28 +10,29 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.session.SessionManager;
-import io.github.bubbletea007.ji.session.SessionStore;
 
 /**
  * Demonstrates connecting an OpenAI-compatible provider (DeepSeek) via {@link Models#compatible}
- * and {@code extraBody}, mounting a read-only {@link Workspace} plugin, and running a persisted
+ * and {@code extraBody}, mounting a read-only {@link Workspace} plugin, and running a JSONL-persisted
  * {@link AgentSession}.
  */
 public final class CompatibleProviderExample {
     private CompatibleProviderExample() {}
 
     public static void main(String[] args) {
-        ChatModel model = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
+        String modelId = System.getenv().getOrDefault("DEEPSEEK_MODEL", "deepseek-chat");
+        ChatModel model = Models.compatible("deepseek", "https://api.deepseek.com/v1", modelId)
                 .apiKey(System.getenv("DEEPSEEK_API_KEY"))
                 .reasoning(true)
                 .extraBody("thinking", Map.of("type", "enabled"))
                 .build();
+        Workspace workspace = Workspace.readOnly(Path.of("."));
         Agent agent = Agent.builder(model)
                 .systemPrompt("You are a helpful Java engineer.")
-                .plugin(Workspace.readOnly(Path.of(".")))
+                .plugin(workspace)
                 .build();
 
-        try (SessionManager sessions = SessionManager.of(agent, SessionStore.inMemory());
+        try (SessionManager sessions = workspace.sessions(agent).build();
                 AgentSession session = sessions.open("demo-session")) {
             AgentResponse response = session.stream(
                             "List the files in the current directory and summarize what this repo is.")

@@ -1,11 +1,9 @@
 package io.github.bubbletea007.ji.core;
 
-import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -13,11 +11,13 @@ import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 
 /**
- * Human-in-the-loop approval gate implementing {@link AgentInterceptor} for global or per-request
- * attachment.
+ * Human-in-the-loop tool approval {@link AgentInterceptor} supporting synchronous blocking
+ * {@link Handler}s and durable suspend/resume ({@link #durable()}).
+ *
+ * <p>For in-process async signal-bus rendezvous, use
+ * {@code io.github.bubbletea007.ji.middleware.SignalBus#approvalHandler}.
  */
 public final class Approval implements AgentInterceptor {
-    public static final SignalBus.Key<Decision> SIGNAL = SignalBus.Key.of("ji.tool.approval", Decision.class);
 
     public record Request(
             String requestId,
@@ -33,11 +33,6 @@ public final class Approval implements AgentInterceptor {
         }
     }
 
-    @FunctionalInterface
-    public interface Handler {
-        Decision review(Request request, CancellationToken cancellation);
-    }
-
     public sealed interface Decision permits Decision.Approved, Decision.Denied {
         record Approved(Map<String, Object> modifiedArguments) implements Decision {
             public Approved {
@@ -45,23 +40,39 @@ public final class Approval implements AgentInterceptor {
             }
         }
 
-        record Denied(String reason, boolean terminate) implements Decision {}
+        record Denied(String reason, boolean terminate) implements Decision {
+            public Denied {
+                reason = (reason == null || reason.isBlank()) ? "Tool execution denied." : reason;
+            }
+        }
 
         static Decision approved() {
             return new Approved(null);
         }
 
-        static Decision approvedWithArguments(Object args) {
-            return new Approved(JsonCodec.toMap(Objects.requireNonNull(args)));
+        static Decision approved(Map<String, Object> modifiedArguments) {
+            return new Approved(modifiedArguments);
+        }
+
+        static Decision approvedWithArguments(Map<String, ?> modifiedArguments) {
+            if (modifiedArguments == null) return new Approved(null);
+            Map<String, Object> copy = new java.util.LinkedHashMap<>(modifiedArguments.size());
+            copy.putAll(modifiedArguments);
+            return new Approved(copy);
         }
 
         static Decision denied(String reason) {
-            return new Denied(reason == null || reason.isBlank() ? "Denied" : reason, false);
+            return new Denied(reason, false);
         }
 
         static Decision deniedAndTerminate(String reason) {
-            return new Denied(reason == null || reason.isBlank() ? "Denied" : reason, true);
+            return new Denied(reason, true);
         }
+    }
+
+    @FunctionalInterface
+    public interface Handler {
+        Decision review(Request request, CancellationToken cancellation);
     }
 
     private final Predicate<ToolCall> predicate;
@@ -83,32 +94,10 @@ public final class Approval implements AgentInterceptor {
         return new Builder(null).durable();
     }
 
-    public static Handler viaSignalBus(SignalBus bus, Consumer<Request> onPending, Duration timeout) {
-        Objects.requireNonNull(bus);
-        Objects.requireNonNull(onPending);
-        return (req, cancel) -> {
-            onPending.accept(req);
-            return bus.await(SIGNAL, req.requestId(), timeout, cancel)
-                    .orElseGet(() -> Decision.denied("Approval timed out for tool \"" + req.toolName() + "\""));
-        };
-    }
-
-    public static SignalBus.DeliveryStatus decide(SignalBus bus, String requestId, Decision decision) {
-        return bus.deliver(SIGNAL, requestId, decision);
-    }
-
     @Override
     public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
-        Approval.Decision resumed = call.resumedDecision();
-        if (resumed != null) {
-            return switch (resumed) {
-                case Decision.Approved a ->
-                    next.proceed(a.modifiedArguments() != null ? call.withArguments(a.modifiedArguments()) : call);
-                case Decision.Denied d ->
-                    ToolResult.error(d.reason())
-                            .withEffect(
-                                    d.terminate() ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None());
-            };
+        if (call.resumedDecision().isPresent()) {
+            return next.proceed(call);
         }
         if (!predicate.test(call)) return next.proceed(call);
         if (durable) {
@@ -161,30 +150,38 @@ public final class Approval implements AgentInterceptor {
             return this;
         }
 
+        public Builder forAllTools() {
+            return combine(c -> true);
+        }
+
         public Builder forTools(String... names) {
             Set<String> set = Set.of(names);
             return combine(c -> set.contains(c.toolCall().name()));
         }
 
-        /** Requires approval for tools annotated as destructive (and not read-only). */
         public Builder forDestructive() {
-            return combine(c -> c.tool() != null
-                    && c.tool().metadata().annotations().destructive()
-                    && !c.tool().metadata().annotations().readOnly());
+            return combine(
+                    c -> c.tool() != null && c.tool().metadata().annotations().destructive());
         }
 
-        /** Requires approval for all tools except those annotated as read-only. */
         public Builder skipReadOnly() {
             return combine(
                     c -> c.tool() == null || !c.tool().metadata().annotations().readOnly());
         }
 
-        public Builder when(Predicate<ToolCall> p) {
-            return combine(Objects.requireNonNull(p));
+        public Builder forOpenWorld() {
+            return combine(
+                    c -> c.tool() != null && c.tool().metadata().annotations().openWorld());
+        }
+
+        public Builder when(Predicate<ToolCall> custom) {
+            return combine(Objects.requireNonNull(custom, "custom"));
         }
 
         public Approval build() {
-            if (!durable) Objects.requireNonNull(handler, "handler");
+            if (!durable && handler == null) {
+                throw new IllegalStateException("Non-durable Approval requires a Handler");
+            }
             return new Approval(predicate == null ? c -> true : predicate, handler, durable);
         }
     }

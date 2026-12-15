@@ -1,14 +1,33 @@
-package io.github.bubbletea007.ji.core;
+package io.github.bubbletea007.ji.middleware;
 
 import java.time.Duration;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.core.Approval;
 
-/** Virtual-thread-friendly typed signal bus for human approvals and external async callbacks. */
+/**
+ * Standalone, virtual-thread-friendly typed signal bus for in-process human approvals and external
+ * async callbacks.
+ *
+ * <p>Lives in {@code ji.middleware} rather than inside {@code AgentSession} so ephemeral runs pay
+ * zero allocation overhead when in-process blocking approvals are not used.
+ */
 public final class SignalBus implements AutoCloseable {
+    public static final Key<Approval.Decision> APPROVAL_SIGNAL = Key.of("ji.tool.approval", Approval.Decision.class);
+
     public record Key<T>(String name, Class<T> type) {
         public Key {
             Objects.requireNonNull(name, "name");
@@ -32,12 +51,30 @@ public final class SignalBus implements AutoCloseable {
 
     private final Map<EntryKey, CompletableFuture<Object>> waiters = new HashMap<>();
     private final Map<EntryKey, Object> buffered = new LinkedHashMap<>(16, 0.75f, false) {
+        private static final long serialVersionUID = 1L;
+
         @Override
         protected boolean removeEldestEntry(Map.Entry<EntryKey, Object> eldest) {
             return size() > MAX_BUFFERED_SIGNALS;
         }
     };
     private boolean closed;
+
+    /** Creates an in-process blocking {@link Approval.Handler} backed by this signal bus. */
+    public Approval.Handler approvalHandler(Consumer<Approval.Request> onPending, Duration timeout) {
+        Objects.requireNonNull(onPending, "onPending");
+        return (req, cancel) -> {
+            onPending.accept(req);
+            return await(APPROVAL_SIGNAL, req.requestId(), timeout, cancel)
+                    .orElseGet(
+                            () -> Approval.Decision.denied("Approval timed out for tool \"" + req.toolName() + "\""));
+        };
+    }
+
+    /** Delivers an approval {@link Approval.Decision} for a pending {@link Approval.Request#requestId()}. */
+    public DeliveryStatus decideApproval(String requestId, Approval.Decision decision) {
+        return deliver(APPROVAL_SIGNAL, requestId, decision);
+    }
 
     public <T> DeliveryStatus deliver(Key<T> signal, String id, T payload) {
         Objects.requireNonNull(signal, "signal");
@@ -56,6 +93,7 @@ public final class SignalBus implements AutoCloseable {
         }
     }
 
+    @SuppressWarnings("try")
     public <T> Optional<T> await(Key<T> signal, String id, Duration timeout, CancellationToken cancel) {
         Objects.requireNonNull(signal, "signal");
         Objects.requireNonNull(id, "id");

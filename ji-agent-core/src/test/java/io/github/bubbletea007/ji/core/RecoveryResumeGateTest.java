@@ -31,7 +31,7 @@ class RecoveryResumeGateTest {
                     .isInstanceOfSatisfying(
                             JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
             assertThat(userModel.requests()).isEmpty();
-            assertThat(session.resume().text()).isEqualTo("answered");
+            assertThat(session.resume().complete().text()).isEqualTo("answered");
         }
 
         FauxChatModel toolModel = new FauxChatModel(ModelInfo.of("test", "m")).enqueueText("continued");
@@ -42,16 +42,15 @@ class RecoveryResumeGateTest {
                 "mem-tool", List.of(Message.user("go"), call, Message.toolResult("c1", "read", "ok", false)))) {
             assertThat(session.pendingExecution().orElseThrow().phase())
                     .isEqualTo(AgentSession.PendingPhase.INTERRUPTED);
-            assertThat(session.resume().text()).isEqualTo("continued");
+            assertThat(session.resume().complete().text()).isEqualTo("continued");
         }
     }
 
     @Test
-    void forkAndNavigateAtUserBoundaryResumeWithoutAppendingSecondUser() {
+    void forkAtUserBoundaryResumesWithoutAppendingSecondUser() {
         FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m"))
                 .enqueueText("first")
-                .enqueueText("forked")
-                .enqueueText("navigated");
+                .enqueueText("forked");
         Agent agent = Agent.of(model);
         SessionStore store = SessionStore.inMemory();
         try (SessionManager manager = SessionManager.builder(agent, store).build();
@@ -64,11 +63,9 @@ class RecoveryResumeGateTest {
                     .orElseThrow();
 
             try (AgentSession forked = manager.fork(source, userEntryId, "gate-fork")) {
-                assertThat(forked.resume().text()).isEqualTo("forked");
+                assertThat(forked.resume().complete().text()).isEqualTo("forked");
             }
-            assertThat(manager.navigate(source, userEntryId)).isTrue();
-            assertThat(source.resume().text()).isEqualTo("navigated");
-            assertThat(model.requests()).hasSize(3);
+            assertThat(model.requests()).hasSize(2);
         }
     }
 
@@ -84,11 +81,13 @@ class RecoveryResumeGateTest {
             session.run("go");
             assertThat(session.pendingExecution()).isEmpty();
             int requestsBefore = model.requests().size();
-            assertThatThrownBy(session::resume).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(session::resume)
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
             assertThat(model.requests()).hasSize(requestsBefore);
 
             session.followUp("continue");
-            assertThat(session.resume().text()).isEqualTo("next");
+            assertThat(session.resume().complete().text()).isEqualTo("next");
             assertThat(model.requests()).hasSize(requestsBefore + 1);
             assertThat(model.requests().getLast().prompt().messages().getLast())
                     .isInstanceOfSatisfying(
@@ -107,7 +106,7 @@ class RecoveryResumeGateTest {
                 AgentSession session = manager.open("sealed-steer")) {
             session.run("go");
             session.steer("change");
-            assertThat(session.resume().text()).isEqualTo("steered");
+            assertThat(session.resume().complete().text()).isEqualTo("steered");
             assertThat(model.requests().getLast().prompt().messages().getLast())
                     .isInstanceOfSatisfying(
                             Message.User.class, user -> assertThat(user.text()).isEqualTo("change"));
@@ -122,14 +121,14 @@ class RecoveryResumeGateTest {
         SessionStore store = SessionStore.inMemory();
         try (SessionManager manager = SessionManager.builder(agent, store).build();
                 AgentSession empty = manager.open("empty-recover")) {
-            assertThatThrownBy(empty::recover)
+            assertThatThrownBy(empty::resume)
                     .isInstanceOfSatisfying(
                             JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
             assertThat(store.load("empty-recover")).isEmpty();
 
             empty.run("go");
             int entries = manager.entries("empty-recover").size();
-            assertThatThrownBy(empty::recover)
+            assertThatThrownBy(empty::resume)
                     .isInstanceOfSatisfying(
                             JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
             assertThat(manager.entries("empty-recover")).hasSize(entries);
@@ -159,7 +158,7 @@ class RecoveryResumeGateTest {
                 AgentSession session = manager.open("tail-tool")) {
             assertThat(session.pendingExecution().orElseThrow().phase())
                     .isEqualTo(AgentSession.PendingPhase.INTERRUPTED);
-            assertThat(session.recover().complete().text()).isEqualTo("continued");
+            assertThat(session.resume().complete().text()).isEqualTo("continued");
             assertThat(model.requests()).hasSize(1);
             assertThat(model.requests().getFirst().prompt().messages())
                     .filteredOn(Message.User.class::isInstance)
@@ -185,7 +184,7 @@ class RecoveryResumeGateTest {
                                 null)))) {
             assertThatThrownBy(session::resume)
                     .isInstanceOfSatisfying(
-                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.SESSION));
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
             assertThat(model.requests()).isEmpty();
         }
     }

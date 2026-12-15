@@ -13,17 +13,12 @@
 
   <artifactId>ji-agent</artifactId>
   <name>ji-agent</name>
-  <description>Minimal general-purpose batteries-included Java 21 Agent implementation built on ji-agent-core with workspace tools, AGENTS.md/SKILL.md discovery, JSONL sessions, and MCP bridge</description>
+  <description>Workspace tools, AGENTS.md/SKILL.md discovery, and JSONL session persistence built on ji-agent-core</description>
 
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-agent-core</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>io.modelcontextprotocol.sdk</groupId>
-      <artifactId>mcp</artifactId>
-      <optional>true</optional>
     </dependency>
 
     <dependency>

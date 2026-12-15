@@ -47,14 +47,14 @@ class SessionCheckpointFallbackTest {
         assertThat(pending.turn()).isEqualTo(3);
         assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
 
-        session.recover();
+        session.resume();
 
         assertThat(history.appended).isNotNull();
         assertThat(history.appended.phase()).isEqualTo(SessionCheckpoint.Phase.CLAIMED);
         assertThat(history.appended.turn()).isEqualTo(3);
         assertThat(history.appended.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
 
-        session.recover();
+        session.resume();
 
         assertThat(history.appended.turn()).isEqualTo(3);
         assertThat(history.appended.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
@@ -77,7 +77,7 @@ class SessionCheckpointFallbackTest {
         assertThat(pending.phase()).isEqualTo(AgentSession.PendingPhase.INTERRUPTED);
         assertThat(pending.turn()).isEqualTo(1);
         assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(4));
-        assertThatThrownBy(session::recover)
+        assertThatThrownBy(session::resume)
                 .isInstanceOfSatisfying(
                         JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
     }

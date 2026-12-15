@@ -93,8 +93,14 @@ public final class JsonCodec {
 
     /** Builds a mutable insertion-ordered JSON object map, omitting any entries with {@code null} values. */
     public static Map<String, Object> obj(Object... kv) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        for (int i = 0; i + 1 < kv.length; i += 2) {
+        if ((kv.length & 1) != 0) {
+            throw new IllegalArgumentException("JsonCodec.obj requires an even number of key-value arguments");
+        }
+        Map<String, Object> m = new LinkedHashMap<>(kv.length / 2);
+        for (int i = 0; i < kv.length; i += 2) {
+            if (kv[i] == null) {
+                throw new IllegalArgumentException("JsonCodec.obj key at index " + i + " must not be null");
+            }
             if (kv[i + 1] != null) m.put(String.valueOf(kv[i]), kv[i + 1]);
         }
         return m;

@@ -45,6 +45,8 @@ import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.TypeToken;
 import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.middleware.Interceptors;
+import io.github.bubbletea007.ji.middleware.SignalBus;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -269,13 +271,12 @@ class AgentCoreTest {
 
         SignalBus bus = new SignalBus();
         AtomicReference<Approval.Request> seen = new AtomicReference<>();
-        Approval approval = Approval.builder(Approval.viaSignalBus(
-                        bus,
+        Approval approval = Approval.builder(bus.approvalHandler(
                         req -> {
                             seen.set(req);
                             Thread.ofVirtual()
-                                    .start(() -> Approval.decide(
-                                            bus, req.requestId(), Approval.Decision.deniedAndTerminate("Blocked")));
+                                    .start(() -> bus.decideApproval(
+                                            req.requestId(), Approval.Decision.deniedAndTerminate("Blocked")));
                         },
                         Duration.ofSeconds(5)))
                 .skipReadOnly()
@@ -589,7 +590,7 @@ class AgentCoreTest {
             session.run("Hello");
             session.steer("Steer 1");
             session.steer("Steer 2");
-            AgentResponse resumed = session.resume();
+            AgentResponse resumed = session.resume().complete();
             assertThat(resumed.text()).isEqualTo("S2");
             assertThat(resumed.turns()).isEqualTo(2);
         }
@@ -816,7 +817,12 @@ class AgentCoreTest {
         CountDownLatch firstEntered = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
         AgentInterceptor.ToolCall firstCall = new AgentInterceptor.ToolCall(
-                "s1", 1, null, Content.toolCall("c1", "slow", Map.of()), null, Map.of(), null, new RunContext());
+                new CallMeta("s1", 1, null, new RunContext(), null),
+                null,
+                Content.toolCall("c1", "slow", Map.of()),
+                null,
+                Map.of(),
+                null);
         Thread holder = Thread.ofVirtual()
                 .start(() -> limiter.interceptTool(firstCall, c -> {
                     firstEntered.countDown();
@@ -831,7 +837,12 @@ class AgentCoreTest {
         assertThat(firstEntered.await(2, TimeUnit.SECONDS)).isTrue();
         try (CancellationToken cancel = new CancellationToken()) {
             AgentInterceptor.ToolCall blockedCall = new AgentInterceptor.ToolCall(
-                    "s1", 1, null, Content.toolCall("c2", "slow", Map.of()), null, Map.of(), cancel, new RunContext());
+                    new CallMeta("s1", 1, cancel, new RunContext(), null),
+                    null,
+                    Content.toolCall("c2", "slow", Map.of()),
+                    null,
+                    Map.of(),
+                    null);
             AtomicReference<Throwable> failure = new AtomicReference<>();
             CountDownLatch waiterDone = new CountDownLatch(1);
             Thread.ofVirtual().start(() -> {
@@ -887,7 +898,7 @@ class AgentCoreTest {
             assertThat(session.hasQueuedMessages()).isFalse();
 
             // Session remains cleanly reusable after an aborted run with queued messages.
-            AgentResponse next = session.resume();
+            AgentResponse next = session.resume().complete();
             assertThat(next.text()).isEqualTo("Recovered cleanly");
         }
     }

@@ -60,7 +60,7 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("multi-suspend");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse second = session.submitActions(
+            AgentResponse second = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
 
@@ -73,8 +73,7 @@ class SuspendResumeHardeningTest {
                     .extracting(AgentSession.PendingToolCall::toolCallId)
                     .containsExactly("c2");
 
-            AgentResponse third = session.submitActions(
-                            new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
+            AgentResponse third = session.resume(new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
                     .complete();
 
             assertThat(third.text()).isEqualTo("done");
@@ -106,7 +105,7 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("same-batch");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse second = session.submitActions(
+            AgentResponse second = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
 
@@ -119,8 +118,7 @@ class SuspendResumeHardeningTest {
                     .extracting(AgentSession.PendingToolCall::toolCallId)
                     .containsExactly("c2");
 
-            AgentResponse third = session.submitActions(
-                            new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
+            AgentResponse third = session.resume(new ResumeInput(List.of(), Map.of("c2", Approval.Decision.approved())))
                     .complete();
             assertThat(third.text()).isEqualTo("done");
         }
@@ -141,8 +139,7 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("one-shot");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentStream stream =
-                    session.submitActions(new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())));
+            AgentStream stream = session.resume(new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())));
             assertThat(stream.complete().text()).isEqualTo("done");
             assertThatThrownBy(stream::complete)
                     .isInstanceOf(JiException.class)
@@ -179,7 +176,7 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("resume-handoff");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse resumed = session.submitActions(
+            AgentResponse resumed = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
 
@@ -212,12 +209,12 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("retain-decision");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse second = session.submitActions(
+            AgentResponse second = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
             assertThat(second.isSuspended()).isTrue();
 
-            AgentResponse third = session.submitActions(ResumeInput.empty()).complete();
+            AgentResponse third = session.resume(ResumeInput.empty()).complete();
             assertThat(third.text()).isEqualTo("done");
             assertThat(calls).hasValue(2);
         }
@@ -227,7 +224,7 @@ class SuspendResumeHardeningTest {
     void handoffStateRestoresAcrossReopenAndRecovery() {
         SessionStore store = SessionStore.inMemory();
         SessionLog log = new SessionLog(
-                "sticky-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+                "sticky-handoff", store, new ReentrantLock(), null, null, List.of(), null, null, null, null);
         log.append(Message.user("go"));
         FauxChatModel specialistModel = new FauxChatModel(ModelInfo.of("test", "specialist")).enqueueText("handled");
         Agent specialist = Agent.of(specialistModel, "Specialist");
@@ -241,7 +238,7 @@ class SuspendResumeHardeningTest {
             AgentSession opened = manager.open("sticky-handoff");
             assertThat(opened.agent()).isSameAs(specialist);
 
-            AgentResponse recovered = opened.recover().complete();
+            AgentResponse recovered = opened.resume().complete();
             assertThat(recovered.text()).isEqualTo("handled");
             assertThat(manager.entries("sticky-handoff"))
                     .anySatisfy(entry -> assertThat(entry)
@@ -261,8 +258,8 @@ class SuspendResumeHardeningTest {
     void forkRejectsUnstableBoundariesBeforeWriting() {
         Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
         SessionStore store = SessionStore.inMemory();
-        SessionLog seed =
-                new SessionLog("write-guard", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+        SessionLog seed = new SessionLog(
+                "write-guard", store, new ReentrantLock(), null, null, List.of(), null, null, null, null);
         seed.append(Message.user("go"));
         seed.appendEntry((id, parent, ts) -> new SessionEntry.Message(
                 id,
@@ -293,7 +290,7 @@ class SuspendResumeHardeningTest {
         SessionStore store = SessionStore.inMemory();
         Agent triage = Agent.of(new FauxChatModel(ModelInfo.of("test", "triage")), "Triage");
         SessionLog log = new SessionLog(
-                "unknown-state", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+                "unknown-state", store, new ReentrantLock(), null, null, List.of(), null, null, null, null);
         log.append(Message.user("go"));
         log.persistState(SessionState.fromAgent(triage).withActiveAgent("missing"));
 
@@ -308,21 +305,22 @@ class SuspendResumeHardeningTest {
     void legacyHandoffMarkerIsIgnoredOnOpen() {
         SessionStore store = SessionStore.inMemory();
         SessionLog log = new SessionLog(
-                "unknown-handoff", store, new ReentrantLock(), null, List.of(), List.of(), null, null, null);
+                "unknown-handoff", store, new ReentrantLock(), null, null, List.of(), null, null, null, null);
         log.append(Message.user("go"));
-        log.appendEntry((id, parent, ts) -> new SessionEntry.Custom(
+        log.appendEntry((id, parent, ts) -> new SessionEntry.Unknown(
+                "custom",
                 id,
                 parent,
                 ts,
-                "ji.handoff",
-                io.github.bubbletea007.ji.ai.JsonCodec.obj("count", 1, "target", "missing")));
+                io.github.bubbletea007.ji.ai.JsonCodec.obj(
+                        "customType", "ji.handoff", "count", 1, "target", "missing")));
         FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "triage")).enqueueText("done");
         Agent triage = Agent.of(model, "Triage");
 
         try (SessionManager manager = SessionManager.builder(triage, store).build();
                 AgentSession session = manager.open("unknown-handoff")) {
             assertThat(session.agent()).isSameAs(triage);
-            assertThat(session.recover().complete().text()).isEqualTo("done");
+            assertThat(session.resume().complete().text()).isEqualTo("done");
         }
     }
 
@@ -361,34 +359,6 @@ class SuspendResumeHardeningTest {
     }
 
     @Test
-    void navigateToRootIgnoresAnUnknownPendingHandoffOnTheOldBranch() {
-        Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
-        try (SessionManager manager =
-                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
-            AgentSession session = manager.open("navigate-root-pending");
-            manager.appendCustom("navigate-root-pending", "ji.handoff", Map.of("count", 1, "target", "missing"));
-
-            assertThat(manager.navigate(session, null)).isTrue();
-            assertThat(manager.entries("navigate-root-pending")).anyMatch(SessionEntry.BranchSummary.class::isInstance);
-            assertThat(session.agent()).isSameAs(agent);
-        }
-    }
-
-    @Test
-    void navigateToRootIgnoresAnUnknownPersistedHandoffOnTheOldBranch() {
-        Agent agent = Agent.of(new FauxChatModel(ModelInfo.of("test", "m")), "Root");
-        try (SessionManager manager =
-                SessionManager.builder(agent, SessionStore.inMemory()).build()) {
-            AgentSession session = manager.open("navigate-root-state");
-            session.setState(SessionState.fromAgent(agent).withActiveAgent("missing"));
-
-            assertThat(manager.navigate(session, null)).isTrue();
-            assertThat(session.agent()).isSameAs(agent);
-            assertThat(session.state().activeAgent()).isNull();
-        }
-    }
-
-    @Test
     void suspendedExternalUsageAndCompactionAreRetainedBySubmitActions() {
         AgentTool<?> external = AgentTool.ofMap(
                 "external",
@@ -415,7 +385,7 @@ class SuspendResumeHardeningTest {
                             usage(3),
                             io.github.bubbletea007.ji.ai.JsonCodec.obj("provider", "test", "modelId", "m")));
 
-            session.submitActions(ResumeInput.empty());
+            session.resume(ResumeInput.empty());
 
             AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
             assertThat(pending.phase()).isEqualTo(PendingPhase.INTERRUPTED);
@@ -547,7 +517,7 @@ class SuspendResumeHardeningTest {
             AgentSession session = manager.open("reused-call");
             assertThat(session.run("go").isSuspended()).isTrue();
 
-            AgentResponse second = session.submitActions(
+            AgentResponse second = session.resume(
                             new ResumeInput(List.of(), Map.of("c1", Approval.Decision.approved())))
                     .complete();
             assertThat(second.isSuspended()).isTrue();
@@ -559,7 +529,7 @@ class SuspendResumeHardeningTest {
                     .extracting(AgentSession.PendingToolCall::toolCallId)
                     .containsExactly("c1");
 
-            AgentResponse third = session.submitActions(
+            AgentResponse third = session.resume(
                             new ResumeInput(List.of(Message.toolResult("c1", "read", "external", false)), Map.of()))
                     .complete();
             assertThat(third.text()).isEqualTo("done");
@@ -583,14 +553,14 @@ class SuspendResumeHardeningTest {
             assertThat(session.run("go").isSuspended()).isTrue();
             int before = manager.entries("stale-result").size();
 
-            assertThatThrownBy(() -> session.submitActions(new ResumeInput(
+            assertThatThrownBy(() -> session.resume(new ResumeInput(
                             List.of(Message.toolResult("c1", "read", "conflict", false)),
                             Map.of("c1", Approval.Decision.deniedAndTerminate("no")))))
-                    .isInstanceOf(IllegalArgumentException.class)
+                    .isInstanceOf(JiException.class)
                     .hasMessageContaining("Conflicting ResumeInput");
             assertThat(manager.entries("stale-result")).hasSize(before);
 
-            AgentResponse response = session.submitActions(new ResumeInput(
+            AgentResponse response = session.resume(new ResumeInput(
                             List.of(Message.toolResult("old", "read", "stale", false)),
                             Map.of("c1", Approval.Decision.approved())))
                     .complete();
@@ -624,10 +594,10 @@ class SuspendResumeHardeningTest {
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
             int before = manager.entries("running-guard").size();
 
-            assertThatThrownBy(session::recover)
+            assertThatThrownBy(session::resume)
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("already running");
-            assertThatThrownBy(() -> session.submitActions(ResumeInput.empty()))
+            assertThatThrownBy(() -> session.resume(ResumeInput.empty()))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("already running");
             assertThat(manager.entries("running-guard")).hasSize(before);

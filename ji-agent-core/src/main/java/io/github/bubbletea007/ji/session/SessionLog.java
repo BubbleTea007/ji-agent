@@ -1,11 +1,15 @@
 package io.github.bubbletea007.ji.session;
 
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
-import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
@@ -16,9 +20,8 @@ import io.github.bubbletea007.ji.core.SessionState;
 import io.github.bubbletea007.ji.core.UsageKey;
 
 /**
- * Package-private persistence and concurrency coordinator wrapping a pure {@link SessionTree}
- * under a single virtual-thread-friendly {@link ReentrantLock} shared with {@link SessionManager}.
- * Never holds the lock across user interceptors or event listeners.
+ * Package-private linear persistence and concurrency coordinator wrapping a {@link SessionTape}
+ * under a per-session {@link ReentrantLock} shared with {@link SessionManager}.
  */
 final class SessionLog implements AgentSession.History {
     @FunctionalInterface
@@ -29,34 +32,21 @@ final class SessionLog implements AgentSession.History {
     private final String sessionId;
     private final SessionStore store;
     private final ReentrantLock lock;
-    private final SessionTree tree;
-    private final List<SessionInterceptor> interceptors;
+    private final SessionTape tape;
     private final SessionEvent.Listener emit;
     private final Supplier<SessionState> stateSupplier;
     private final Runnable onClose;
     private final Runnable onEvict;
     private SessionHeader pendingHeader;
+    private SessionHeader activeHeader;
 
     SessionLog(
             String sessionId,
             SessionStore store,
             ReentrantLock lock,
+            SessionHeader existingHeader,
             SessionHeader pendingHeader,
             List<SessionEntry> initial,
-            List<SessionInterceptor> interceptors,
-            SessionEvent.Listener emit,
-            Supplier<SessionState> stateSupplier,
-            Runnable onClose) {
-        this(sessionId, store, lock, pendingHeader, initial, interceptors, emit, stateSupplier, onClose, null);
-    }
-
-    SessionLog(
-            String sessionId,
-            SessionStore store,
-            ReentrantLock lock,
-            SessionHeader pendingHeader,
-            List<SessionEntry> initial,
-            List<SessionInterceptor> interceptors,
             SessionEvent.Listener emit,
             Supplier<SessionState> stateSupplier,
             Runnable onClose,
@@ -64,9 +54,9 @@ final class SessionLog implements AgentSession.History {
         this.sessionId = sessionId;
         this.store = store;
         this.lock = lock;
+        this.activeHeader = existingHeader != null ? existingHeader : pendingHeader;
         this.pendingHeader = pendingHeader;
-        this.tree = new SessionTree(initial);
-        this.interceptors = interceptors == null ? List.of() : interceptors;
+        this.tape = new SessionTape(initial);
         this.emit = SessionEvent.Listener.safe(emit);
         this.stateSupplier = stateSupplier;
         this.onClose = onClose;
@@ -83,52 +73,52 @@ final class SessionLog implements AgentSession.History {
     }
 
     boolean contains(String entryId) {
-        return read(() -> tree.contains(entryId));
+        return read(() -> tape.contains(entryId));
     }
 
     String leafId() {
-        return read(tree::leafId);
+        return read(tape::leafId);
     }
 
     List<SessionEntry> entries() {
-        return read(tree::entries);
+        return read(tape::entries);
     }
 
-    List<SessionEntry> branch(String fromLeafId) {
-        return read(() -> tree.branch(fromLeafId));
-    }
-
-    Optional<String> sessionName() {
-        return read(tree::sessionName);
-    }
-
-    Optional<String> label(String targetId) {
-        return read(() -> tree.label(targetId));
-    }
-
-    Map<String, String> labelsFor(Set<String> targetIds) {
-        return read(() -> tree.labelsFor(targetIds));
+    List<SessionEntry> prefix(String upToEntryId) {
+        return read(() -> tape.prefix(upToEntryId));
     }
 
     Usage totalUsage() {
-        return read(tree::totalUsage);
+        return read(tape::totalUsage);
     }
 
-    Optional<SessionState.Snapshot> restoredStateSnapshot() {
-        return read(tree::restoredStateSnapshot);
+    Optional<SessionHeader> cachedHeader() {
+        return read(() -> Optional.ofNullable(activeHeader));
     }
 
-    List<SessionManager.TreeNode> tree() {
-        return read(tree::tree);
-    }
-
-    String newEntryId() {
-        return read(tree::newEntryId);
+    void updateTitle(String title) {
+        lock.lock();
+        try {
+            SessionHeader base = activeHeader != null
+                    ? activeHeader
+                    : store.loadHeader(sessionId).orElseGet(() -> SessionHeader.create(sessionId, null, null));
+            SessionHeader updated = base.withTitle(title);
+            if (pendingHeader != null) {
+                pendingHeader = updated;
+                store.writeHeader(sessionId, updated);
+                pendingHeader = null;
+            } else {
+                store.updateHeader(sessionId, updated);
+            }
+            activeHeader = updated;
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
     public List<Message> snapshot() {
-        return read(tree::projectMessages);
+        return read(tape::projectMessages);
     }
 
     @Override
@@ -139,59 +129,48 @@ final class SessionLog implements AgentSession.History {
     @Override
     public Optional<List<Message>> compact(Compaction compaction) {
         Objects.requireNonNull(compaction, "compaction");
-        return runCompact(Compaction.Request.manual(null), compaction, () -> compaction);
+        return compact(Compaction.Request.manual(null), () -> compaction);
     }
 
     @Override
     public Optional<List<Message>> compact(Compaction.Request request, Supplier<Compaction> summarizer) {
         Objects.requireNonNull(summarizer, "summarizer");
-        return runCompact(request == null ? Compaction.Request.manual(null) : request, null, summarizer);
-    }
-
-    private Optional<List<Message>> runCompact(
-            Compaction.Request request, Compaction initialCompaction, Supplier<Compaction> summarizer) {
-        var initial = new SessionInterceptor.CompactCall(sessionId, request, initialCompaction, branch(null));
-        return Chain.execute(interceptors, SessionInterceptor::interceptCompact, initial, call -> {
-            boolean fromInterceptor =
-                    call.compaction() != null && !Objects.equals(call.compaction(), initialCompaction);
+        try {
+            Compaction effective = summarizer.get();
+            if (effective == null || effective.summary().isBlank()) return Optional.empty();
+            SessionEntry.Compaction entry;
+            List<Message> compactedSnapshot;
+            lock.lock();
             try {
-                Compaction effective = call.compaction() != null ? call.compaction() : summarizer.get();
-                if (effective == null || effective.summary().isBlank()) return Optional.empty();
-                SessionEntry.Compaction entry;
-                List<Message> compactedSnapshot;
-                lock.lock();
-                try {
-                    List<SessionTree.Projected> projected = tree.projectWithIds();
-                    int idx = effective.keepFromIndex();
-                    if (idx < 0 || idx > projected.size()) {
-                        throw new IllegalArgumentException("keepFromIndex (" + idx
-                                + ") out of bounds for projected messages (" + projected.size() + ")");
-                    }
-                    String firstKeptEntryId = tree.resolveFirstKeptId(projected, idx);
-                    SessionState curState = stateSupplier != null ? stateSupplier.get() : null;
-                    entry = new SessionEntry.Compaction(
-                            tree.newEntryId(),
-                            tree.leafId(),
-                            Instant.now(),
-                            effective.summary(),
-                            firstKeptEntryId,
-                            effective.tokensBefore(),
-                            effective.usage(),
-                            effective.details(),
-                            curState != null ? curState.snapshot() : null,
-                            fromInterceptor);
-                    persistAtomicLocked(entry);
-                    compactedSnapshot = tree.projectMessages();
-                } finally {
-                    lock.unlock();
+                List<SessionTape.Projected> projected = tape.projectWithIds();
+                int idx = effective.keepFromIndex();
+                if (idx < 0 || idx > projected.size()) {
+                    throw new IllegalArgumentException("keepFromIndex (" + idx
+                            + ") out of bounds for projected messages (" + projected.size() + ")");
                 }
-                emit.accept(new SessionEvent.Compacted(sessionId, entry, effective, fromInterceptor));
-                return Optional.of(compactedSnapshot);
-            } catch (RuntimeException | Error error) {
-                emit.accept(new SessionEvent.CompactFailed(sessionId, error, fromInterceptor));
-                throw error;
+                String firstKeptEntryId = tape.resolveFirstKeptId(projected, idx);
+                SessionState curState = stateSupplier != null ? stateSupplier.get() : null;
+                entry = new SessionEntry.Compaction(
+                        tape.newEntryId(),
+                        tape.leafId(),
+                        Instant.now(),
+                        effective.summary(),
+                        firstKeptEntryId,
+                        effective.tokensBefore(),
+                        effective.usage(),
+                        effective.details(),
+                        curState != null ? curState.snapshot() : null);
+                persistAtomicLocked(entry);
+                compactedSnapshot = tape.projectMessages();
+            } finally {
+                lock.unlock();
             }
-        });
+            emit.accept(new SessionEvent.Compacted(sessionId, entry, effective));
+            return Optional.of(compactedSnapshot);
+        } catch (RuntimeException | Error error) {
+            emit.accept(new SessionEvent.CompactFailed(sessionId, error));
+            throw error;
+        }
     }
 
     @Override
@@ -206,21 +185,23 @@ final class SessionLog implements AgentSession.History {
 
     @Override
     public boolean reset(SessionState nextState) {
-        boolean proceeded = Chain.execute(
-                interceptors, SessionInterceptor::interceptReset, new SessionInterceptor.ResetCall(sessionId), call -> {
-                    lock.lock();
-                    try {
-                        navigateLocked(null, "", null, null, false);
-                        SessionState curState =
-                                nextState != null ? nextState : (stateSupplier != null ? stateSupplier.get() : null);
-                        if (curState != null) appendStateLocked(curState.snapshot());
-                    } finally {
-                        lock.unlock();
-                    }
-                    return true;
-                });
-        if (proceeded) emit.accept(new SessionEvent.Reset(sessionId));
-        return proceeded;
+        lock.lock();
+        try {
+            SessionHeader header = activeHeader != null
+                    ? activeHeader
+                    : store.loadHeader(sessionId).orElseGet(() -> SessionHeader.create(sessionId, null, null));
+            store.delete(sessionId);
+            tape.clear();
+            activeHeader = header;
+            pendingHeader = header;
+            SessionState curState =
+                    nextState != null ? nextState : (stateSupplier != null ? stateSupplier.get() : null);
+            if (curState != null) appendStateLocked(curState.snapshot());
+        } finally {
+            lock.unlock();
+        }
+        emit.accept(new SessionEvent.Reset(sessionId));
+        return true;
     }
 
     @Override
@@ -249,19 +230,19 @@ final class SessionLog implements AgentSession.History {
     public SessionCheckpoint.View checkpointView() {
         lock.lock();
         try {
-            return recoveryView(tree.branch(null), tree.leafId());
+            return recoveryView(tape.entries(), tape.leafId());
         } finally {
             lock.unlock();
         }
     }
 
-    static SessionCheckpoint.View recoveryView(List<SessionEntry> branch, String leafId) {
+    static SessionCheckpoint.View recoveryView(List<SessionEntry> entries, String leafId) {
         SessionEntry.Checkpoint latest = null;
         int latestIndex = -1;
         List<Message> rawMessages = new ArrayList<>();
         int lastConversationIndex = -1;
-        for (int i = 0; i < branch.size(); i++) {
-            SessionEntry entry = branch.get(i);
+        for (int i = 0; i < entries.size(); i++) {
+            SessionEntry entry = entries.get(i);
             if (entry instanceof SessionEntry.Checkpoint checkpoint) {
                 latest = checkpoint;
                 latestIndex = i;
@@ -280,13 +261,14 @@ final class SessionLog implements AgentSession.History {
         Map<UsageKey, Usage> recoveredUsage = new LinkedHashMap<>();
         if (payload != null && payload.phase() != SessionCheckpoint.Phase.COMPLETED) {
             recoveredUsage.putAll(payload.runUsageByKey());
-            recoveredTurn = payload.turn() + accumulateProgress(branch, latestIndex + 1, branch.size(), recoveredUsage);
+            recoveredTurn =
+                    payload.turn() + accumulateProgress(entries, latestIndex + 1, entries.size(), recoveredUsage);
             recoveredHandoffs = payload.handoffs();
         } else {
             int floor = latestIndex + 1;
-            int latestUser = latestUserIndex(branch, floor, branch.size());
+            int latestUser = latestUserIndex(entries, floor, entries.size());
             int start = latestUser < 0 ? floor : latestUser + 1;
-            recoveredTurn = accumulateProgress(branch, start, branch.size(), recoveredUsage);
+            recoveredTurn = accumulateProgress(entries, start, entries.size(), recoveredUsage);
             recoveredHandoffs = 0;
         }
         return new SessionCheckpoint.View(
@@ -300,19 +282,19 @@ final class SessionLog implements AgentSession.History {
                 recoveredUsage);
     }
 
-    private static int latestUserIndex(List<SessionEntry> branch, int from, int to) {
+    private static int latestUserIndex(List<SessionEntry> entries, int from, int to) {
         for (int i = to - 1; i >= from; i--) {
-            if (branch.get(i) instanceof SessionEntry.Message message && message.message() instanceof Message.User) {
+            if (entries.get(i) instanceof SessionEntry.Message message && message.message() instanceof Message.User) {
                 return i;
             }
         }
         return -1;
     }
 
-    private static int accumulateProgress(List<SessionEntry> branch, int from, int to, Map<UsageKey, Usage> usage) {
+    private static int accumulateProgress(List<SessionEntry> entries, int from, int to, Map<UsageKey, Usage> usage) {
         int turn = 0;
         for (int i = from; i < to; i++) {
-            SessionEntry entry = branch.get(i);
+            SessionEntry entry = entries.get(i);
             if (entry instanceof SessionEntry.Message message) {
                 if (message.message() instanceof Message.Assistant assistant) {
                     turn++;
@@ -360,13 +342,13 @@ final class SessionLog implements AgentSession.History {
             if (toolResults != null) {
                 for (Message.ToolResult result : toolResults) {
                     SessionEntry.Message resultEntry =
-                            new SessionEntry.Message(tree.newEntryId(), parent, Instant.now(), result);
+                            new SessionEntry.Message(tape.newEntryId(), parent, Instant.now(), result);
                     entries.add(resultEntry);
                     parent = resultEntry.id();
                 }
             }
             SessionEntry.Checkpoint checkpointEntry =
-                    new SessionEntry.Checkpoint(tree.newEntryId(), parent, Instant.now(), checkpoint);
+                    new SessionEntry.Checkpoint(tape.newEntryId(), parent, Instant.now(), checkpoint);
             entries.add(checkpointEntry);
             boolean appended;
             try {
@@ -376,7 +358,7 @@ final class SessionLog implements AgentSession.History {
                         JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
             }
             if (!appended) return Optional.empty();
-            entries.forEach(tree::put);
+            entries.forEach(tape::put);
             return Optional.of(checkpointEntry.id());
         } finally {
             lock.unlock();
@@ -402,44 +384,15 @@ final class SessionLog implements AgentSession.History {
         }
     }
 
-    String[] navigate(
-            String targetEntryId, String summary, Usage usage, Map<String, Object> details, boolean fromInterceptor) {
-        lock.lock();
-        try {
-            return navigateLocked(targetEntryId, summary, usage, details, fromInterceptor);
-        } finally {
-            lock.unlock();
-        }
-    }
-
     private String appendStateLocked(SessionState.Snapshot snapshot) {
         return appendEntryLocked((id, parent, ts) -> new SessionEntry.State(id, parent, ts, snapshot));
     }
 
     private String appendEntryLocked(EntryFactory factory) {
-        String id = tree.newEntryId();
-        SessionEntry entry = factory.create(id, tree.leafId(), Instant.now());
+        String id = tape.newEntryId();
+        SessionEntry entry = factory.create(id, tape.leafId(), Instant.now());
         persistAtomicLocked(entry);
         return id;
-    }
-
-    private String[] navigateLocked(
-            String targetEntryId, String summary, Usage usage, Map<String, Object> details, boolean fromInterceptor) {
-        if (targetEntryId != null && !tree.contains(targetEntryId)) {
-            throw new IllegalArgumentException("Entry not found: " + targetEntryId);
-        }
-        String oldLeaf = tree.leafId();
-        var entry = new SessionEntry.BranchSummary(
-                tree.newEntryId(),
-                targetEntryId,
-                Instant.now(),
-                oldLeaf,
-                summary == null ? "" : summary,
-                usage,
-                details,
-                fromInterceptor);
-        persistAtomicLocked(entry);
-        return new String[] {oldLeaf, entry.id()};
     }
 
     private void flushPendingHeaderLocked() {
@@ -452,6 +405,6 @@ final class SessionLog implements AgentSession.History {
     private void persistAtomicLocked(SessionEntry entry) {
         flushPendingHeaderLocked();
         store.append(sessionId, entry);
-        tree.put(entry);
+        tape.put(entry);
     }
 }

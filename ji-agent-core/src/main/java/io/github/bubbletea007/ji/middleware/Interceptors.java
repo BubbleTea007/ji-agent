@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.core;
+package io.github.bubbletea007.ji.middleware;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -9,17 +9,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiPredicate;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -31,14 +28,17 @@ import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.StopReason;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
+import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.core.RunContext;
+import io.github.bubbletea007.ji.core.ToolResult;
 
 /**
  * Composable, zero-dependency runtime {@link AgentInterceptor} middleware for context engineering,
  * safety guardrails, caching, budget soft-landing, verification, and model routing.
  *
- * <p>All per-run stateful interceptors store their state inside {@link RunContext} rather than
- * {@link ThreadLocal}, making them safe across virtual-thread parallel tool batches and
- * tool dispatch.
+ * <p>Built strictly on {@code ji.core}'s public API (zero package-private backdoors) and stores all
+ * per-run state inside {@link RunContext} rather than {@link ThreadLocal}.
  */
 public final class Interceptors {
 
@@ -84,8 +84,7 @@ public final class Interceptors {
                 String marker = "\n... [offloaded " + text.length() + " chars to " + locator + "] ...\n";
                 return truncateMiddleWithMarker(text, maxChars, marker);
             } catch (Exception e) {
-                Consumer<Throwable> onError = call.context().get(Run.ERROR_HANDLER_KEY);
-                if (onError != null) onError.accept(e);
+                call.reportError(e);
                 return truncateMiddle(text, maxChars);
             }
         }));
@@ -104,25 +103,6 @@ public final class Interceptors {
             updated.add(Message.user(note));
             return call.withRequest(
                     call.request().withPrompt(call.request().prompt().withMessages(updated)));
-        });
-    }
-
-    /**
-     * Suspends the run when {@code predicate} matches a top-level tool call. The tool call remains
-     * unpaired in the session tree and is resumed via {@code AgentSession.submitActions(...)}.
-     * Pre-resolved resumed decisions bypass the predicate.
-     */
-    public static AgentInterceptor suspendOn(Predicate<AgentInterceptor.ToolCall> predicate) {
-        Objects.requireNonNull(predicate, "predicate");
-        return AgentInterceptor.aroundTool((call, next) -> {
-            if (call.resumedDecision() != null) return next.proceed(call);
-            if (!predicate.test(call)) return next.proceed(call);
-            return ToolResult.suspended(
-                    "Suspended by policy for tool \"" + call.toolCall().name() + "\"",
-                    Map.of(
-                            "toolCallId", call.toolCall().id(),
-                            "tool", call.toolCall().name(),
-                            "reason", "policy"));
         });
     }
 
@@ -171,7 +151,7 @@ public final class Interceptors {
                             verdict.complete(null);
                             return;
                         }
-                        String reason = "Input guard failed: " + ToolBatch.messageOf(t);
+                        String reason = "Input guard failed: " + messageOf(t);
                         verdict.complete(reason);
                         call.cancellation().cancel();
                     } finally {
@@ -223,29 +203,13 @@ public final class Interceptors {
 
             private static String awaitVerdict(CompletableFuture<String> verdict, CancellationToken cancel) {
                 if (verdict.isDone()) return verdict.getNow(null);
-                cancel.throwIfCancelled();
-                CompletableFuture<String> race = new CompletableFuture<>();
-                verdict.whenComplete((v, err) -> {
-                    if (err != null) race.completeExceptionally(err);
-                    else race.complete(v);
-                });
-                try (CancellationToken.Subscription ignored = cancel.onCancel(() -> race.cancel(false))) {
-                    return race.get();
-                } catch (CancellationException e) {
+                try {
+                    return cancel.await(verdict);
+                } catch (JiException e) {
                     if (verdict.isDone() && !verdict.isCompletedExceptionally()) {
                         return verdict.getNow(null);
                     }
-                    throw new JiException(JiException.Code.ABORTED, "Aborted waiting for input guard", e);
-                } catch (InterruptedException e) {
-                    if (verdict.isDone() && !verdict.isCompletedExceptionally()) {
-                        Thread.currentThread().interrupt();
-                        return verdict.getNow(null);
-                    }
-                    Thread.currentThread().interrupt();
-                    throw new JiException(JiException.Code.ABORTED, "Interrupted waiting for input guard", e);
-                } catch (ExecutionException e) {
-                    throw new JiException(
-                            JiException.Code.GUARDRAIL, "Input guard failed: " + ToolBatch.messageOf(e.getCause()));
+                    throw e;
                 }
             }
 
@@ -281,9 +245,9 @@ public final class Interceptors {
     }
 
     /**
-     * Caches successful results of {@code readOnly} tools per session with bounded LRU eviction and
-     * TTL expiration, automatically invalidating that session's cache whenever any mutating
-     * (non-{@code readOnly}) tool runs.
+     * Caches successful plain ({@link ToolResult.Effect.None}) results of {@code readOnly} tools
+     * per session with bounded LRU eviction and TTL expiration, automatically invalidating that
+     * session's cache whenever any mutating (non-{@code readOnly}) tool runs.
      */
     public static AgentInterceptor cacheReadOnlyTools(Duration ttl, int maxEntries) {
         return cacheReadOnlyTools(
@@ -294,9 +258,9 @@ public final class Interceptors {
     }
 
     /**
-     * Caches successful results of tools matching {@code cacheable} per session with bounded LRU
-     * eviction and TTL expiration, automatically invalidating that session's cache whenever any
-     * non-cacheable tool runs.
+     * Caches successful plain ({@link ToolResult.Effect.None}) results of tools matching
+     * {@code cacheable} per session with bounded LRU eviction and TTL expiration, invalidating that
+     * session's cache whenever any non-cacheable tool runs.
      */
     public static AgentInterceptor cacheReadOnlyTools(
             Duration ttl, int maxEntries, Predicate<AgentInterceptor.ToolCall> cacheable) {
@@ -309,7 +273,10 @@ public final class Interceptors {
 
         ReentrantLock lock = new ReentrantLock();
         long ttlNanos = ttl.toNanos();
+        Map<String, Long> invalidationGen = new ConcurrentHashMap<>();
         LinkedHashMap<CacheKey, CachedEntry> lru = new LinkedHashMap<>(16, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
             @Override
             protected boolean removeEldestEntry(Map.Entry<CacheKey, CachedEntry> eldest) {
                 return size() > maxEntries;
@@ -324,6 +291,7 @@ public final class Interceptors {
             if (!isCacheable) {
                 lock.lock();
                 try {
+                    invalidationGen.merge(scope, 1L, Long::sum);
                     Iterator<Map.Entry<CacheKey, CachedEntry>> it =
                             lru.entrySet().iterator();
                     while (it.hasNext()) {
@@ -336,8 +304,10 @@ public final class Interceptors {
             }
             CacheKey cacheKey = new CacheKey(scope, call.toolCall().name(), JsonCodec.write(call.arguments()));
             long now = System.nanoTime();
+            long genBefore;
             lock.lock();
             try {
+                genBefore = invalidationGen.getOrDefault(scope, 0L);
                 CachedEntry hit = lru.get(cacheKey);
                 if (hit != null && hit.expiresAtNanos() > now) return hit.result();
                 if (hit != null) lru.remove(cacheKey);
@@ -345,10 +315,12 @@ public final class Interceptors {
                 lock.unlock();
             }
             ToolResult result = next.proceed(call);
-            if (result != null && !result.isError()) {
+            if (result != null && !result.isError() && result.effect() instanceof ToolResult.Effect.None) {
                 lock.lock();
                 try {
-                    lru.put(cacheKey, new CachedEntry(result, System.nanoTime() + ttlNanos));
+                    if (invalidationGen.getOrDefault(scope, 0L) == genBefore) {
+                        lru.put(cacheKey, new CachedEntry(result, System.nanoTime() + ttlNanos));
+                    }
                 } finally {
                     lock.unlock();
                 }
@@ -374,8 +346,9 @@ public final class Interceptors {
                 return ToolResult.error(fallback);
             }
             ToolResult result = next.proceed(call);
-            if (result != null && !result.isError())
+            if (result != null && !result.isError() && result.effect() instanceof ToolResult.Effect.None) {
                 completed.add(call.toolCall().name());
+            }
             return result;
         });
     }
@@ -550,5 +523,10 @@ public final class Interceptors {
         int head = (keep * 2) / 3;
         int tail = keep - head;
         return text.substring(0, head) + marker + text.substring(text.length() - tail);
+    }
+
+    private static String messageOf(Throwable t) {
+        String m = t.getMessage();
+        return m != null && !m.isBlank() ? m : t.getClass().getSimpleName();
     }
 }

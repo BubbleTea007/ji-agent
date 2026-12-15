@@ -10,10 +10,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.Prompt;
@@ -22,9 +25,13 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.ThinkingLevel;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
+import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.Handoff;
 import io.github.bubbletea007.ji.core.ToolResult;
+import io.github.bubbletea007.ji.session.SessionManager;
+import io.github.bubbletea007.ji.session.SessionStore;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,6 +39,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JiEvalTest {
 
     record VerdictDto(String label, int score) {}
+
+    record StepDetails(int step, String env) {}
 
     @Test
     void mockChatModelScriptsThinkingToolsStructuredErrorsAndRecordsRequests() {
@@ -311,12 +320,156 @@ class JiEvalTest {
         assertThat(modelCalls).hasValue(2);
         assertThat(toolCalls).hasValue(1);
 
-        Agent replayer = Agent.builder(Vcr.model(null, modelCassette, Vcr.Mode.REPLAY))
+        Agent replayer = Agent.builder(Vcr.replayModel(modelCassette))
                 .tool(lookup)
                 .interceptor(Vcr.tools(toolCassette, Vcr.Mode.REPLAY))
                 .build();
         assertThat(replayer.run("fetch").text()).isEqualTo("final-ok");
         assertThat(modelCalls).hasValue(2);
         assertThat(toolCalls).hasValue(1);
+    }
+
+    @Test
+    void recordingToolsPreservesSuspendAndDetailsAndSkipsOccurrenceOnException(@TempDir Path tempDir) {
+        Path toolCassette = tempDir.resolve("suspend-tools.jsonl");
+        AtomicInteger attempts = new AtomicInteger();
+
+        AgentTool<Map<String, Object>> gate = AgentTool.ofMap(
+                "approve_deploy",
+                "Requires durable approval",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw new JiException(JiException.Code.INVALID_CONFIG, "transient config glitch");
+                    }
+                    return ToolResult.suspended("waiting approval", Map.of("ticket", "T-42"))
+                            .withDetails(Map.of("step", 2, "env", "prod"));
+                });
+
+        // 1) First call fails with non-swallowed INVALID_CONFIG (must NOT advance occurrence),
+        //    second call succeeds with Suspend + details and records at occurrence 0.
+        RecordingTools recorder = RecordingTools.record(toolCassette);
+        Agent recAgent = Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("tc-1", "approve_deploy", Map.of("id", "1"))
+                        .enqueueToolCall("tc-2", "approve_deploy", Map.of("id", "1")))
+                .tool(gate)
+                .interceptor(recorder)
+                .build();
+        try (SessionManager recSessions =
+                SessionManager.builder(recAgent, SessionStore.inMemory()).build()) {
+            assertThatThrownBy(() -> recSessions.open("s-err").run("deploy 1"))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.INVALID_CONFIG));
+            AgentResponse suspended = recSessions.open("s-ok").run("deploy 1");
+            assertThat(suspended.isSuspended()).isTrue();
+        }
+        assertThat(attempts).hasValue(2);
+
+        // 2) Replay matches occurrence 0 cleanly and preserves Suspend effect + metadata + details.
+        RecordingTools replayer = RecordingTools.replay(toolCassette);
+        AtomicInteger replayHits = new AtomicInteger();
+        AgentTool<Map<String, Object>> neverCalled = AgentTool.ofMap(
+                "approve_deploy",
+                "Requires durable approval",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> {
+                    replayHits.incrementAndGet();
+                    return ToolResult.text("should not run");
+                });
+        var captured = new ArrayList<ToolResult>();
+        Agent replayAgent = Agent.builder(
+                        MockChatModel.create().enqueueToolCall("tc-3", "approve_deploy", Map.of("id", "1")))
+                .tool(neverCalled)
+                .interceptor(new AgentInterceptor() {
+                    @Override
+                    public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+                        ToolResult res = next.proceed(call);
+                        captured.add(res);
+                        return res;
+                    }
+                })
+                .interceptor(replayer)
+                .build();
+        try (SessionManager replaySessions =
+                SessionManager.builder(replayAgent, SessionStore.inMemory()).build()) {
+            AgentResponse replayed = replaySessions.open("s-replay").run("deploy 1");
+            assertThat(replayed.isSuspended()).isTrue();
+        }
+        assertThat(replayHits).hasValue(0);
+        assertThat(captured).singleElement().satisfies(tr -> {
+            assertThat(tr.text()).isEqualTo("waiting approval");
+            assertThat(tr.effect())
+                    .isInstanceOfSatisfying(
+                            ToolResult.Effect.Suspend.class,
+                            s -> assertThat(s.metadata()).containsEntry("ticket", "T-42"));
+            assertThat(tr.detailsAs(StepDetails.class)).contains(new StepDetails(2, "prod"));
+        });
+
+        // 3) MockChatModel.reset() clears fallbackHandler as well as queued responses & requests.
+        MockChatModel resettable = MockChatModel.create().onRequest((ctx, opts) -> Message.assistant("fallback"));
+        assertThat(resettable.complete(Prompt.of("hi")).text()).isEqualTo("fallback");
+        resettable.reset();
+        assertThat(resettable.callCount()).isZero();
+        assertThatThrownBy(() -> resettable.complete(Prompt.of("hi"))).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void evalMetadataMergeJsonReportCompositeGradersJudgePromptAndCancellation() {
+        // 1) Case.withMetadata merges incrementally rather than overwriting.
+        Eval.Case evalCase = Eval.Case.of("c1", "What is 2+2?", "4")
+                .withMetadata(Map.of("domain", "math"))
+                .withMetadata(Map.of("tier", "smoke"));
+        assertThat(evalCase.metadata()).containsEntry("domain", "math").containsEntry("tier", "smoke");
+
+        // 2) Judge receives temperature=0.0 and XML-delimited output & tool outputs.
+        List<ChatOptions> judgeOpts = new ArrayList<>();
+        List<String> judgePrompts = new ArrayList<>();
+        MockChatModel judge = MockChatModel.create().onRequest((prompt, opts) -> {
+            judgeOpts.add(opts);
+            judgePrompts.add(((Message.User) prompt.messages().getLast()).text());
+            return Message.assistant("{\"score\":0.95,\"reason\":\"Exact\"}");
+        });
+
+        AgentTool<Map<String, Object>> calc = AgentTool.ofMap(
+                "calc", "Calculator", Schema.emptyObject(), (args, ctx) -> ToolResult.text("computed=4"));
+        Agent agent = Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("t1", "calc", Map.of())
+                        .enqueueText("4"))
+                .tool(calc)
+                .build();
+
+        Eval.Report report = Eval.suite("json-and-graders")
+                .target(agent)
+                .grader(Grader.allOf(Grader.exactMatchExpected(), Grader.containsExpected()))
+                .grader(Grader.anyOf(Grader.contains("nope"), Grader.contains("4")))
+                .grader(Grader.llmJudge(judge, "Must match expected answer"))
+                .addCase(evalCase)
+                .run()
+                .assertAllPassed();
+
+        assertThat(judgeOpts)
+                .singleElement()
+                .extracting(ChatOptions::temperature)
+                .isEqualTo(0.0);
+        assertThat(judgePrompts).singleElement().asString().contains("<agent_output>", "<tool_outputs>", "computed=4");
+
+        // 3) Report.toJson() emits structured valid JSON.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> json = JsonCodec.read(report.toJson(), Map.class);
+        assertThat(json)
+                .containsEntry("suiteName", "json-and-graders")
+                .containsEntry("total", 1)
+                .containsEntry("passed", 1);
+
+        // 4) Pre-cancelled suite aborts with JiException(ABORTED).
+        CancellationToken cancelled = new CancellationToken();
+        cancelled.cancel();
+        assertThatThrownBy(() -> Eval.suite("cancelled-suite")
+                        .target(Agent.of(MockChatModel.create().enqueueText("ok")))
+                        .addCase("c", "hi")
+                        .cancellation(cancelled)
+                        .run())
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.ABORTED));
     }
 }

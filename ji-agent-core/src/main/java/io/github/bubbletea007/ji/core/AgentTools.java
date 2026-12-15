@@ -48,25 +48,62 @@ public final class AgentTools {
 
     public static List<AgentTool<?>> discover(Object target) {
         Objects.requireNonNull(target, "target");
+        return discover(target, target.getClass());
+    }
+
+    /**
+     * Discovers {@link Tool} methods using {@code metadataType} for annotation inspection while
+     * invoking methods through {@code target}. Useful for JDK dynamic proxies where {@code @Tool}
+     * lives on the target implementation class rather than the proxied interface.
+     */
+    public static List<AgentTool<?>> discover(Object target, Class<?> metadataType) {
+        Objects.requireNonNull(target, "target");
+        Class<?> metaClass = metadataType == null ? target.getClass() : metadataType;
+        Class<?> proxyClass = target.getClass();
         Map<String, AgentTool<?>> byName = new LinkedHashMap<>();
-        Method[] methods = target.getClass().getMethods();
+        Method[] methods = metaClass.getMethods();
         Arrays.sort(
                 methods,
                 Comparator.comparing(Method::getName).thenComparing(m -> Arrays.toString(m.getParameterTypes())));
         for (Method m : methods) {
             if (m.isBridge() || m.isSynthetic()) continue;
-            Method meta = findAnnotated(target.getClass(), m);
+            Method meta = findAnnotated(metaClass, m);
             if (meta == null) continue;
-            AgentTool<Map<String, Object>> tool =
-                    bind(target, resolveInvocable(m, meta), meta, meta.getAnnotation(Tool.class));
+            Method invocable = resolveInvocableOnTarget(proxyClass, metaClass, m, meta);
+            AgentTool<Map<String, Object>> tool = bind(target, invocable, meta, meta.getAnnotation(Tool.class));
             if (byName.putIfAbsent(tool.name(), tool) != null) {
                 throw new JiException(
                         JiException.Code.INVALID_CONFIG,
-                        "Duplicate @Tool name '" + tool.name() + "' on "
-                                + target.getClass().getName());
+                        "Duplicate @Tool name '" + tool.name() + "' on " + metaClass.getName());
             }
         }
         return List.copyOf(byName.values());
+    }
+
+    private static Method resolveInvocableOnTarget(
+            Class<?> targetClass, Class<?> metaClass, Method concrete, Method meta) {
+        if (targetClass == metaClass || metaClass.isAssignableFrom(targetClass)) {
+            return resolveInvocable(concrete, meta);
+        }
+        try {
+            return resolveInvocable(targetClass.getMethod(concrete.getName(), concrete.getParameterTypes()), meta);
+        } catch (NoSuchMethodException e) {
+            for (Method candidate : targetClass.getMethods()) {
+                if (!candidate.isBridge()
+                        && !candidate.isSynthetic()
+                        && candidate.getName().equals(concrete.getName())
+                        && candidate.getParameterCount() == concrete.getParameterCount()
+                        && isErasureMatch(candidate.getParameterTypes(), concrete.getParameterTypes())) {
+                    return resolveInvocable(candidate, meta);
+                }
+            }
+            throw new JiException(
+                    JiException.Code.INVALID_CONFIG,
+                    "@Tool method '" + concrete.getName() + "' on " + metaClass.getName()
+                            + " is not exposed by proxy " + targetClass.getName()
+                            + "; declare @Tool on the interface or use CGLIB class-based proxying",
+                    e);
+        }
     }
 
     private static Method resolveInvocable(Method concrete, Method meta) {
