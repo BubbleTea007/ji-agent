@@ -229,6 +229,7 @@ public final class Compactor implements AgentInterceptor {
                 case Content.ToolCall tc ->
                     tokens += estimateTextTokens(tc.name()) + estimateTextTokens(JsonCodec.write(tc.arguments()));
                 case Content.Image ignored -> tokens += 1_000;
+                case Content.Document ignored -> tokens += 2_000;
             }
         }
         return tokens;

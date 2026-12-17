@@ -190,6 +190,16 @@ public final class JsonCodec {
                         "redacted",
                         th.redacted());
             case Content.Image img -> obj("type", "image", "data", img.data(), "mimeType", img.mimeType());
+            case Content.Document doc ->
+                obj(
+                        "type",
+                        "document",
+                        "data",
+                        doc.data(),
+                        "mimeType",
+                        doc.mimeType(),
+                        "filename",
+                        doc.filename().isEmpty() ? null : doc.filename());
             case Content.ToolCall tc ->
                 obj("type", "toolCall", "id", tc.id(), "name", tc.name(), "arguments", tc.arguments());
         };
@@ -207,6 +217,7 @@ public final class JsonCodec {
             case "text" -> decodeText(m);
             case "thinking" -> decodeThinking(m);
             case "image" -> decodeImage(m);
+            case "document" -> decodeDocument(m);
             case "toolCall" -> decodeToolCall(m);
             default -> throw new JiException(JiException.Code.INVALID_JSON, "Unknown Content type: " + type);
         };
@@ -296,6 +307,12 @@ public final class JsonCodec {
 
     private static Content.Image decodeImage(Map<String, Object> m) {
         return new Content.Image(requireStr(m, "data"), requireStr(m, "mimeType"));
+    }
+
+    private static Content.Document decodeDocument(Map<String, Object> m) {
+        String mime = str(m.get("mimeType"));
+        String filename = str(m.get("filename"));
+        return new Content.Document(requireStr(m, "data"), mime == null ? "" : mime, filename == null ? "" : filename);
     }
 
     @SuppressWarnings("unchecked")
@@ -404,6 +421,7 @@ public final class JsonCodec {
         mod.addSerializer(Content.Text.class, contentSer);
         mod.addSerializer(Content.Thinking.class, contentSer);
         mod.addSerializer(Content.Image.class, contentSer);
+        mod.addSerializer(Content.Document.class, contentSer);
         mod.addSerializer(Content.ToolCall.class, contentSer);
         mod.addDeserializer(Content.class, objectDeserializer(JsonCodec::decodeContent));
         mod.addDeserializer(
@@ -413,6 +431,9 @@ public final class JsonCodec {
                 objectDeserializer(raw -> decodeThinking(requireObject(raw, "Content.Thinking"))));
         mod.addDeserializer(
                 Content.Image.class, objectDeserializer(raw -> decodeImage(requireObject(raw, "Content.Image"))));
+        mod.addDeserializer(
+                Content.Document.class,
+                objectDeserializer(raw -> decodeDocument(requireObject(raw, "Content.Document"))));
         mod.addDeserializer(
                 Content.ToolCall.class,
                 objectDeserializer(raw -> decodeToolCall(requireObject(raw, "Content.ToolCall"))));

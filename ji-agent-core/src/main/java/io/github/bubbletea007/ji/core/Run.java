@@ -42,25 +42,28 @@ import io.github.bubbletea007.ji.core.AgentInterceptor.TurnOutcome;
  * ({@code Run -> Turn -> Model -> Tool}) with native peer-to-peer {@link Handoff} support.
  */
 final class Run {
-    static final RunContext.Key<UsageSink> USAGE_SINK_KEY = RunContext.Key.of("ji.internal.usageSink");
-    static final RunContext.Key<String> USAGE_PREFIX_KEY = RunContext.Key.of("ji.internal.usagePrefix");
+    static final RunContext.Key<UsageSink> USAGE_SINK_KEY = RunContext.Key.local("ji.internal.usageSink");
+    static final RunContext.Key<String> USAGE_PREFIX_KEY = RunContext.Key.local("ji.internal.usagePrefix");
 
     record Config(
             ChatOptions options,
             List<AgentTool<?>> extraTools,
             List<AgentInterceptor> extraInterceptors,
             List<Consumer<AgentEvent>> eventListeners,
+            Map<RunContext.Key<?>, Object> initialContext,
             CancellationToken cancellation,
             String parentToolCallId,
             UsageSink usageSink,
             String sourcePrefix,
             SessionCheckpoint resumeFrom) {
-        static final Config EMPTY = new Config(null, List.of(), List.of(), List.of(), null, null, null, "", null);
+        static final Config EMPTY =
+                new Config(null, List.of(), List.of(), List.of(), Map.of(), null, null, null, "", null);
 
         Config {
             extraTools = extraTools == null ? List.of() : List.copyOf(extraTools);
             extraInterceptors = extraInterceptors == null ? List.of() : List.copyOf(extraInterceptors);
             eventListeners = eventListeners == null ? List.of() : List.copyOf(eventListeners);
+            initialContext = initialContext == null ? Map.of() : Map.copyOf(initialContext);
             sourcePrefix = sourcePrefix == null ? "" : sourcePrefix;
         }
 
@@ -70,6 +73,7 @@ final class Run {
                     extraTools,
                     extraInterceptors,
                     eventListeners,
+                    initialContext,
                     updated,
                     parentToolCallId,
                     usageSink,
@@ -86,6 +90,7 @@ final class Run {
                     updatedTools,
                     updatedInterceptors,
                     eventListeners,
+                    initialContext,
                     cancellation,
                     parentToolCallId,
                     usageSink,
@@ -156,6 +161,7 @@ final class Run {
             totalUsage.set(resumeFrom.totalRunUsage());
             resumeFrom.runUsageByKey().forEach((key, usage) -> usageBreakdown.put(key, new AtomicReference<>(usage)));
         }
+        this.runContext.putAllUnchecked(config.initialContext());
         this.runContext.set(
                 USAGE_SINK_KEY,
                 (source, provider, modelId, usage) -> recordUsage(source, provider, modelId, usage, true));

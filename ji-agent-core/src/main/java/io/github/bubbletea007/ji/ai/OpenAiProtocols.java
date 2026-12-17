@@ -270,22 +270,23 @@ final class OpenAiProtocols {
                                             .toList()));
                 }
                 case Message.ToolResult ignored -> {
-                    List<Content> deferredImages = new ArrayList<>();
+                    List<Content> deferredMedia = new ArrayList<>();
                     while (i < messages.size() && messages.get(i) instanceof Message.ToolResult tr) {
-                        boolean hasImage = tr.content().stream().anyMatch(Content.Image.class::isInstance);
+                        boolean hasMedia = tr.content().stream()
+                                .anyMatch(b -> b instanceof Content.Image || b instanceof Content.Document);
                         String text = sanitize(tr.text());
-                        if (hasImage) {
-                            if (text.isEmpty()) text = "[Image attached from tool " + tr.toolName() + "]";
+                        if (hasMedia) {
+                            if (text.isEmpty()) text = "[Attachment from tool " + tr.toolName() + "]";
                             tr.content().stream()
-                                    .filter(Content.Image.class::isInstance)
-                                    .forEach(deferredImages::add);
+                                    .filter(b -> b instanceof Content.Image || b instanceof Content.Document)
+                                    .forEach(deferredMedia::add);
                         }
                         out.add(Map.of("role", "tool", "tool_call_id", tr.toolCallId(), "content", text));
                         i++;
                     }
                     i--;
-                    if (!deferredImages.isEmpty()) {
-                        out.add(Map.of("role", "user", "content", mapParts(deferredImages, false)));
+                    if (!deferredMedia.isEmpty()) {
+                        out.add(Map.of("role", "user", "content", mapParts(deferredMedia, false)));
                     }
                 }
             }
@@ -337,14 +338,45 @@ final class OpenAiProtocols {
             if (c instanceof Content.Text t) {
                 parts.add(Map.of("type", responses ? "input_text" : "text", "text", sanitize(t.text())));
             } else if (c instanceof Content.Image img) {
-                String url = "data:" + img.mimeType() + ";base64," + img.data();
+                String url =
+                        img.isUrl() ? img.data() : HttpChatModel.toDataUri(img.data(), img.mimeType(), "image/png");
                 parts.add(
                         responses
                                 ? Map.of("type", "input_image", "detail", "auto", "image_url", url)
                                 : Map.of("type", "image_url", "image_url", Map.of("url", url)));
+            } else if (c instanceof Content.Document doc) {
+                String filename = defaultFilename(doc);
+                if (responses) {
+                    if (doc.isUrl()) {
+                        parts.add(Map.of("type", "input_file", "file_url", doc.data()));
+                    } else {
+                        String dataUri = HttpChatModel.toDataUri(doc.data(), doc.mimeType(), "application/pdf");
+                        parts.add(Map.of("type", "input_file", "filename", filename, "file_data", dataUri));
+                    }
+                } else {
+                    if (doc.isUrl()) {
+                        parts.add(Map.of(
+                                "type",
+                                "file",
+                                "file",
+                                obj(
+                                        "file_url",
+                                        doc.data(),
+                                        "filename",
+                                        doc.filename().isBlank() ? null : doc.filename())));
+                    } else {
+                        String dataUri = HttpChatModel.toDataUri(doc.data(), doc.mimeType(), "application/pdf");
+                        parts.add(Map.of("type", "file", "file", Map.of("filename", filename, "file_data", dataUri)));
+                    }
+                }
             }
         }
         return parts;
+    }
+
+    private static String defaultFilename(Content.Document doc) {
+        if (!doc.filename().isBlank()) return doc.filename();
+        return "application/pdf".equalsIgnoreCase(doc.mimeType()) ? "document.pdf" : "document";
     }
 
     /**

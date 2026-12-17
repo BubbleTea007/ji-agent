@@ -59,7 +59,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.5.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -324,14 +324,22 @@ AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
         Agent.OutputMode.AUTO);
 ```
 
-### 4.5 多模态消息
+### 4.5 多模态消息（图片、PDF 与文档）
+
+`Content` 在 OpenAI（Responses / Chat）、Anthropic 与 Gemini 三套协议上统一支持原始字节、Base64、`data:` URI 与远端 URL（`http/https/gs`），并自动通过 PNG/JPEG/GIF/WebP/`%PDF-` 文件头魔数、`data:` 头或常见扩展名推断 `mimeType`，绝大多数场景无需手传：
 
 ```java
 Message userMsg = Message.user(List.of(
-        Content.text("描述这张图片中的内容"),
-        Content.image(base64Data, "image/png")));
+        Content.text("审核这份发票和收据"),
+        Content.pdf(pdfBytes, "invoice.pdf"),                 // application/pdf
+        Content.pdf("https://cdn.example.com/contract.pdf"),  // URL PDF（自动提取文件名）
+        Content.image(pngBytes),                              // 魔数自动识别 image/png
+        Content.image("https://cdn.example.com/receipt.png"), // URL 图片
+        Content.document(csvBytes, "ledger.csv")));           // 扩展名自动识别 text/csv
 AgentResponse resp = agent.run(List.of(userMsg));
 ```
+
+遇到生僻格式无法自动推断时，使用显式重载兜底（如 `Content.image(bytes, "image/avif")`、`Content.document(bytes, "application/custom", "file.bin")`）。
 
 ---
 
@@ -341,8 +349,11 @@ AgentResponse resp = agent.run(List.of(userMsg));
 
 ```java
 CancellationToken cancel = new CancellationToken();
+RunContext.Key<String> TENANT_ID = RunContext.Key.of("tenantId"); // 自动透传至并发工具与子 Agent
+RunContext.Key<String> LOCAL_TAG = RunContext.Key.local("local"); // 仅限单次 Run 隔离
 
 AgentResponse response = agent.stream("分析当前架构")
+        .context(TENANT_ID, "acme")
         .onText(System.out::print)
         .onThinking(chunk -> System.out.print("[thinking] " + chunk))
         .onToolCall(tc -> System.out.println("\n[call] " + tc.name()))
@@ -356,6 +367,8 @@ AgentResponse response = agent.stream("分析当前架构")
 // 异步执行（基于虚拟线程，cancel(true) 会联动取消底层 CancellationToken）
 CompletableFuture<AgentResponse> future = agent.stream("后台任务").completeAsync();
 ```
+
+> **可信单次调用上下文（`RunContext`）**：切勿将租户 ID、用户 ID 或鉴权主体作为 LLM 工具参数传入，也不要在并行虚拟线程工具中依赖 `ThreadLocal`。通过 `AgentStream.context(key, value)` 注入可信业务属性后，会自动透传至 `@Tool`（可直接声明 `RunContext` 或 `AgentTool.Context` 参数）、`Agent.asTool(...)` 与异步 `Subagents`；中间件内部状态请使用 `RunContext.Key.local(...)` 严格隔离。
 
 > **执行器、诊断出口与取消订阅**：`Agent.Builder.executor(Executor)`（默认虚拟线程执行器）同时接管 `completeAsync()` 与并行工具执行——在 Spring 中注入可传播上下文的 TaskExecutor，即可跨异步边界保留 MDC、`SecurityContext` 与 Micrometer Observation 上下文。Spring Boot 4 的 `ji.agent.executor-mode` 默认 `auto`，仅当 `spring.threads.virtual.enabled=true` 时使用 Boot 的 `applicationTaskExecutor`；未开虚拟线程但依赖 `TaskDecorator` 传播上下文的应用应显式设 `executor-mode: spring`（AUTO 刻意不回退到任意有界 Executor）。`Agent.Builder.onError(Consumer<Throwable>)` 承接被故障隔离的事件监听器/观察者异常（默认 no-op），使零日志依赖的生产环境仍可诊断。`CancellationToken.onCancel(...)` 返回 `CancellationToken.Subscription`，以 try-with-resources 关闭即可解绑监听。
 
@@ -683,15 +696,25 @@ AcpServer.builder(sessionManager)
 * **`RecordingChatModel`**：VCR 风格 JSONL 磁带录制/回放包装器（`record`、`replay`、`auto`），冻结模型响应，支持按请求 SHA-256 指纹匹配（`Vcr.MatchMode.BY_REQUEST`，天然支持并发）与顺序回放（`Vcr.MatchMode.SEQUENTIAL`）。
 * **`RecordingTools`**：与 `RecordingChatModel` 镜像对称的工具级 VCR 拦截器（`record`、`replay`、`auto`、`.onlyTools(...)`、`.excludeTools(...)`），冻结外部工具 I/O，用同一份生产快照离线回归新 Prompt、新模型或新压缩策略。
 * **`Grader`**：可组合 `@FunctionalInterface`，内置输出检查（`contains`、`matches`、`exactMatch`）、工具轨迹检查（`calledTool`、`notCalledTool`、`calledToolsInOrder`、`toolArgumentsMatch`、`noToolErrors`）、预算检查（`withinTurns`、`withinTokens`、`withinDuration`）以及结构化大模型裁判（`llmJudge(judgeModel, rubric, passThreshold)`）。
-* **`Eval`**：基于虚拟线程的并发数据集执行器（支持 `.target(AgentRunner)` 或自定义 `.task(Function<Eval.Case, AgentResponse>)`），生成带可读 `summary()`（含 `cacheHit%`）与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
+* **`Eval`**：基于虚拟线程的并发数据集执行器（支持 `.target(AgentRunner)` 或自定义 `.task(Function<Eval.Case, AgentResponse>)`），原生支持单轮、多轮（`history`）及多模态（`Message.User input`）用例，生成带可读 `summary()`（含 `cacheHit%`）与 `assertPassRate(double)` / `assertAllPassed()` 门禁断言的 `Eval.Report`。
+* **`SessionReplay`**：直接消费线上导出的 JSONL 会话日志（`fromJsonl`、`fromPath`、`fromEntries`），自动还原 `Compaction` 视图并按任意用户轮次或条目 ID 切片（`sliceLastTurn`、`sliceAtTurn`、`sliceAtEntry`），提供线程安全、零副作用的历史工具回放拦截器（`toolInterceptor()` 严格 fail-closed、`toolInterceptorWithFallback()` 未命中时走实时兜底）。
 
 ```java
+// 将线上翻车的 JSONL 会话 5 行变成确定性 CI 回归用例
+SessionReplay replay = SessionReplay.fromPath(Path.of("fixtures/bad-case-42.jsonl"));
+SessionReplay.Slice slice = replay.sliceLastTurn();
+
+Agent candidate = productionAgent.toBuilder()
+        .systemPrompt(improvedPrompt)
+        .interceptor(slice.toolInterceptor()) // 复用历史工具输出，零线上副作用
+        .build();
+
 Eval.Report report = Eval.suite("support-eval")
-        .target(triage)
+        .target(candidate)
         .grader(Grader.noToolErrors())
         .grader(Grader.withinTurns(5))
         .grader(Grader.llmJudge(judgeModel, "回答准确且礼貌"))
-        .addCase("refund", "订单 #42 重复扣款", Grader.calledToolsInOrder("transfer_to_billing", "refund"))
+        .addCase(slice.toCase("prod-bug-42", Grader.calledTool("lookup_order"), Grader.notContains("幻觉")))
         .addCase("faq", "退货周期几天？", Grader.contains("7 天"))
         .concurrency(4)
         .run()
@@ -925,14 +948,14 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 
 ### 11.2 多租户与安全检查清单
 
-1. **共享不可变 `Agent`，按请求隔离可变态**：`Agent` 不可变且线程安全，适合作为单例复用；租户专属工具、拦截器、`ChatOptions` 或 `CancellationToken` 应通过每次调用的 `agent.stream(...).tools(...).interceptor(...).cancellation(...)`（或独立的 `AgentSession`）注入。
+1. **共享不可变 `Agent`，按请求隔离可变态**：`Agent` 不可变且线程安全，适合作为单例复用；可信调用方身份（`tenantId`/`userId`）通过 `agent.stream(...).context(TENANT_ID, tenantId)` 注入（无 `ThreadLocal` 依赖、自动透传并发工具与子 Agent），租户专属工具、拦截器、`ChatOptions` 或 `CancellationToken` 同理按单次调用传入。
 2. **租户工作区目录隔离**：使用 `Workspace tenantWs = baseWorkspace.resolve(tenantId)` 派生租户子工作区（会自动校验 `tenantId` 防止路径穿越，并隔离工作区文件与 `.ji/sessions`），同时保持默认 `confine = true`，阻止软链接与 `..` 逃逸出租户目录。
 3. **最小权限工具与 `bash` 隔离**：生产环境默认使用 `Workspace.of(root)`（`ToolsMode.READ_ONLY`）。显式开启 `ToolsMode.ALL` 时务必注意：`bash` 工具在宿主机进程内执行（敏感环境变量默认已剥离，见 §8.1），但**不提供操作系统级沙箱**——应配合 `Approval` / `AgentInterceptor.guardTool(...)` 进行人工审批或命令拦截，并在容器 / microVM / 独立低权限 Worker 中运行。
 4. **切勿跨租户共享可变缓存**：`Interceptors.cacheReadOnlyTools(...)` 会在内存中缓存只读工具返回结果，必须按租户或按 `AgentSession` 隔离实例，切勿注册为跨租户全局单例。
 5. **配置硬预算护栏**：在 `Agent.builder()` 或 `application.yml` 的 `ji.agent.*` 中显式设定 `maxTurns`、`runTimeout`、`maxTotalTokens` 与 `maxHandoffs`，确保异常死循环或恶意输入按预期以 `JiException.Code.BUDGET_EXCEEDED` 或 `TIMEOUT` 终止。
 6. **凭据与日志脱敏**：在自定义 `HttpInterceptor` 或 `AgentEvent.Listener` 中切勿打印原始 API Key 或租户鉴权头；租户链路追踪头建议通过 `HttpInterceptor` 或模型级静态 `headers` 透传。
 
-### 11.3 已知边界与限制（0.4.0）
+### 11.3 已知边界与限制（0.5.0）
 
 * **`JsonlSessionStore` 耐久性与并发边界**：采用单 JVM 分段锁叠加跨进程 `FileChannel.lock()` 全路径互斥，并在 JVM 异常崩溃后自动截断修复末尾残缺行；逐条 `fsync` 默认关闭以保证吞吐，强耐久场景可通过 `new JsonlSessionStore(dir, true)` 或 `ji.session.fsync: true` 显式开启。`appendIfLeaf(...)` 仅提供单写主机 O(1) 尾部条件追加，不提供跨主机分布式 fence。
 * **MCP 能力范围**：`McpPlugin` 目前聚焦于 MCP **Tools**（`listTools`/`callTool`、annotations、分页及无状态 `2026-07-28` 回退），暂未集成 MCP resources、prompts、roots、sampling、elicitation。

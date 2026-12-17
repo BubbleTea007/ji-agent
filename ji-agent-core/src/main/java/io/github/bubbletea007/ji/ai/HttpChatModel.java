@@ -388,6 +388,20 @@ final class HttpChatModel implements ChatModel {
         }
     }
 
+    static String toDataUri(String data, String mimeType, String fallbackMime) {
+        if (data.regionMatches(true, 0, "data:", 0, 5)) return data;
+        String mime = (mimeType == null || mimeType.isBlank()) ? fallbackMime : mimeType;
+        return "data:" + mime + ";base64," + data;
+    }
+
+    static String toRawBase64(String data) {
+        if (data.regionMatches(true, 0, "data:", 0, 5)) {
+            int comma = data.indexOf(',');
+            if (comma >= 0) return data.substring(comma + 1);
+        }
+        return data;
+    }
+
     /** Classifies transient inline SSE/gateway error frames eligible for pre-first-delta retry. */
     static boolean isRetryableStreamError(String type, String code, String message) {
         String t = type == null ? "" : type.toLowerCase(Locale.ROOT);

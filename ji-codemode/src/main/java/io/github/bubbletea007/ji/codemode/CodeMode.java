@@ -34,7 +34,7 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
     public static final int DEFAULT_INLINE_DECLARATION_LIMIT = 20;
 
     /** Per-run JSON store backing {@code store(key, value)} / {@code load(key)} across turns. */
-    public static final RunContext.Key<Map<String, Object>> STORE_KEY = RunContext.Key.of("ji.codemode.store");
+    public static final RunContext.Key<Map<String, Object>> STORE_KEY = RunContext.Key.local("ji.codemode.store");
 
     private static final Schema CODEMODE_SCHEMA = Schema.object()
             .required(
@@ -188,18 +188,35 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
             throw new IllegalStateException(res.text().isBlank() ? "Tool '" + toolName + "' failed." : res.text());
         }
         List<Map<String, Object>> images = new ArrayList<>();
+        List<Map<String, Object>> documents = new ArrayList<>();
         for (Content block : res.content()) {
             if (block instanceof Content.Image img) {
                 images.add(JsonCodec.obj("type", "image", "data", img.data(), "mimeType", img.mimeType()));
+            } else if (block instanceof Content.Document doc) {
+                documents.add(JsonCodec.obj(
+                        "type",
+                        "document",
+                        "data",
+                        doc.data(),
+                        "mimeType",
+                        doc.mimeType(),
+                        "filename",
+                        doc.filename().isBlank() ? null : doc.filename()));
             }
         }
-        if (images.isEmpty()) {
+        if (images.isEmpty() && documents.isEmpty()) {
             return res.text();
         }
-        if (res.text().isBlank() && images.size() == 1) {
-            return images.getFirst();
+        if (res.text().isBlank() && images.size() + documents.size() == 1) {
+            return !images.isEmpty() ? images.getFirst() : documents.getFirst();
         }
-        return JsonCodec.obj("text", res.text(), "images", images);
+        return JsonCodec.obj(
+                "text",
+                res.text(),
+                "images",
+                images.isEmpty() ? null : images,
+                "documents",
+                documents.isEmpty() ? null : documents);
     }
 
     private static ToolResult formatSuccessResult(CodeSandbox.Result result) {

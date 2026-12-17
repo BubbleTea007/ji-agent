@@ -33,7 +33,7 @@ Durable sessions · Human-in-the-loop approvals · Agent Skills (`SKILL.md`) · 
 
 ```text
 $ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
-io.github.bubbletea007:ji-agent-core:jar:0.4.0
+io.github.bubbletea007:ji-agent-core:jar:0.5.0
 \- tools.jackson.core:jackson-databind:jar:3.3.1:compile
    +- com.fasterxml.jackson.core:jackson-annotations:jar:2.23:compile
    \- tools.jackson.core:jackson-core:jar:3.3.1:compile
@@ -72,8 +72,8 @@ agent.stream("Audit order #42 and refund if duplicated.")
 * **KV-cache-first, Code Mode & progressive discovery** — Canonical sorted JSON serialization and prompt prefix caching out of the box; `ToolSearch`, `agentskills.io` `Skills` (`SKILL.md` + BM25 `search_skills`), sandboxed `ji-codemode` (`Promise.all` tool orchestration), and async Virtual-Thread `Subagents` keep large workflows compact and fast.
 * **Durable sessions & human-in-the-loop approvals** — Linear append-only JSONL journals with crash-tail self-healing, prefix `fork()`, non-destructive CJK-aware `Compactor`, and `Approval.durable()` suspend/resume across process restarts.
 * **4-stage composable middleware** — Symmetric `Run → Turn → Model → Tool` around-interception (`AgentInterceptor`) with built-in guardrails (`parallelGuard`, `loopGuard`, `softLanding`, `verifyBeforeFinish`, `offloadToolOutput`, `cacheReadOnlyTools`, `escalateModel`).
-* **Full protocol & IDE reach** — Native OpenAI (Responses & Chat), Anthropic, Gemini, OpenAI-compatible vendors (DeepSeek / OpenRouter), standalone MCP (`Session` + `Stateless`), and zero-dependency ACP v1 for JetBrains IDEs & Zed.
-* **Built for Java 21 & Spring Boot 4** — Virtual Threads, `sealed interface` and `record` domain models, deterministic VCR testing & CI evaluation (`ji-eval`), and declarative `ji.*` Spring Boot 4 auto-configuration.
+* **Full protocol & IDE reach** — Native OpenAI (Responses & Chat), Anthropic, Gemini, OpenAI-compatible vendors (DeepSeek / OpenRouter) with images & PDF documents (`Content.image`/`pdf`/`document`), standalone MCP (`Session` + `Stateless`), and zero-dependency ACP v1 for JetBrains IDEs & Zed.
+* **Built for Java 21 & Spring Boot 4** — Virtual Threads, `sealed interface` and `record` domain models, `RunContext` trusted context propagation across parallel tools & subagents, deterministic VCR & production JSONL `SessionReplay` CI evaluation (`ji-eval`), and declarative `ji.*` Spring Boot 4 auto-configuration.
 
 <details>
 <summary>Deep dive: runtime guarantees &amp; ArchUnit boundaries</summary>
@@ -94,7 +94,7 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
@@ -107,7 +107,7 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.5.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

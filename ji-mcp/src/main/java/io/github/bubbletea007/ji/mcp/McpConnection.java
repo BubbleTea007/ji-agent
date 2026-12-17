@@ -61,10 +61,6 @@ public interface McpConnection extends AutoCloseable {
                 protocol = protocol == null ? Protocol.AUTO : protocol;
             }
 
-            public Stdio(String name, String command, List<String> args, Map<String, String> env, Duration timeout) {
-                this(name, command, args, env, timeout, Protocol.AUTO);
-            }
-
             public static Stdio of(String name, String command, String... args) {
                 return new Stdio(name, command, List.of(args), Map.of(), DEFAULT_TIMEOUT, Protocol.AUTO);
             }
@@ -109,15 +105,6 @@ public interface McpConnection extends AutoCloseable {
                     throw new IllegalArgumentException("timeout must be positive");
                 }
                 protocol = protocol == null ? Protocol.AUTO : protocol;
-            }
-
-            public Http(
-                    String name,
-                    String url,
-                    Map<String, String> headers,
-                    Supplier<Map<String, String>> headerSupplier,
-                    Duration timeout) {
-                this(name, url, headers, headerSupplier, timeout, Protocol.AUTO);
             }
 
             public static Http of(String name, String url) {

@@ -302,7 +302,7 @@ public interface Grader {
         return (c, res) -> {
             StringBuilder prompt = new StringBuilder();
             prompt.append("<rubric>\n").append(rubric).append("\n</rubric>\n\n");
-            prompt.append("<user_input>\n").append(c.input()).append("\n</user_input>\n\n");
+            prompt.append("<user_input>\n").append(c.inputText()).append("\n</user_input>\n\n");
             if (c.expected() != null && !c.expected().isBlank()) {
                 prompt.append("<expected_answer>\n").append(c.expected()).append("\n</expected_answer>\n\n");
             }

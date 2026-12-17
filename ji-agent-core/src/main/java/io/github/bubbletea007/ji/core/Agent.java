@@ -206,6 +206,7 @@ public final class Agent implements AgentRunner {
                             ? "tool:" + name
                             : parentPrefix + "/tool:" + name;
                     AgentStream s = stream(input.task())
+                            .inheritContext(ctx.runContext())
                             .cancellation(ctx.cancellation())
                             .parentToolCallId(ctx.toolCallId())
                             .onText(ctx::emitProgress)

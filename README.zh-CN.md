@@ -33,7 +33,7 @@
 
 ```text
 $ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
-io.github.bubbletea007:ji-agent-core:jar:0.4.0
+io.github.bubbletea007:ji-agent-core:jar:0.5.0
 \- tools.jackson.core:jackson-databind:jar:3.3.1:compile
    +- com.fasterxml.jackson.core:jackson-annotations:jar:2.23:compile
    \- tools.jackson.core:jackson-core:jar:3.3.1:compile
@@ -72,8 +72,8 @@ agent.stream("审计订单 #42，若存在重复扣款则发起退款。")
 * **KV-Cache 优先、Code Mode 与渐进式发现** — 全协议规范键序 JSON 序列化与提示词前缀缓存；内置 `ToolSearch`、`agentskills.io` 规范 `Skills`（`SKILL.md` + BM25 `search_skills`）、异步虚拟线程 `Subagents`，以及独立沙箱 `ji-codemode`（`Promise.all` 并发编排），复杂多工具任务不撑爆上下文。
 * **持久化会话与人机审批挂起/恢复** — 线性追加式 JSONL 日志（尾行自愈、前缀 `fork()`）、CJK 精准估算的无损 `Compactor`，以及支持跨进程重启恢复的 `Approval.durable()`。
 * **四阶段可组合拦截器** — 对称 `Run → Turn → Model → Tool` 环绕拦截链，内置生产级护栏（`parallelGuard`、`loopGuard`、`softLanding`、`verifyBeforeFinish`、`offloadToolOutput`、`cacheReadOnlyTools`、`escalateModel`）。
-* **全协议与 IDE 原生接入** — 支持 OpenAI（Responses / Chat）、Anthropic、Gemini 与 DeepSeek / OpenRouter 等兼容厂商；独立 `ji-mcp`（Session + Stateless）与零额外依赖 `ji-acp`（直连 JetBrains IDE 与 Zed）。
-* **原生 Java 21、VCR 评测与 Spring Boot 4** — 虚拟线程、`sealed interface` 与 `record` 领域模型、双向 VCR 录制回放评估套件（`ji-eval`），以及声明式 `ji.*` Spring Boot 4 自动装配。
+* **全协议与 IDE 原生接入** — 支持 OpenAI（Responses / Chat）、Anthropic、Gemini 与 DeepSeek / OpenRouter 等兼容厂商，原生支持图片与 PDF/文档多模态（`Content.image`/`pdf`/`document`）；独立 `ji-mcp`（Session + Stateless）与零额外依赖 `ji-acp`（直连 JetBrains IDE 与 Zed）。
+* **原生 Java 21、VCR/JSONL 回放评测与 Spring Boot 4** — 虚拟线程、`sealed interface` 与 `record` 领域模型、跨并发工具与子 Agent 的可信 `RunContext` 透传、双向 VCR 与生产 JSONL `SessionReplay` 回归评估套件（`ji-eval`），以及声明式 `ji.*` Spring Boot 4 自动装配。
 
 <details>
 <summary>深入查看：运行时契约与安全边界</summary>
@@ -94,7 +94,7 @@ agent.stream("审计订单 #42，若存在重复扣款则发起退款。")
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
@@ -107,7 +107,7 @@ agent.stream("审计订单 #42，若存在重复扣款则发起退款。")
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.5.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

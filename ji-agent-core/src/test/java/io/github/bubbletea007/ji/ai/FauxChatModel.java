@@ -93,6 +93,7 @@ public final class FauxChatModel implements ChatModel {
                 }
                 case Content.ToolCall tc -> emit.accept(new AssistantEvent.ToolCallEnd(tc));
                 case Content.Image ignored -> {}
+                case Content.Document ignored -> {}
             }
         }
         return reply;

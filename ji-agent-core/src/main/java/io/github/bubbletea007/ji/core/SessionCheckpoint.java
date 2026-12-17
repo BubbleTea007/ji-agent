@@ -117,6 +117,7 @@ public record SessionCheckpoint(
             if (messages == null) return TailKind.EMPTY;
             for (int i = messages.size() - 1; i >= 0; i--) {
                 Message message = messages.get(i);
+                if (Compaction.isSummaryMessage(message)) continue;
                 if (message instanceof Message.User) return TailKind.USER;
                 if (message instanceof Message.ToolResult) return TailKind.TOOL_RESULT;
                 if (message instanceof Message.Assistant) return TailKind.ASSISTANT;

@@ -1,7 +1,9 @@
 package io.github.bubbletea007.ji.core;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -30,6 +32,7 @@ public final class AgentStream {
     private final List<Consumer<AgentEvent>> eventListeners = new ArrayList<>();
     private final List<AgentTool<?>> extraTools = new ArrayList<>();
     private final List<AgentInterceptor> extraInterceptors = new ArrayList<>();
+    private final Map<RunContext.Key<?>, Object> initialContext = new LinkedHashMap<>();
     private ChatOptions optionOverrides;
     private CancellationToken cancellation;
     private String parentToolCallId;
@@ -106,6 +109,20 @@ public final class AgentStream {
 
     public AgentStream interceptor(AgentInterceptor i) {
         extraInterceptors.add(Objects.requireNonNull(i));
+        return this;
+    }
+
+    /** Seeds a typed attribute into this run's {@link RunContext} (propagated to tools and nested runs). */
+    public <T> AgentStream context(RunContext.Key<T> key, T value) {
+        Objects.requireNonNull(key, "key");
+        if (value == null) initialContext.remove(key);
+        else initialContext.put(key, value);
+        return this;
+    }
+
+    /** Copies all {@link RunContext.Key#inheritable()} attributes from {@code parent} into this run's initial context. */
+    public AgentStream inheritContext(RunContext parent) {
+        if (parent != null) initialContext.putAll(parent.inheritableSnapshot());
         return this;
     }
 
@@ -197,6 +214,7 @@ public final class AgentStream {
                 List.copyOf(extraTools),
                 List.copyOf(extraInterceptors),
                 List.copyOf(eventListeners),
+                Map.copyOf(initialContext),
                 cancellation,
                 parentToolCallId,
                 usageSink,

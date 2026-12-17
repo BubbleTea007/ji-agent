@@ -59,7 +59,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.4.0</version>
+      <version>0.5.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -324,14 +324,22 @@ AgentResponse.Structured<List<ReviewReport>> listRes = agent.run(
         Agent.OutputMode.AUTO);
 ```
 
-### 4.5 Multimodal Input
+### 4.5 Multimodal Input (Images, PDFs & Documents)
+
+`Content` supports inline bytes, base64, `data:` URIs, and remote URLs (`http/https/gs`) uniformly across OpenAI (Responses & Chat), Anthropic, and Gemini — auto-detecting PNG/JPEG/GIF/WebP/`%PDF-` magic bytes, `data:` headers, and common extensions so `mimeType` can be omitted in almost all cases:
 
 ```java
 Message userMsg = Message.user(List.of(
-        Content.text("Describe this image"),
-        Content.image(base64Data, "image/png")));
+        Content.text("Audit this invoice and receipt"),
+        Content.pdf(pdfBytes, "invoice.pdf"),                 // application/pdf
+        Content.pdf("https://cdn.example.com/contract.pdf"),  // URL PDF (auto filename)
+        Content.image(pngBytes),                              // auto image/png via magic bytes
+        Content.image("https://cdn.example.com/receipt.png"), // URL image
+        Content.document(csvBytes, "ledger.csv")));           // auto text/csv via extension
 AgentResponse resp = agent.run(List.of(userMsg));
 ```
+
+For uncommon formats where MIME type cannot be inferred, pass it explicitly (`Content.image(bytes, "image/avif")`, `Content.document(bytes, "application/custom", "file.bin")`).
 
 ---
 
@@ -341,8 +349,11 @@ AgentResponse resp = agent.run(List.of(userMsg));
 
 ```java
 CancellationToken cancel = new CancellationToken();
+RunContext.Key<String> TENANT_ID = RunContext.Key.of("tenantId"); // inheritable across tools & subagents
+RunContext.Key<String> LOCAL_TAG = RunContext.Key.local("local"); // strictly scoped to one run
 
 AgentResponse response = agent.stream("Analyze the architecture")
+        .context(TENANT_ID, "acme")
         .onText(System.out::print)
         .onThinking(chunk -> System.out.print("[thinking] " + chunk))
         .onToolCall(tc -> System.out.println("\n[call] " + tc.name()))
@@ -356,6 +367,8 @@ AgentResponse response = agent.stream("Analyze the architecture")
 // Runs on a virtual thread; future.cancel(true) cancels the linked CancellationToken
 CompletableFuture<AgentResponse> future = agent.stream("Background task").completeAsync();
 ```
+
+> **Trusted per-run `RunContext`**: Never pass caller identity (`tenantId`, `userId`, auth principal) as LLM tool arguments or rely on `ThreadLocal` across parallel virtual-thread tools. Seed trusted attributes via `AgentStream.context(key, value)` — they propagate automatically into `@Tool` methods (declaring either `RunContext` or `AgentTool.Context`), `Agent.asTool(...)`, and async `Subagents`, while `RunContext.Key.local(...)` keeps middleware-internal state strictly isolated to a single run.
 
 > **Executor, diagnostics & cancellation subscriptions**: `Agent.Builder.executor(Executor)` (default: a virtual-thread executor) backs `completeAsync()` as well as parallel tool execution — in Spring, supply a context-propagating `TaskExecutor` to preserve MDC, `SecurityContext`, and Micrometer Observation context across async boundaries. Spring Boot 4 `ji.agent.executor-mode` defaults to `auto`, which uses Boot's `applicationTaskExecutor` only when `spring.threads.virtual.enabled=true`; applications that rely on a `TaskDecorator` for context propagation without virtual threads should set `executor-mode: spring` explicitly (AUTO deliberately does not adopt arbitrary bounded Executors). `Agent.Builder.onError(Consumer<Throwable>)` receives exceptions thrown by fault-isolated event listeners/observers (default: no-op) so production failures stay diagnosable without a logging framework in core. `CancellationToken.onCancel(...)` returns a `CancellationToken.Subscription`; close it (try-with-resources) to unregister the listener.
 
@@ -683,15 +696,25 @@ Add the optional `io.github.bubbletea007:ji-eval` module (zero extra runtime dep
 * **`RecordingChatModel`**: VCR-style JSONL cassette wrapper (`record`, `replay`, `auto`) freezing LLM replies with `Vcr.MatchMode.BY_REQUEST` (SHA-256 request fingerprint, concurrency-safe) and `Vcr.MatchMode.SEQUENTIAL`.
 * **`RecordingTools`**: symmetric VCR-style `AgentInterceptor` (`record`, `replay`, `auto`, `.onlyTools(...)`, `.excludeTools(...)`) freezing external tool I/O so new prompts, models, or compaction policies can be evaluated offline against identical real-world snapshots.
 * **`Grader`**: composable `@FunctionalInterface` with built-in output graders (`contains`, `matches`, `exactMatch`), tool trajectory graders (`calledTool`, `notCalledTool`, `calledToolsInOrder`, `toolArgumentsMatch`, `noToolErrors`), budget graders (`withinTurns`, `withinTokens`, `withinDuration`), and structured LLM-as-a-Judge (`llmJudge(judgeModel, rubric, passThreshold)`).
-* **`Eval`**: concurrent virtual-thread dataset runner (`.target(AgentRunner)` or custom `.task(Function<Eval.Case, AgentResponse>)`) producing `Eval.Report` with ASCII `summary()` (including `cacheHit%`) and `assertPassRate(double)` / `assertAllPassed()`.
+* **`Eval`**: concurrent virtual-thread dataset runner (`.target(AgentRunner)` or custom `.task(Function<Eval.Case, AgentResponse>)`) supporting single-turn, multi-turn (`history`), and multimodal (`Message.User input`) cases, producing `Eval.Report` with ASCII `summary()` (including `cacheHit%`) and `assertPassRate(double)` / `assertAllPassed()`.
+* **`SessionReplay`**: loads production JSONL transcripts (`fromJsonl`, `fromPath`, `fromEntries`) with compaction-aware projection, slices right before any user turn (`sliceLastTurn`, `sliceAtTurn`, `sliceAtEntry`), and provides thread-safe zero-side-effect tool replay interceptors (`toolInterceptor()` strict fail-closed and `toolInterceptorWithFallback()`).
 
 ```java
+// Turn a production bad-case JSONL transcript into a deterministic CI regression test
+SessionReplay replay = SessionReplay.fromPath(Path.of("fixtures/bad-case-42.jsonl"));
+SessionReplay.Slice slice = replay.sliceLastTurn();
+
+Agent candidate = productionAgent.toBuilder()
+        .systemPrompt(improvedPrompt)
+        .interceptor(slice.toolInterceptor()) // replays recorded tool outputs; zero live side effects
+        .build();
+
 Eval.Report report = Eval.suite("support-eval")
-        .target(triage)
+        .target(candidate)
         .grader(Grader.noToolErrors())
         .grader(Grader.withinTurns(5))
         .grader(Grader.llmJudge(judgeModel, "Accurate and polite"))
-        .addCase("refund", "Invoice #42 charged twice", Grader.calledToolsInOrder("transfer_to_billing", "refund"))
+        .addCase(slice.toCase("prod-bug-42", Grader.calledTool("lookup_order"), Grader.notContains("hallucinated")))
         .addCase("faq", "Return policy?", Grader.contains("7 days"))
         .concurrency(4)
         .run()
@@ -925,14 +948,14 @@ For raw HTTP transport metrics (status codes, retry counts, provider `request-id
 
 ### 11.2 Multi-Tenant & Security Checklist
 
-1. **Share immutable `Agent`, isolate per-request state**: `Agent` is immutable and thread-safe—register it as a singleton and pass tenant-scoped tools, interceptors, `ChatOptions`, or `CancellationToken` per call via `agent.stream(...).tools(...).interceptor(...).cancellation(...)` (or via a per-session `AgentSession`).
+1. **Share immutable `Agent`, isolate per-request state**: `Agent` is immutable and thread-safe—register it as a singleton and pass trusted caller identity (`tenantId`/`userId`) via `agent.stream(...).context(TENANT_ID, tenantId)` (propagated across parallel tools and subagents without `ThreadLocal`), along with any per-call tools, interceptors, `ChatOptions`, or `CancellationToken`.
 2. **Isolate tenant workspaces**: derive per-tenant roots with `Workspace tenantWs = baseWorkspace.resolve(tenantId)` (which validates `tenantId` against path traversal and isolates both workspace files and `.ji/sessions`). Keep `confine = true` (default) so symlinks and `..` cannot escape the tenant root.
 3. **Least-privilege tools & `bash` sandboxing**: keep `Workspace.of(root)` (`ToolsMode.READ_ONLY`) as the default. When opting into `ToolsMode.ALL`, note that `bash` runs in the host process (with sensitive env vars stripped by default — see §8.1) but is **not** an OS sandbox—always gate destructive tools with `Approval` / `AgentInterceptor.guardTool(...)` and run `bash` inside a container, microVM, or dedicated unprivileged worker.
 4. **Never share mutable caches across tenants**: `Interceptors.cacheReadOnlyTools(...)` memoizes read-only tool outputs in memory. Scope cache instances per tenant or per `AgentSession`, never as a global singleton across unrelated tenants.
 5. **Enforce hard budgets**: configure `maxTurns`, `runTimeout`, `maxTotalTokens`, and `maxHandoffs` on `Agent.builder()` (or `ji.agent.*` in `application.yml`) so runaway loops or adversarial prompts terminate predictably with `JiException.Code.BUDGET_EXCEEDED` or `TIMEOUT`.
 6. **Protect secrets and headers**: never log raw API keys or tenant auth tokens in `HttpInterceptor` or `AgentEvent.Listener`; pass per-request tenant correlation headers cleanly via `HttpInterceptor` or per-model static `headers`.
 
-### 11.3 Known Limitations (0.4.0)
+### 11.3 Known Limitations (0.5.0)
 
 * **`JsonlSessionStore` durability & concurrency**: Combines per-JVM stripe locks with cross-process `FileChannel.lock()` mutual exclusion across all read/write paths and self-heals a truncated trailing line after an abrupt JVM crash. Per-append `fsync` is opt-in (`new JsonlSessionStore(dir, true)` / `ji.session.fsync: true`) and disabled by default for throughput. `appendIfLeaf(...)` provides local O(1) tail conditional append, not cross-host distributed fencing.
 * **MCP scope**: `McpPlugin` exposes MCP **tools** (`listTools`/`callTool`, annotations, pagination, stateless `2026-07-28` fallback). MCP resources, prompts, roots, sampling, and elicitation are not currently integrated.

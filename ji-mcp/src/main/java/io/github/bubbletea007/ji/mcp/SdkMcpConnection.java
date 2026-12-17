@@ -106,7 +106,8 @@ final class SdkMcpConnection {
         try {
             McpSyncClient built = McpClient.sync(buildLegacyTransport(config))
                     .requestTimeout(config.timeout())
-                    .clientInfo(new McpSchema.Implementation("ji-agent", CLIENT_VERSION))
+                    .clientInfo(McpSchema.Implementation.builder("ji-agent", CLIENT_VERSION)
+                            .build())
                     .build();
             client = built;
             runCancellable(cancel, "initialize MCP server '" + config.name() + "'", () -> {
@@ -428,7 +429,7 @@ final class SdkMcpConnection {
                         .jsonMapper(JSON)
                         .requestBuilder(reqBuilder);
                 if (http.headerSupplier() != null) {
-                    tb.httpRequestCustomizer((builder, method, uri, body, ctx) -> {
+                    tb.addHttpRequestCustomizer((builder, method, uri, body, ctx) -> {
                         Map<String, String> dynamic = http.headerSupplier().get();
                         if (dynamic != null) dynamic.forEach(builder::setHeader);
                     });

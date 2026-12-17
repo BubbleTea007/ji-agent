@@ -47,7 +47,7 @@ public final class Skills implements AgentPlugin {
     public static final String SEARCH_TOOL_NAME = "search_skills";
 
     /** Per-run set of activated skill names stored in {@link RunContext} (zero {@link ThreadLocal}). */
-    public static final RunContext.Key<Set<String>> ACTIVATED_KEY = RunContext.Key.of("ji.skills.activated");
+    public static final RunContext.Key<Set<String>> ACTIVATED_KEY = RunContext.Key.local("ji.skills.activated");
 
     private static final String SLASH_PREFIX = "/skill:";
 

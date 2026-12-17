@@ -229,7 +229,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                                 respBody);
                         parts.add(Map.of("functionResponse", fnResp));
                         for (Content c : tr.content()) {
-                            if (c instanceof Content.Image img) parts.add(inlineImage(img));
+                            if (c instanceof Content.Image img) parts.add(mediaPart(img));
+                            else if (c instanceof Content.Document doc) parts.add(documentPart(doc));
                         }
                         i++;
                     }
@@ -247,7 +248,9 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
             if (c instanceof Content.Text t && !t.text().isEmpty()) {
                 parts.add(Map.of("text", sanitize(t.text())));
             } else if (c instanceof Content.Image img) {
-                parts.add(inlineImage(img));
+                parts.add(mediaPart(img));
+            } else if (c instanceof Content.Document doc) {
+                parts.add(documentPart(doc));
             }
         }
         return parts;
@@ -280,7 +283,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                 case Content.Text t -> {
                     if (!t.text().isEmpty()) parts.add(Map.of("text", sanitize(t.text())));
                 }
-                case Content.Image img -> parts.add(inlineImage(img));
+                case Content.Image img -> parts.add(mediaPart(img));
+                case Content.Document doc -> parts.add(documentPart(doc));
                 case Content.ToolCall tc -> {
                     Map<String, Object> fc = obj(
                             "id", tc.id().isBlank() ? null : tc.id(),
@@ -294,8 +298,21 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         return parts;
     }
 
-    private static Map<String, Object> inlineImage(Content.Image img) {
-        return Map.of("inlineData", Map.of("mimeType", img.mimeType(), "data", img.data()));
+    private static Map<String, Object> mediaPart(Content.Image img) {
+        if (img.isUrl()) {
+            return Map.of(
+                    "fileData",
+                    obj("mimeType", img.mimeType().isBlank() ? null : img.mimeType(), "fileUri", img.data()));
+        }
+        return Map.of("inlineData", Map.of("mimeType", img.mimeType(), "data", HttpChatModel.toRawBase64(img.data())));
+    }
+
+    private static Map<String, Object> documentPart(Content.Document doc) {
+        String mime = doc.mimeType().isBlank() ? "application/pdf" : doc.mimeType();
+        if (doc.isUrl()) {
+            return Map.of("fileData", obj("mimeType", mime, "fileUri", doc.data()));
+        }
+        return Map.of("inlineData", Map.of("mimeType", mime, "data", HttpChatModel.toRawBase64(doc.data())));
     }
 
     @SuppressWarnings("unchecked")

@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -18,9 +19,12 @@ import java.util.function.Function;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JsonCodec;
+import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
+import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentRunner;
+import io.github.bubbletea007.ji.core.AgentSession;
 
 /**
  * Lightweight, JUnit-agnostic agent evaluation suite runner executing datasets concurrently on
@@ -33,32 +37,81 @@ public final class Eval {
         return new SuiteBuilder(name);
     }
 
-    /** Single immutable evaluation test case. */
-    public record Case(String name, String input, String expected, Map<String, Object> metadata, List<Grader> graders) {
+    /**
+     * Single immutable evaluation test case supporting text or multimodal {@link Message.User}
+     * inputs and optional prior conversation {@code history}.
+     */
+    public record Case(
+            String name,
+            List<Message> history,
+            Message.User input,
+            String expected,
+            Map<String, Object> metadata,
+            List<Grader> graders) {
         public Case {
             Objects.requireNonNull(name, "name");
+            history = history == null ? List.of() : List.copyOf(history);
             Objects.requireNonNull(input, "input");
             metadata = JsonCodec.immutableMap(metadata);
             graders = graders == null ? List.of() : List.copyOf(graders);
         }
 
+        public String inputText() {
+            return input.text();
+        }
+
         public static Case of(String name, String input, Grader... graders) {
-            return new Case(name, input, null, Map.of(), graderList(graders));
+            return new Case(
+                    name,
+                    List.of(),
+                    Message.user(Objects.requireNonNull(input, "input")),
+                    null,
+                    Map.of(),
+                    graderList(graders));
         }
 
         public static Case of(String name, String input, String expected, Grader... graders) {
-            return new Case(name, input, expected, Map.of(), graderList(graders));
+            return new Case(
+                    name,
+                    List.of(),
+                    Message.user(Objects.requireNonNull(input, "input")),
+                    expected,
+                    Map.of(),
+                    graderList(graders));
+        }
+
+        public static Case of(String name, List<Message> history, String input, Grader... graders) {
+            return new Case(
+                    name,
+                    history,
+                    Message.user(Objects.requireNonNull(input, "input")),
+                    null,
+                    Map.of(),
+                    graderList(graders));
+        }
+
+        public static Case of(String name, List<Message> history, Message.User input, Grader... graders) {
+            return new Case(name, history, input, null, Map.of(), graderList(graders));
+        }
+
+        public static Case of(
+                String name, List<Message> history, Message.User input, String expected, Grader... graders) {
+            return new Case(name, history, input, expected, Map.of(), graderList(graders));
+        }
+
+        public Case withHistory(List<Message> updatedHistory) {
+            return new Case(name, updatedHistory, input, expected, metadata, graders);
         }
 
         public Case withMetadata(Map<String, Object> extra) {
             if (extra == null || extra.isEmpty()) return this;
             Map<String, Object> merged = new LinkedHashMap<>(metadata);
             merged.putAll(extra);
-            return new Case(name, input, expected, merged, graders);
+            return new Case(name, history, input, expected, merged, graders);
         }
 
         public Case withGraders(Grader... extra) {
-            return new Case(name, input, expected, metadata, combineGraders(graders, graderList(extra)));
+            return new Case(name, history, input, expected, metadata, combineGraders(graders, graderList(extra)));
         }
     }
 
@@ -244,7 +297,18 @@ public final class Eval {
 
         public SuiteBuilder target(AgentRunner runner) {
             Objects.requireNonNull(runner, "runner");
-            this.executor = c -> runner.run(c.input());
+            this.executor = c -> {
+                if (c.history().isEmpty()) return runner.run(List.of(c.input()));
+                if (runner instanceof Agent agent) {
+                    try (AgentSession session = agent.newSession("eval-" + UUID.randomUUID(), c.history())) {
+                        return session.run(List.of(c.input()));
+                    }
+                }
+                List<Message> messages = new ArrayList<>(c.history().size() + 1);
+                messages.addAll(c.history());
+                messages.add(c.input());
+                return runner.run(messages);
+            };
             return this;
         }
 

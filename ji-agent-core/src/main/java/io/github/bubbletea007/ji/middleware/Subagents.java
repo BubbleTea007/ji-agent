@@ -53,7 +53,7 @@ public final class Subagents implements AgentPlugin {
     public static final int DEFAULT_MAX_TOTAL_SPAWNS = 16;
     public static final int DEFAULT_MAX_RESULT_CHARS = 32_000;
 
-    private static final RunContext.Key<RunScope> SCOPE_KEY = RunContext.Key.of("ji.subagents.scope");
+    private static final RunContext.Key<RunScope> SCOPE_KEY = RunContext.Key.local("ji.subagents.scope");
 
     /** Named specialist subagent specification. */
     public record Spec(String name, String description, Agent agent) {
@@ -235,9 +235,9 @@ public final class Subagents implements AgentPlugin {
                                 "Unknown subagent '" + agentName + "'. Available: " + String.join(", ", valid));
                     }
                     if (!existingId.isEmpty()) {
-                        return scope.continueTask(existingId, spec, taskPrompt);
+                        return scope.continueTask(existingId, spec, taskPrompt, ctx.runContext());
                     }
-                    return scope.spawnTask(spec, taskPrompt);
+                    return scope.spawnTask(spec, taskPrompt, ctx.runContext());
                 });
     }
 
@@ -356,7 +356,7 @@ public final class Subagents implements AgentPlugin {
             this.eventListener = eventListener;
         }
 
-        ToolResult spawnTask(Spec spec, String prompt) {
+        ToolResult spawnTask(Spec spec, String prompt, RunContext parentContext) {
             if (closed.get() || parentCancel.isCancelled()) {
                 throw new JiException(JiException.Code.ABORTED, "Parent run is cancelled.");
             }
@@ -369,12 +369,12 @@ public final class Subagents implements AgentPlugin {
             SubagentTask task = new SubagentTask(taskId, spec, session);
             tasks.put(taskId, task);
             taskOrder.add(taskId);
-            launchExecution(task, prompt);
+            launchExecution(task, prompt, parentContext);
             return ToolResult.text(JsonCodec.write(
                     JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
         }
 
-        ToolResult continueTask(String taskId, Spec spec, String prompt) {
+        ToolResult continueTask(String taskId, Spec spec, String prompt, RunContext parentContext) {
             if (closed.get() || parentCancel.isCancelled()) {
                 throw new JiException(JiException.Code.ABORTED, "Parent run is cancelled.");
             }
@@ -395,15 +395,17 @@ public final class Subagents implements AgentPlugin {
                 task.revertFailedContinuation();
                 return ToolResult.error("Subagent spawn limit reached (max " + maxTotalSpawns + " per run).");
             }
-            launchExecution(task, prompt);
+            launchExecution(task, prompt, parentContext);
             return ToolResult.text(JsonCodec.write(
                     JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
         }
 
-        private void launchExecution(SubagentTask task, String prompt) {
+        private void launchExecution(SubagentTask task, String prompt, RunContext parentContext) {
             CancellationToken taskCancel = defaultSubagentTimeout != null
                     ? CancellationToken.withTimeout(defaultSubagentTimeout, parentCancel)
                     : CancellationToken.linked(parentCancel);
+            var childStream =
+                    task.session.stream(prompt).inheritContext(parentContext).cancellation(taskCancel);
             CompletableFuture<TaskSnapshot> completion = new CompletableFuture<>();
             long startedNanos = System.nanoTime();
             task.startTurn(taskCancel, completion, startedNanos);
@@ -419,8 +421,7 @@ public final class Subagents implements AgentPlugin {
                     acquired = true;
                     taskCancel.throwIfCancelled();
 
-                    AgentResponse response =
-                            task.session.stream(prompt).cancellation(taskCancel).complete();
+                    AgentResponse response = childStream.complete();
 
                     long elapsed = elapsedMs(startedNanos);
                     if (response.isError()) {

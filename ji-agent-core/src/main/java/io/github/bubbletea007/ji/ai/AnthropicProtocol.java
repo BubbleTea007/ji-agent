@@ -198,12 +198,37 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 case Content.Text t -> {
                     if (!t.text().isEmpty()) out.add(Map.of("type", "text", "text", sanitize(t.text())));
                 }
-                case Content.Image img ->
-                    out.add(Map.of(
+                case Content.Image img -> {
+                    Map<String, Object> source = img.isUrl()
+                            ? Map.of("type", "url", "url", img.data())
+                            : Map.of(
+                                    "type",
+                                    "base64",
+                                    "media_type",
+                                    img.mimeType(),
+                                    "data",
+                                    HttpChatModel.toRawBase64(img.data()));
+                    out.add(Map.of("type", "image", "source", source));
+                }
+                case Content.Document doc -> {
+                    String mime = doc.mimeType().isBlank() ? "application/pdf" : doc.mimeType();
+                    Map<String, Object> source = doc.isUrl()
+                            ? Map.of("type", "url", "url", doc.data())
+                            : Map.of(
+                                    "type",
+                                    "base64",
+                                    "media_type",
+                                    mime,
+                                    "data",
+                                    HttpChatModel.toRawBase64(doc.data()));
+                    out.add(obj(
                             "type",
-                            "image",
+                            "document",
+                            "title",
+                            doc.filename().isBlank() ? null : doc.filename(),
                             "source",
-                            Map.of("type", "base64", "media_type", img.mimeType(), "data", img.data())));
+                            source));
+                }
                 case Content.Thinking th -> {
                     if (!includeThinking) break;
                     if (th.redacted() && th.signature() != null) {

@@ -40,8 +40,14 @@ public record Compaction(
         details = JsonCodec.deepCopyMap(details);
     }
 
+    private static final String SUMMARY_PREFIX = "[Conversation summary]\n";
+
     public static Message summaryMessage(String summary) {
-        return Message.user("[Conversation summary]\n" + summary);
+        return Message.user(SUMMARY_PREFIX + summary);
+    }
+
+    static boolean isSummaryMessage(Message message) {
+        return message instanceof Message.User u && u.text().startsWith(SUMMARY_PREFIX);
     }
 
     /** Applies this compaction to an in-memory message list, preserving the tail from {@code keepFromIndex}. */

@@ -4,6 +4,26 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-17
+
+### Added
+- **Trusted per-run `RunContext` entry & parent-to-child propagation**: `AgentStream.context(Key<T>, T)` and `AgentStream.inheritContext(RunContext)` seed per-request business attributes (such as `tenantId`, `userId`, or auth principals) without relying on `ThreadLocal`. `RunContext.Key.of(...)` keys propagate automatically across parallel virtual-thread tool batches, `Agent.asTool(...)`, and async `Subagents` (`spawn_agent` + continuation), while `RunContext.Key.local(...)` isolates per-run middleware state (`Interceptors`, `Skills`, `Subagents`, `CodeMode`, `Run`). `@Tool` methods now also accept `RunContext` directly as an injected parameter alongside `AgentTool.Context`.
+- **Native PDF/document blocks & zero-config MIME auto-detection (`Content`)**: Added `Content.Document(data, mimeType, filename)` and unified `Content.image(...)`, `Content.pdf(...)`, and `Content.document(...)` factories over `byte[] bytes` and `String source` (base64, `data:` URI, or `http/https/gs` URL). Automatically detects PNG/JPEG/GIF/WebP/`%PDF-` magic bytes, `data:` MIME headers, and common document/image extensions across OpenAI (Responses `input_file`/`input_image` & Chat Completions `file`/`image_url`), Anthropic (`document`/`image` base64 & URL), Gemini (`inlineData`/`fileData`), `JsonCodec`, `Compactor`, and `CodeMode`.
+- **Multi-turn & production JSONL regression replay (`ji-eval`)**: Added `SessionReplay` (`fromJsonl`, `fromPath`, `fromEntries`) with compaction-aware projection, turn/entry slicing (`sliceLastTurn`, `sliceAtTurn`, `sliceAtEntry`), and thread-safe zero-side-effect tool replay interceptors (`toolInterceptor()` strict fail-closed and `toolInterceptorWithFallback()`). Upgraded `Eval.Case` to carry optional prior `List<Message> history` and multimodal `Message.User input`, executed in isolated transient sessions by `Eval.SuiteBuilder.target(Agent)` so graders evaluate only the replayed turn.
+
+### Changed
+- **`Eval.Case` ABI (pre-1.0 simplification)**: Canonical record components are now `(name, history, input, expected, metadata, graders)` where `input` is `Message.User` (use `inputText()` for plain text; `Case.of(name, String, ...)` factories remain concise).
+- **`McpConnection.ServerConfig`**: Removed legacy 5-argument pre-0.4 constructors on `Stdio` and `Http` (use `of(...)` fluent factories or the 6-argument canonical constructors with `Protocol`).
+- **MCP SDK 2.2 warning cleanup**: Migrated `SdkMcpConnection` to `McpSchema.Implementation.builder(...).build()` and `addHttpRequestCustomizer(...)`, eliminating all compiler deprecation warnings in `src/main`.
+
+### Fixed
+- `SessionCheckpoint.View.tailKind(...)` now skips synthetic `Compaction.summaryMessage(...)` blocks so in-memory sessions or `SessionReplay` slices containing only a compaction summary are classified as `IDLE` instead of `INTERRUPTED`.
+
+### Migration Notes (0.5.0)
+- **`Content.Document`**: New permitted subtype of `Content`; exhaustive switches on `Content` must handle `Content.Document` or keep a `default` branch.
+- **`Eval.Case`**: Callers accessing `evalCase.input()` now receive `Message.User` (call `evalCase.inputText()` for `String` or pass `List.of(evalCase.input())` to `AgentRunner.run(...)`).
+- **`RunContext.Key`**: Custom middleware storing per-run internal state should switch from `RunContext.Key.of(...)` to `RunContext.Key.local(...)` so internal state does not leak into nested child runs.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

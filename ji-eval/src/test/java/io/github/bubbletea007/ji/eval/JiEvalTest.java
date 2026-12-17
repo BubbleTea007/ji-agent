@@ -179,10 +179,10 @@ class JiEvalTest {
                         Agent triage = Agent.builder(triageModel)
                                 .tool(Handoff.to("transfer_to_billing", "Transfer to billing", billing))
                                 .build();
-                        return triage.run(evalCase.input());
+                        return triage.run(List.of(evalCase.input()));
                     }
                     MockChatModel faqModel = MockChatModel.create().enqueueText("You can return items within 7 days.");
-                    return Agent.of(faqModel).run(evalCase.input());
+                    return Agent.of(faqModel).run(List.of(evalCase.input()));
                 })
                 .grader(Grader.noToolErrors())
                 .grader(Grader.withinTurns(5))

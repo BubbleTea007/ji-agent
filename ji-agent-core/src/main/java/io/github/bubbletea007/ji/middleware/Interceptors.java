@@ -126,7 +126,7 @@ public final class Interceptors {
     public static AgentInterceptor parallelGuard(InputGuard guard, Predicate<AgentInterceptor.ToolCall> exempt) {
         Objects.requireNonNull(guard, "guard");
         Objects.requireNonNull(exempt, "exempt");
-        RunContext.Key<CompletableFuture<String>> key = RunContext.Key.of("ji.parallelGuard");
+        RunContext.Key<CompletableFuture<String>> key = RunContext.Key.local("ji.parallelGuard");
         return new AgentInterceptor() {
             @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
@@ -227,7 +227,7 @@ public final class Interceptors {
      */
     public static AgentInterceptor loopGuard(int maxRepeats) {
         if (maxRepeats < 1) throw new IllegalArgumentException("maxRepeats must be >= 1");
-        RunContext.Key<ConcurrentHashMap<String, AtomicInteger>> key = RunContext.Key.of("ji.loopGuard");
+        RunContext.Key<ConcurrentHashMap<String, AtomicInteger>> key = RunContext.Key.local("ji.loopGuard");
         return AgentInterceptor.guardTool(call -> {
             var counts = call.context().computeIfAbsent(key, ConcurrentHashMap::new);
             String sig = call.toolCall().name() + "|" + JsonCodec.write(call.arguments());
@@ -339,7 +339,7 @@ public final class Interceptors {
         String fallback = (rejectionMessage == null || rejectionMessage.isBlank())
                 ? "Tool policy rejected call"
                 : rejectionMessage;
-        RunContext.Key<Set<String>> key = RunContext.Key.of("ji.toolPolicy");
+        RunContext.Key<Set<String>> key = RunContext.Key.local("ji.toolPolicy");
         return AgentInterceptor.aroundTool((call, next) -> {
             Set<String> completed = call.context().computeIfAbsent(key, ConcurrentHashMap::newKeySet);
             if (!allow.test(call, Set.copyOf(completed))) {
@@ -377,7 +377,7 @@ public final class Interceptors {
             throw new IllegalArgumentException("timeBudget must be positive");
         }
         String prompt = (wrapUpPrompt == null || wrapUpPrompt.isBlank()) ? DEFAULT_SOFT_LANDING_PROMPT : wrapUpPrompt;
-        RunContext.Key<Instant> startKey = RunContext.Key.of("ji.softLanding.start");
+        RunContext.Key<Instant> startKey = RunContext.Key.local("ji.softLanding.start");
         return new AgentInterceptor() {
             @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
@@ -413,7 +413,7 @@ public final class Interceptors {
         Objects.requireNonNull(strongerModel, "strongerModel");
         if (consecutiveErrorTurns < 1) throw new IllegalArgumentException("consecutiveErrorTurns must be >= 1");
         record State(AtomicInteger consecutiveErrors, AtomicBoolean escalated) {}
-        RunContext.Key<State> key = RunContext.Key.of("ji.escalateModel");
+        RunContext.Key<State> key = RunContext.Key.local("ji.escalateModel");
         return new AgentInterceptor() {
             @Override
             public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
@@ -448,7 +448,7 @@ public final class Interceptors {
             int maxRetries, Function<AgentInterceptor.TurnOutcome, String> verifier) {
         if (maxRetries < 1) throw new IllegalArgumentException("maxRetries must be >= 1");
         Objects.requireNonNull(verifier, "verifier");
-        RunContext.Key<AtomicInteger> key = RunContext.Key.of("ji.verifyBeforeFinish");
+        RunContext.Key<AtomicInteger> key = RunContext.Key.local("ji.verifyBeforeFinish");
         return AgentInterceptor.afterTurn((call, outcome) -> {
             if (outcome.action() == AgentInterceptor.TurnOutcome.Action.CONTINUE) return outcome;
             if (!outcome.toolResults().isEmpty()) return outcome;

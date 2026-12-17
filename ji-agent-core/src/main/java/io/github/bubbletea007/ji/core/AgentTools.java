@@ -165,7 +165,7 @@ public final class AgentTools {
         for (int i = 0; i < params.length; i++) {
             Parameter metaParam = params[i];
             Parameter implParam = invocableParams[i];
-            if (implParam.getType() != AgentTool.Context.class) {
+            if (implParam.getType() != AgentTool.Context.class && implParam.getType() != RunContext.class) {
                 String paramName = resolveParameterName(meta, metaParam, implParam);
                 paramNames[i] = paramName;
                 Description pd = metaParam.getAnnotation(Description.class);
@@ -183,6 +183,10 @@ public final class AgentTools {
                         Parameter implParam = invocableParams[i];
                         if (implParam.getType() == AgentTool.Context.class) {
                             args[i] = ctx;
+                            continue;
+                        }
+                        if (implParam.getType() == RunContext.class) {
+                            args[i] = ctx.runContext();
                             continue;
                         }
                         Object raw = input.get(paramNames[i]);
