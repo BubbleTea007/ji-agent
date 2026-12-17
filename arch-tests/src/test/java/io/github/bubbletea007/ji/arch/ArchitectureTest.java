@@ -34,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Enforces single-dependency core purity, 6-module zero-split-package topology, strict cycle-free
+ * Enforces single-dependency core purity, 7-module zero-split-package topology, strict cycle-free
  * 4-package core DAG ({@code ji.ai -> ji.core -> {ji.session, ji.middleware}}), zero dependency
  * leakage (including arrays, generics, superclasses, throws, and annotations), and zero banned
  * runtime APIs across {@code ji-agent}.

@@ -212,7 +212,7 @@ record ToolBatch(
         for (int i = 0; i < calls.size(); i++) {
             Content.ToolCall c = calls.get(i);
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
-            Entry e = executeTimed(c, declaredTools, parentId, emit, 0);
+            Entry e = executeTimed(c, declaredTools, parentId, emit, 0, cancel);
             emit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
             settlement.record(e);
             if (e.result().isSuspended()) {
@@ -248,7 +248,7 @@ record ToolBatch(
             int idx = i;
             try {
                 completion.submit(() -> {
-                    Entry e = executeTimed(c, declaredTools, parentId, serialEmit, 0);
+                    Entry e = executeTimed(c, declaredTools, parentId, serialEmit, 0, cancel);
                     if (e.terminalError() != null) cancel.cancel();
                     return new IndexedEntry(idx, c, e);
                 });
@@ -323,8 +323,15 @@ record ToolBatch(
             Map<String, AgentTool<?>> scope,
             String parentId,
             Consumer<AgentEvent> sink,
-            int depth) {
-        if (cancel.isCancelled()) return skippedEntry(call, "Skipped due to cancellation.", 0, null);
+            int depth,
+            CancellationToken callCancel) {
+        if (callCancel.isCancelled()) {
+            return skippedEntry(
+                    call,
+                    "Skipped due to cancellation.",
+                    0,
+                    depth > 0 ? new JiException(JiException.Code.ABORTED, "Nested tool call cancelled") : null);
+        }
         long t0 = System.nanoTime();
         Approval.Decision resumed = resumedDecisions.get(call.id());
         if (resumed instanceof Approval.Decision.Denied denied) {
@@ -338,20 +345,21 @@ record ToolBatch(
             if (tool == null || tool.metadata().exposure() == AgentTool.Exposure.HIDDEN) {
                 return entryOf(call, ToolResult.error(unknownToolMessage(call.name(), scope)), Usage.ZERO, t0);
             }
-            cancel.throwIfCancelled();
+            callCancel.throwIfCancelled();
             Map<String, Object> requestArguments = call.arguments();
             if (resumed instanceof Approval.Decision.Approved approved && approved.modifiedArguments() != null) {
                 requestArguments = approved.modifiedArguments();
             }
             Map<String, Object> validated =
                     tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(requestArguments));
-            CallMeta meta = new CallMeta(sessionId, turn, cancel, runContext, errorHandler);
+            CallMeta meta = new CallMeta(sessionId, turn, callCancel, runContext, errorHandler);
             ToolCall initial = new ToolCall(meta, parentId, call, tool, validated, resumed);
             ToolResult res = Chain.execute(
                     interceptors,
                     AgentInterceptor::interceptTool,
                     initial,
-                    tc -> invokeTool(tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage));
+                    tc -> invokeTool(
+                            tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage, callCancel));
             ToolResult effective = res == null ? ToolResult.text("") : res;
             Usage total = nestedUsage.get().plus(effective.usage());
             return entryOf(call, effective, total, t0);
@@ -375,46 +383,68 @@ record ToolBatch(
             String parentId,
             Consumer<AgentEvent> sink,
             int depth,
-            AtomicReference<Usage> nestedUsage) {
+            AtomicReference<Usage> nestedUsage,
+            CancellationToken callCancel) {
         AtomicBoolean progressOpen = new AtomicBoolean(true);
         try {
-            cancel.throwIfCancelled();
+            callCancel.throwIfCancelled();
             Map<String, Object> args = tc.arguments() == validatedInitialArgs
                     ? validatedInitialArgs
                     : tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(tc.arguments()));
             AtomicInteger nestedSeq = new AtomicInteger();
-            AgentTool.ToolCaller nestedCaller = (nestedName, nestedArgs) -> {
-                if (depth >= MAX_NESTING_DEPTH) {
-                    return ToolResult.error("Nested tool call depth exceeded (" + MAX_NESTING_DEPTH + ")");
+            AgentTool.ToolCaller nestedCaller = new AgentTool.ToolCaller() {
+                @Override
+                public ToolResult call(String nestedName, Map<String, Object> nestedArgs) {
+                    return invokeNested(nestedName, nestedArgs, null);
                 }
-                Content.ToolCall nestedCall =
-                        Content.toolCall(call.id() + "/" + nestedSeq.incrementAndGet(), nestedName, nestedArgs);
-                sink.accept(new AgentEvent.ToolExecutionStart(nestedCall, call.id()));
-                AgentTool<?> target = callableTools.get(nestedName);
-                if (target == null || !target.metadata().exposure().isNestedCallable()) {
-                    ToolResult denied = ToolResult.error(
-                            target == null
-                                    ? "Unknown tool: " + nestedName
-                                    : "Tool \"" + nestedName + "\" is not callable from nested tools");
-                    sink.accept(new AgentEvent.ToolExecutionEnd(nestedCall, denied, 0, call.id()));
-                    return denied;
+
+                @Override
+                public ToolResult call(
+                        String nestedName, Map<String, Object> nestedArgs, CancellationToken nestedCancel) {
+                    return invokeNested(nestedName, nestedArgs, nestedCancel);
                 }
-                Entry e = executeTimed(nestedCall, callableTools, call.id(), sink, depth + 1);
-                sink.accept(new AgentEvent.ToolExecutionEnd(nestedCall, e.result(), e.durationMs(), call.id()));
-                nestedUsage.accumulateAndGet(e.usage(), Usage::plus);
-                if (e.terminalError() != null) throw e.terminalError();
-                if (e.result().isSuspended()) {
-                    return ToolResult.error("Nested tool call \"" + nestedName
-                            + "\" cannot suspend; only top-level tool calls are durable");
+
+                private ToolResult invokeNested(
+                        String nestedName, Map<String, Object> nestedArgs, CancellationToken nestedCancel) {
+                    if (depth >= MAX_NESTING_DEPTH) {
+                        return ToolResult.error("Nested tool call depth exceeded (" + MAX_NESTING_DEPTH + ")");
+                    }
+                    Content.ToolCall nestedCall =
+                            Content.toolCall(call.id() + "/" + nestedSeq.incrementAndGet(), nestedName, nestedArgs);
+                    sink.accept(new AgentEvent.ToolExecutionStart(nestedCall, call.id()));
+                    AgentTool<?> target = callableTools.get(nestedName);
+                    if (target == null || !target.metadata().exposure().isNestedCallable()) {
+                        ToolResult denied = ToolResult.error(
+                                target == null
+                                        ? "Unknown tool: " + nestedName
+                                        : "Tool \"" + nestedName + "\" is not callable from nested tools");
+                        sink.accept(new AgentEvent.ToolExecutionEnd(nestedCall, denied, 0, call.id()));
+                        return denied;
+                    }
+                    Entry e;
+                    if (nestedCancel == null || nestedCancel == callCancel) {
+                        e = executeTimed(nestedCall, callableTools, call.id(), sink, depth + 1, callCancel);
+                    } else {
+                        try (CancellationToken scoped = CancellationToken.linked(callCancel, nestedCancel)) {
+                            e = executeTimed(nestedCall, callableTools, call.id(), sink, depth + 1, scoped);
+                        }
+                    }
+                    sink.accept(new AgentEvent.ToolExecutionEnd(nestedCall, e.result(), e.durationMs(), call.id()));
+                    nestedUsage.accumulateAndGet(e.usage(), Usage::plus);
+                    if (e.terminalError() != null) throw e.terminalError();
+                    if (e.result().isSuspended()) {
+                        return ToolResult.error("Nested tool call \"" + nestedName
+                                + "\" cannot suspend; only top-level tool calls are durable");
+                    }
+                    return e.result();
                 }
-                return e.result();
             };
             var ctx = new AgentTool.Context(
                     sessionId,
                     call.id(),
                     parentId,
                     call.name(),
-                    cancel,
+                    callCancel,
                     runContext,
                     u -> {
                         if (progressOpen.get()) sink.accept(new AgentEvent.ToolExecutionProgress(call, u, parentId));

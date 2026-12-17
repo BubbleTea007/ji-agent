@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
@@ -183,12 +184,9 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
     }
 
     private static Object invokeNestedTool(
-            String toolName,
-            Map<String, Object> toolArgs,
-            AgentTool.Context ctx,
-            io.github.bubbletea007.ji.ai.CancellationToken cancel) {
+            String toolName, Map<String, Object> toolArgs, AgentTool.Context ctx, CancellationToken cancel) {
         cancel.throwIfCancelled();
-        ToolResult res = ctx.callTool(toolName, toolArgs);
+        ToolResult res = ctx.callTool(toolName, toolArgs, cancel);
         if (!(res.effect() instanceof ToolResult.Effect.None)) {
             String effectName = res.effect().getClass().getSimpleName();
             throw new IllegalStateException(

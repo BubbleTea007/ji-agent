@@ -63,13 +63,13 @@ flowchart LR
     Entry["业务应用 · Spring Boot 4 · IDE (ACP)"] --> Session["AgentSession\n追加式日志 · 检查点恢复 · 前缀分叉"]
     Session --> Loop["Agent 执行微内核\nRun → Turn → Model → Tool"]
     Loop --> Models["多厂商协议 (HTTP/2 SSE)\nOpenAI · Anthropic · Gemini · Compatible"]
-    Loop --> Capabilities["零后门中间件与插件生态\nSkills · ToolSearch · Approval · Compactor · Workspace · MCP"]
+    Loop --> Capabilities["零后门中间件与插件生态\nSkills · CodeMode · Subagents · Approval · Compactor · Workspace · MCP"]
 ```
 
 ### 核心设计
 
-* **单依赖纯净内核，ArchUnit 强制守护** — 4 个无环核心包（`ji.ai → ji.core → {ji.session, ji.middleware}`），6 个零 Split Package 发布模块，公开 API 零三方泄漏，内核零文件/进程 I/O。
-* **KV-Cache 优先与渐进式发现** — 全协议规范键序 JSON 序列化与提示词前缀缓存；内置 `ToolSearch` 与 `agentskills.io` 规范 `Skills`（`SKILL.md` + BM25 `search_skills`），海量工具与技能按需披露、不撑爆上下文。
+* **单依赖纯净内核，ArchUnit 强制守护** — 4 个无环核心包（`ji.ai → ji.core → {ji.session, ji.middleware}`），7 个零 Split Package 发布模块，公开 API 零三方泄漏，内核零文件/进程 I/O。
+* **KV-Cache 优先、Code Mode 与渐进式发现** — 全协议规范键序 JSON 序列化与提示词前缀缓存；内置 `ToolSearch`、`agentskills.io` 规范 `Skills`（`SKILL.md` + BM25 `search_skills`）、异步虚拟线程 `Subagents`，以及独立沙箱 `ji-codemode`（`Promise.all` 并发编排），复杂多工具任务不撑爆上下文。
 * **持久化会话与人机审批挂起/恢复** — 线性追加式 JSONL 日志（尾行自愈、前缀 `fork()`）、CJK 精准估算的无损 `Compactor`，以及支持跨进程重启恢复的 `Approval.durable()`。
 * **四阶段可组合拦截器** — 对称 `Run → Turn → Model → Tool` 环绕拦截链，内置生产级护栏（`parallelGuard`、`loopGuard`、`softLanding`、`verifyBeforeFinish`、`offloadToolOutput`、`cacheReadOnlyTools`、`escalateModel`）。
 * **全协议与 IDE 原生接入** — 支持 OpenAI（Responses / Chat）、Anthropic、Gemini 与 DeepSeek / OpenRouter 等兼容厂商；独立 `ji-mcp`（Session + Stateless）与零额外依赖 `ji-acp`（直连 JetBrains IDE 与 Zed）。

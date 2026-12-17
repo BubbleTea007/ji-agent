@@ -405,6 +405,48 @@ class CodeModeTest {
         }
     }
 
+    @Test
+    void propagatesSandboxTimeoutCancellationIntoBlockingNestedJavaTools() throws Exception {
+        CountDownLatch nestedCancelled = new CountDownLatch(1);
+        AgentTool<Map<String, Object>> slowTool = AgentTool.ofMap(
+                        "slow_fetch", "Blocks until cancelled", Schema.object().build(), true, (args, ctx) -> {
+                            try (CancellationToken.Subscription ignored =
+                                    ctx.cancellation().onCancel(nestedCancelled::countDown)) {
+                                ctx.cancellation().sleep(Duration.ofSeconds(10));
+                            }
+                            return ToolResult.text("unreachable");
+                        })
+                .readOnly();
+
+        CodeSandbox.Limits shortLimits =
+                CodeSandbox.Limits.builder().timeout(Duration.ofMillis(180)).build();
+        assertThat(shortLimits.toBuilder().build()).isEqualTo(shortLimits);
+
+        try (CodeMode codeMode =
+                CodeMode.builder().tool(slowTool).limits(shortLimits).build()) {
+            List<ChatModel.Request> captured = new ArrayList<>();
+            ChatModel model = scriptedModel(
+                    captured,
+                    assistantMsg(
+                            StopReason.TOOL_USE,
+                            Content.toolCall("c1", CodeMode.TOOL_NAME, Map.of("code", "await tools.slow_fetch();"))),
+                    assistantMsg(StopReason.STOP, Content.text("Recovered after timeout.")));
+
+            Agent agent = Agent.builder(model).plugin(codeMode).build();
+            AgentResponse response = agent.run("Call slow_fetch inside codemode");
+
+            assertThat(response.text()).isEqualTo("Recovered after timeout.");
+            assertThat(nestedCancelled.await(2, TimeUnit.SECONDS)).isTrue();
+            Message.ToolResult tr = response.newMessages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(tr.isError()).isTrue();
+            assertThat(tr.text()).contains("TIMEOUT");
+        }
+    }
+
     private static Message.Assistant assistantMsg(StopReason reason, Content... blocks) {
         return new Message.Assistant(List.of(blocks), "stub", "stub-model", Usage.ZERO, reason, null);
     }

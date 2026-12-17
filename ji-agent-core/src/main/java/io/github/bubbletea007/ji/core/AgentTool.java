@@ -76,6 +76,12 @@ public interface AgentTool<I> {
     @FunctionalInterface
     interface ToolCaller {
         ToolResult call(String toolName, Map<String, Object> arguments);
+
+        /** Calls another registered tool with an additional nested cancellation scope. */
+        default ToolResult call(String toolName, Map<String, Object> arguments, CancellationToken cancellation) {
+            if (cancellation != null) cancellation.throwIfCancelled();
+            return call(toolName, arguments);
+        }
     }
 
     /** Immutable execution context injected into {@link AgentTool} invocations. */
@@ -158,8 +164,20 @@ public interface AgentTool<I> {
 
         /** Calls another tool registered in the current turn with {@code parentToolCallId = this.toolCallId}. */
         public ToolResult callTool(String name, Map<String, Object> arguments) {
+            return callTool(name, arguments, null);
+        }
+
+        /**
+         * Calls another tool registered in the current turn under an additional cancellation scope
+         * (for example, a sandbox or per-call timeout) linked to this context's cancellation token.
+         */
+        public ToolResult callTool(String name, Map<String, Object> arguments, CancellationToken cancellation) {
             if (toolCaller == null) return ToolResult.error("Nested tool calls are not available in this context");
-            return toolCaller.call(Objects.requireNonNull(name, "name"), arguments == null ? Map.of() : arguments);
+            Objects.requireNonNull(name, "name");
+            Map<String, Object> safeArgs = arguments == null ? Map.of() : arguments;
+            return cancellation == null
+                    ? toolCaller.call(name, safeArgs)
+                    : toolCaller.call(name, safeArgs, cancellation);
         }
 
         @Override

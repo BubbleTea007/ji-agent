@@ -63,13 +63,13 @@ flowchart LR
     Entry["App · Spring Boot 4 · IDE (ACP)"] --> Session["AgentSession\nAppend-Only Journal · Checkpoint · Fork"]
     Session --> Loop["Agent Loop\nRun → Turn → Model → Tool"]
     Loop --> Models["Providers (HTTP/2 SSE)\nOpenAI · Anthropic · Gemini · Compatible"]
-    Loop --> Capabilities["Zero-Backdoor Middleware & Plugins\nSkills · ToolSearch · Approval · Compactor · Workspace · MCP"]
+    Loop --> Capabilities["Zero-Backdoor Middleware & Plugins\nSkills · CodeMode · Subagents · Approval · Compactor · Workspace · MCP"]
 ```
 
 ### Design Principles
 
-* **Single-dependency core, ArchUnit-enforced** — Four cycle-free packages (`ji.ai → ji.core → {ji.session, ji.middleware}`), zero split packages across six modules, zero third-party types in public APIs, and zero file or process I/O in core.
-* **KV-cache-first & progressive discovery** — Canonical sorted JSON serialization and prompt prefix caching out of the box; `ToolSearch` and `agentskills.io` `Skills` (`SKILL.md` + BM25 `search_skills`) keep large tool and skill catalogs out of your context window until needed.
+* **Single-dependency core, ArchUnit-enforced** — Four cycle-free packages (`ji.ai → ji.core → {ji.session, ji.middleware}`), zero split packages across seven modules, zero third-party types in public APIs, and zero file or process I/O in core.
+* **KV-cache-first, Code Mode & progressive discovery** — Canonical sorted JSON serialization and prompt prefix caching out of the box; `ToolSearch`, `agentskills.io` `Skills` (`SKILL.md` + BM25 `search_skills`), sandboxed `ji-codemode` (`Promise.all` tool orchestration), and async Virtual-Thread `Subagents` keep large workflows compact and fast.
 * **Durable sessions & human-in-the-loop approvals** — Linear append-only JSONL journals with crash-tail self-healing, prefix `fork()`, non-destructive CJK-aware `Compactor`, and `Approval.durable()` suspend/resume across process restarts.
 * **4-stage composable middleware** — Symmetric `Run → Turn → Model → Tool` around-interception (`AgentInterceptor`) with built-in guardrails (`parallelGuard`, `loopGuard`, `softLanding`, `verifyBeforeFinish`, `offloadToolOutput`, `cacheReadOnlyTools`, `escalateModel`).
 * **Full protocol & IDE reach** — Native OpenAI (Responses & Chat), Anthropic, Gemini, OpenAI-compatible vendors (DeepSeek / OpenRouter), standalone MCP (`Session` + `Stateless`), and zero-dependency ACP v1 for JetBrains IDEs & Zed.

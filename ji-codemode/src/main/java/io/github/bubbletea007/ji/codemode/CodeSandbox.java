@@ -41,40 +41,110 @@ public final class CodeSandbox implements AutoCloseable {
         }
     }
 
-    /** Resource and safety bounds enforced on every script execution. */
-    public record Limits(
-            Duration timeout,
-            long maxStatements,
-            int maxToolCalls,
-            int maxConcurrentToolCalls,
-            int maxOutputChars,
-            int maxOutputItems,
-            int maxStoreValueChars,
-            int maxStoreTotalChars) {
+    /** Immutable resource and safety bounds enforced on every script execution. */
+    public static final class Limits {
+        public static final Limits DEFAULT = builder().build();
 
-        public static final Limits DEFAULT =
-                new Limits(Duration.ofSeconds(30), 1_000_000L, 64, 8, 64 * 1024, 1_000, 128 * 1024, 512 * 1024);
+        private final Duration timeout;
+        private final long maxStatements;
+        private final int maxToolCalls;
+        private final int maxConcurrentToolCalls;
+        private final int maxOutputChars;
+        private final int maxOutputItems;
+        private final int maxStoreValueChars;
+        private final int maxStoreTotalChars;
 
-        public Limits {
-            if (timeout != null && timeout.isNegative()) {
+        private Limits(Builder b) {
+            if (b.timeout != null && b.timeout.isNegative()) {
                 throw new IllegalArgumentException("timeout must not be negative");
             }
-            if (maxStatements < 1) throw new IllegalArgumentException("maxStatements must be >= 1");
-            if (maxToolCalls < 0) throw new IllegalArgumentException("maxToolCalls must be >= 0");
-            if (maxConcurrentToolCalls < 1) {
+            if (b.maxStatements < 1) throw new IllegalArgumentException("maxStatements must be >= 1");
+            if (b.maxToolCalls < 0) throw new IllegalArgumentException("maxToolCalls must be >= 0");
+            if (b.maxConcurrentToolCalls < 1) {
                 throw new IllegalArgumentException("maxConcurrentToolCalls must be >= 1");
             }
-            if (maxOutputChars < 256) throw new IllegalArgumentException("maxOutputChars must be >= 256");
-            if (maxOutputItems < 1) throw new IllegalArgumentException("maxOutputItems must be >= 1");
-            if (maxStoreValueChars < 256) throw new IllegalArgumentException("maxStoreValueChars must be >= 256");
-            if (maxStoreTotalChars < maxStoreValueChars) {
+            if (b.maxOutputChars < 256) throw new IllegalArgumentException("maxOutputChars must be >= 256");
+            if (b.maxOutputItems < 1) throw new IllegalArgumentException("maxOutputItems must be >= 1");
+            if (b.maxStoreValueChars < 256) throw new IllegalArgumentException("maxStoreValueChars must be >= 256");
+            if (b.maxStoreTotalChars < b.maxStoreValueChars) {
                 throw new IllegalArgumentException("maxStoreTotalChars must be >= maxStoreValueChars");
             }
+            this.timeout = b.timeout;
+            this.maxStatements = b.maxStatements;
+            this.maxToolCalls = b.maxToolCalls;
+            this.maxConcurrentToolCalls = b.maxConcurrentToolCalls;
+            this.maxOutputChars = b.maxOutputChars;
+            this.maxOutputItems = b.maxOutputItems;
+            this.maxStoreValueChars = b.maxStoreValueChars;
+            this.maxStoreTotalChars = b.maxStoreTotalChars;
         }
 
-        public Limits withTimeout(Duration value) {
-            return new Limits(
-                    value,
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public Builder toBuilder() {
+            return new Builder()
+                    .timeout(timeout)
+                    .maxStatements(maxStatements)
+                    .maxToolCalls(maxToolCalls)
+                    .maxConcurrentToolCalls(maxConcurrentToolCalls)
+                    .maxOutputChars(maxOutputChars)
+                    .maxOutputItems(maxOutputItems)
+                    .maxStoreValueChars(maxStoreValueChars)
+                    .maxStoreTotalChars(maxStoreTotalChars);
+        }
+
+        public Duration timeout() {
+            return timeout;
+        }
+
+        public long maxStatements() {
+            return maxStatements;
+        }
+
+        public int maxToolCalls() {
+            return maxToolCalls;
+        }
+
+        public int maxConcurrentToolCalls() {
+            return maxConcurrentToolCalls;
+        }
+
+        public int maxOutputChars() {
+            return maxOutputChars;
+        }
+
+        public int maxOutputItems() {
+            return maxOutputItems;
+        }
+
+        public int maxStoreValueChars() {
+            return maxStoreValueChars;
+        }
+
+        public int maxStoreTotalChars() {
+            return maxStoreTotalChars;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Limits other)) return false;
+            return maxStatements == other.maxStatements
+                    && maxToolCalls == other.maxToolCalls
+                    && maxConcurrentToolCalls == other.maxConcurrentToolCalls
+                    && maxOutputChars == other.maxOutputChars
+                    && maxOutputItems == other.maxOutputItems
+                    && maxStoreValueChars == other.maxStoreValueChars
+                    && maxStoreTotalChars == other.maxStoreTotalChars
+                    && Objects.equals(timeout, other.timeout);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                    timeout,
                     maxStatements,
                     maxToolCalls,
                     maxConcurrentToolCalls,
@@ -84,52 +154,69 @@ public final class CodeSandbox implements AutoCloseable {
                     maxStoreTotalChars);
         }
 
-        public Limits withMaxStatements(long value) {
-            return new Limits(
-                    timeout,
-                    value,
-                    maxToolCalls,
-                    maxConcurrentToolCalls,
-                    maxOutputChars,
-                    maxOutputItems,
-                    maxStoreValueChars,
-                    maxStoreTotalChars);
+        @Override
+        public String toString() {
+            return "Limits[timeout=" + timeout + ", maxStatements=" + maxStatements + ", maxToolCalls=" + maxToolCalls
+                    + ", maxConcurrentToolCalls=" + maxConcurrentToolCalls + ", maxOutputChars=" + maxOutputChars
+                    + ", maxOutputItems=" + maxOutputItems + ", maxStoreValueChars=" + maxStoreValueChars
+                    + ", maxStoreTotalChars=" + maxStoreTotalChars + "]";
         }
 
-        public Limits withMaxToolCalls(int value) {
-            return new Limits(
-                    timeout,
-                    maxStatements,
-                    value,
-                    maxConcurrentToolCalls,
-                    maxOutputChars,
-                    maxOutputItems,
-                    maxStoreValueChars,
-                    maxStoreTotalChars);
-        }
+        public static final class Builder {
+            private Duration timeout = Duration.ofSeconds(30);
+            private long maxStatements = 1_000_000L;
+            private int maxToolCalls = 64;
+            private int maxConcurrentToolCalls = 8;
+            private int maxOutputChars = 64 * 1024;
+            private int maxOutputItems = 1_000;
+            private int maxStoreValueChars = 128 * 1024;
+            private int maxStoreTotalChars = 512 * 1024;
 
-        public Limits withMaxConcurrentToolCalls(int value) {
-            return new Limits(
-                    timeout,
-                    maxStatements,
-                    maxToolCalls,
-                    value,
-                    maxOutputChars,
-                    maxOutputItems,
-                    maxStoreValueChars,
-                    maxStoreTotalChars);
-        }
+            private Builder() {}
 
-        public Limits withMaxOutputChars(int value) {
-            return new Limits(
-                    timeout,
-                    maxStatements,
-                    maxToolCalls,
-                    maxConcurrentToolCalls,
-                    value,
-                    maxOutputItems,
-                    maxStoreValueChars,
-                    maxStoreTotalChars);
+            public Builder timeout(Duration value) {
+                this.timeout = value;
+                return this;
+            }
+
+            public Builder maxStatements(long value) {
+                this.maxStatements = value;
+                return this;
+            }
+
+            public Builder maxToolCalls(int value) {
+                this.maxToolCalls = value;
+                return this;
+            }
+
+            public Builder maxConcurrentToolCalls(int value) {
+                this.maxConcurrentToolCalls = value;
+                return this;
+            }
+
+            public Builder maxOutputChars(int value) {
+                this.maxOutputChars = value;
+                return this;
+            }
+
+            public Builder maxOutputItems(int value) {
+                this.maxOutputItems = value;
+                return this;
+            }
+
+            public Builder maxStoreValueChars(int value) {
+                this.maxStoreValueChars = value;
+                return this;
+            }
+
+            public Builder maxStoreTotalChars(int value) {
+                this.maxStoreTotalChars = value;
+                return this;
+            }
+
+            public Limits build() {
+                return new Limits(this);
+            }
         }
     }
 
@@ -254,42 +341,42 @@ public final class CodeSandbox implements AutoCloseable {
     }
 
     public static final class Builder {
-        private Limits limits = Limits.DEFAULT;
+        private Limits.Builder limitsBuilder = Limits.builder();
 
         private Builder() {}
 
         public Builder limits(Limits value) {
-            this.limits = Objects.requireNonNull(value, "limits");
+            this.limitsBuilder = Objects.requireNonNull(value, "limits").toBuilder();
             return this;
         }
 
         public Builder timeout(Duration value) {
-            this.limits = this.limits.withTimeout(value);
+            this.limitsBuilder.timeout(value);
             return this;
         }
 
         public Builder maxStatements(long value) {
-            this.limits = this.limits.withMaxStatements(value);
+            this.limitsBuilder.maxStatements(value);
             return this;
         }
 
         public Builder maxToolCalls(int value) {
-            this.limits = this.limits.withMaxToolCalls(value);
+            this.limitsBuilder.maxToolCalls(value);
             return this;
         }
 
         public Builder maxConcurrentToolCalls(int value) {
-            this.limits = this.limits.withMaxConcurrentToolCalls(value);
+            this.limitsBuilder.maxConcurrentToolCalls(value);
             return this;
         }
 
         public Builder maxOutputChars(int value) {
-            this.limits = this.limits.withMaxOutputChars(value);
+            this.limitsBuilder.maxOutputChars(value);
             return this;
         }
 
         public CodeSandbox build() {
-            return new CodeSandbox(limits);
+            return new CodeSandbox(limitsBuilder.build());
         }
     }
 }

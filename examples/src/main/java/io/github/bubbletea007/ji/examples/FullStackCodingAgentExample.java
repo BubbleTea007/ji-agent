@@ -88,7 +88,8 @@ public final class FullStackCodingAgentExample {
     }
 
     static Agent buildCoordinator(ChatModel model, Path workspaceRoot, CodeSandbox sharedSandbox) {
-        Workspace workspace = Workspace.of(workspaceRoot).readOnly().withLoadSkills(false);
+        Workspace subagentWorkspace = Workspace.of(workspaceRoot).readOnly().withLoadSkills(false);
+        Workspace coordinatorWorkspace = subagentWorkspace.withTools(Workspace.ToolsMode.NONE);
         Skills skills = Skills.builder()
                 .source(SkillSources.workspace(workspaceRoot))
                 .enableSlashCommands()
@@ -96,13 +97,13 @@ public final class FullStackCodingAgentExample {
 
         Agent researcher = Agent.builder(model)
                 .systemPrompt("You are a fast, read-only codebase researcher. Cite exact files and line numbers.")
-                .plugin(workspace)
+                .plugin(subagentWorkspace)
                 .maxTurns(12)
                 .build();
 
         Agent reviewer = Agent.builder(model)
                 .systemPrompt("You are a rigorous Java 21 reviewer focused on concurrency, safety, and edge cases.")
-                .plugin(workspace)
+                .plugin(subagentWorkspace)
                 .maxTurns(12)
                 .build();
 
@@ -122,7 +123,7 @@ public final class FullStackCodingAgentExample {
                 .systemPrompt(
                         "You are Ji, a concise Java 21 engineering agent. Prefer `codemode` for multi-file filtering "
                                 + "and `spawn_agent` for independent parallel investigations.")
-                .plugin(workspace)
+                .plugin(coordinatorWorkspace)
                 .plugin(skills)
                 .plugin(codeMode)
                 .plugin(subagents)
