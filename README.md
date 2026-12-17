@@ -58,13 +58,13 @@ agent.stream("Audit order #42 and refund if duplicated.")
 
 ## Architecture at a Glance
 
-```mermaid
-flowchart LR
-    Entry["App · Spring Boot 4 · IDE (ACP)"] --> Session["AgentSession\nAppend-Only Journal · Checkpoint · Fork"]
-    Session --> Loop["Agent Loop\nRun → Turn → Model → Tool"]
-    Loop --> Models["Providers (HTTP/2 SSE)\nOpenAI · Anthropic · Gemini · Compatible"]
-    Loop --> Capabilities["Zero-Backdoor Middleware & Plugins\nSkills · CodeMode · Subagents · Approval · Compactor · Workspace · MCP"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+    <img alt="ji-agent Runtime Architecture" src="docs/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 ### Design Principles
 

@@ -58,13 +58,13 @@ agent.stream("审计订单 #42，若存在重复扣款则发起退款。")
 
 ## 架构一览
 
-```mermaid
-flowchart LR
-    Entry["业务应用 · Spring Boot 4 · IDE (ACP)"] --> Session["AgentSession\n追加式日志 · 检查点恢复 · 前缀分叉"]
-    Session --> Loop["Agent 执行微内核\nRun → Turn → Model → Tool"]
-    Loop --> Models["多厂商协议 (HTTP/2 SSE)\nOpenAI · Anthropic · Gemini · Compatible"]
-    Loop --> Capabilities["零后门中间件与插件生态\nSkills · CodeMode · Subagents · Approval · Compactor · Workspace · MCP"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+    <img alt="ji-agent 运行时架构图" src="docs/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 ### 核心设计
 
