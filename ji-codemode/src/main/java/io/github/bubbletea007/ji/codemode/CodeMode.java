@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
@@ -149,13 +150,8 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
                     if (code.isBlank()) {
                         return ToolResult.error("CodeMode requires a non-blank JavaScript `code` string.");
                     }
-                    Map<String, Object> runStore = enableStore
-                            ? ctx.runContext().computeIfAbsent(STORE_KEY, ConcurrentHashMap::new)
-                            : Map.of();
-                    Map<String, Object> snapshot;
-                    synchronized (runStore) {
-                        snapshot = runStore.isEmpty() ? Map.of() : new LinkedHashMap<>(runStore);
-                    }
+                    Map<String, Object> runStore =
+                            enableStore ? ctx.runContext().computeIfAbsent(STORE_KEY, ConcurrentHashMap::new) : null;
 
                     List<CodeSandbox.ToolSpec> specs = new ArrayList<>(deferredTools.size());
                     for (AgentTool<?> tool : deferredTools) {
@@ -166,18 +162,13 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
                                 (toolArgs, toolCancel) -> invokeNestedTool(tool.name(), toolArgs, ctx, toolCancel)));
                     }
 
-                    CodeSandbox.Result result = sandbox.execute(code, specs, snapshot, ctx.cancellation());
+                    CodeSandbox.Result result = sandbox.execute(code, specs, runStore, ctx.cancellation());
                     if (!result.ok()) {
                         if (result.error() != null && result.error().kind() == CodeSandbox.ErrorInfo.Kind.ABORTED) {
                             throw new JiException(
                                     JiException.Code.ABORTED, result.error().message());
                         }
                         return formatErrorResult(result);
-                    }
-                    if (enableStore && !result.storeDelta().isEmpty()) {
-                        synchronized (runStore) {
-                            result.storeDelta().applyTo(runStore);
-                        }
                     }
                     return formatSuccessResult(result);
                 });
@@ -214,16 +205,13 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
     private static ToolResult formatSuccessResult(CodeSandbox.Result result) {
         List<Content> blocks = new ArrayList<>();
         StringBuilder textBuf = new StringBuilder();
-        for (CodeSandbox.OutputItem item : result.outputs()) {
-            switch (item) {
-                case CodeSandbox.OutputItem.Text t -> {
-                    if (!textBuf.isEmpty()) textBuf.append('\n');
-                    textBuf.append(t.text());
-                }
-                case CodeSandbox.OutputItem.Image img -> {
-                    flushText(textBuf, blocks);
-                    blocks.add(Content.image(img.data(), img.mimeType()));
-                }
+        for (Content item : result.outputs()) {
+            if (item instanceof Content.Text t) {
+                if (!textBuf.isEmpty()) textBuf.append('\n');
+                textBuf.append(t.text());
+            } else {
+                flushText(textBuf, blocks);
+                blocks.add(item);
             }
         }
         if (result.returnValue() != null) {
@@ -249,8 +237,8 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
             sb.append('\n').append(err.stack());
         }
         StringBuilder partial = new StringBuilder();
-        for (CodeSandbox.OutputItem item : result.outputs()) {
-            if (item instanceof CodeSandbox.OutputItem.Text t) {
+        for (Content item : result.outputs()) {
+            if (item instanceof Content.Text t) {
                 if (!partial.isEmpty()) partial.append('\n');
                 partial.append(t.text());
             }
@@ -271,7 +259,7 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
     public static final class Builder {
         private final List<AgentTool<?>> tools = new ArrayList<>();
         private CodeSandbox sandbox;
-        private CodeSandbox.Limits limits;
+        private Consumer<CodeSandbox.Builder> sandboxCustomizer;
         private int inlineDeclarationLimit = DEFAULT_INLINE_DECLARATION_LIMIT;
         private boolean enableStore = true;
 
@@ -302,8 +290,9 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
             return this;
         }
 
-        public Builder limits(CodeSandbox.Limits customLimits) {
-            this.limits = Objects.requireNonNull(customLimits, "limits");
+        /** Customizes the owned {@link CodeSandbox} created by this builder (ignored if {@link #sandbox(CodeSandbox)} is set). */
+        public Builder sandbox(Consumer<CodeSandbox.Builder> customizer) {
+            this.sandboxCustomizer = Objects.requireNonNull(customizer, "customizer");
             return this;
         }
 
@@ -320,9 +309,16 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
 
         public CodeMode build() {
             boolean owns = sandbox == null;
-            CodeSandbox effective = sandbox != null
-                    ? sandbox
-                    : (limits != null ? CodeSandbox.builder().limits(limits).build() : CodeSandbox.create());
+            CodeSandbox effective;
+            if (sandbox != null) {
+                effective = sandbox;
+            } else if (sandboxCustomizer != null) {
+                CodeSandbox.Builder sb = CodeSandbox.builder();
+                sandboxCustomizer.accept(sb);
+                effective = sb.build();
+            } else {
+                effective = CodeSandbox.create();
+            }
             return new CodeMode(tools, effective, owns, inlineDeclarationLimit, enableStore);
         }
     }

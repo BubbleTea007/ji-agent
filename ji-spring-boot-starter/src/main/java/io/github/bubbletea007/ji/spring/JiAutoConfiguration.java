@@ -111,7 +111,8 @@ public class JiAutoConfiguration {
                 .slashCommands(cfg.slashCommands())
                 .strictValidation(cfg.strict())
                 .searchThreshold(cfg.searchThreshold())
-                .onDiagnostic(d -> LOG.warn("ji-skills [" + d.kind() + "] " + d.source() + ": " + d.message()));
+                .onDiagnostic(d -> LOG.warn(
+                        "ji-skills [" + (d.error() ? "ERROR" : "WARN") + "] " + d.source() + ": " + d.message()));
         if (cfg.maxResourceBytes() != null) {
             builder.maxResourceBytes(cfg.maxResourceBytes().toBytes());
         }

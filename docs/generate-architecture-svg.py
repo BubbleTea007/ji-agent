@@ -227,8 +227,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <text x="38" y="90" font-family="{MONO}" font-size="10.5" font-weight="700" letter-spacing="0.12em" fill="{t["text_muted"]}">ENTRY SURFACES</text>
 
   <!-- Entry Card 1: Java 21 SDK -->
-  <g filter="url(#cardShadow)">
-    <rect x="36" y="106" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
+  <rect x="36" y="106" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1" filter="url(#cardShadow)"/>
+  <g>
     <rect x="36" y="125" width="3.5" height="76" rx="1.75" fill="{t["accent_cyan"]}"/>
     <rect x="52" y="121" width="24" height="24" rx="7" fill="{t["accent_cyan_bg"]}" stroke="{t["accent_cyan_stroke"]}" stroke-width="1"/>
     <path d="M60 129l-4 4 4 4M68 129l4 4-4 4" fill="none" stroke="{t["accent_cyan"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -239,8 +239,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   </g>
 
   <!-- Entry Card 2: Spring Boot 4 -->
-  <g filter="url(#cardShadow)">
-    <rect x="36" y="244" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
+  <rect x="36" y="244" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1" filter="url(#cardShadow)"/>
+  <g>
     <rect x="36" y="263" width="3.5" height="76" rx="1.75" fill="{t["accent_emerald"]}"/>
     <rect x="52" y="259" width="24" height="24" rx="7" fill="{t["accent_emerald_bg"]}" stroke="{t["accent_emerald_stroke"]}" stroke-width="1"/>
     <path d="M64 265c4.5 0 6.5 3 6.5 6.5 0 3.2-2.6 5.5-6.5 5.5-2.8 0-5-1.6-5.5-4.2 1.8.8 4.4.4 6.2-1.4 1.2-1.2 1.8-2.6 1.8-4.2-2 .7-4.5 2-6.5 4.2-.6-3.7 1.3-6.4 4-6.4z" fill="none" stroke="{t["accent_emerald"]}" stroke-width="1.4" stroke-linejoin="round"/>
@@ -251,8 +251,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   </g>
 
   <!-- Entry Card 3: IDE · ACP v1 -->
-  <g filter="url(#cardShadow)">
-    <rect x="36" y="382" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
+  <rect x="36" y="382" width="218" height="114" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1" filter="url(#cardShadow)"/>
+  <g>
     <rect x="36" y="401" width="3.5" height="76" rx="1.75" fill="{t["accent_violet"]}"/>
     <rect x="52" y="397" width="24" height="24" rx="7" fill="{t["accent_violet_bg"]}" stroke="{t["accent_violet_stroke"]}" stroke-width="1"/>
     <rect x="57.5" y="403" width="13" height="12" rx="2" fill="none" stroke="{t["accent_violet"]}" stroke-width="1.5"/>
@@ -395,8 +395,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <text x="890" y="90" font-family="{MONO}" font-size="10.5" font-weight="700" letter-spacing="0.12em" fill="{t["text_muted"]}">PROVIDERS &amp; ADD-ONS</text>
 
   <!-- Right Card 1: Native LLM Protocols (ji.ai) -->
-  <g filter="url(#cardShadow)">
-    <rect x="888" y="106" width="244" height="170" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
+  <rect x="888" y="106" width="244" height="170" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1" filter="url(#cardShadow)"/>
+  <g>
     <rect x="902" y="119" width="44" height="20" rx="6" fill="{t["accent_cyan_bg"]}" stroke="{t["accent_cyan_stroke"]}" stroke-width="1"/>
     <text x="924" y="132.5" text-anchor="middle" font-family="{MONO}" font-size="10" font-weight="700" fill="{t["accent_cyan"]}">ji.ai</text>
     <text x="955" y="133.5" font-family="{SANS}" font-size="13" font-weight="700" fill="{t["text_primary"]}">HTTP/2 SSE</text>
@@ -421,8 +421,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   </g>
 
   <!-- Right Card 2: Optional Modules -->
-  <g filter="url(#cardShadow)">
-    <rect x="888" y="290" width="244" height="206" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
+  <rect x="888" y="290" width="244" height="206" rx="14" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1" filter="url(#cardShadow)"/>
+  <g>
     <text x="902" y="313" font-family="{SANS}" font-size="13" font-weight="700" fill="{t["text_primary"]}">Optional Modules</text>
     <text x="1118" y="312.5" text-anchor="end" font-family="{MONO}" font-size="9.3" fill="{t["text_muted"]}">Zero Coupling</text>
 

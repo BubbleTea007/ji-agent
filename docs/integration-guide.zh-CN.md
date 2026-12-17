@@ -41,7 +41,7 @@
 * `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 与对称持久化恢复 `resume()` / `resume(ResumeInput)` 的 `AgentSession`、`RunContext`、`AgentTool`、`AgentInterceptor`、`Approval`、`SessionCheckpoint`。
 * `ji.middleware`：严格基于 `ji.ai` + `ji.core` 公开 API 构建的内置中间件（`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`），与用户代码完全平权。
 * `ji.session`：线性追加式 `SessionManager`、`SessionStore`、`SessionHeader`、`SessionEntry`（6 个核心变体）、`SessionEvent` 与前缀 `fork()`。
-* `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`SkillSources`、`WorkspaceResources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
+* `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`SkillSources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
 * `ji.mcp`：独立 MCP 客户端模块（`McpPlugin`、`McpConnection`）。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
@@ -409,8 +409,7 @@ Agent agent = Agent.builder(fastModel)
 SignalBus bus = new SignalBus();
 
 Approval approval = Approval.builder(
-                Approval.viaSignalBus(
-                        bus,
+                bus.approvalHandler(
                         req -> {
                             // 将审批请求推送给前端/IM/回调队列
                             // req.requestId(), req.toolName(), req.arguments(), req.annotations()
@@ -420,7 +419,7 @@ Approval approval = Approval.builder(
         .build();
 
 // 外部收到用户确认后投递决定（线程安全，支持先投递后等待与先等待后投递）：
-Approval.decide(bus, requestId, Approval.Decision.approved());
+bus.decideApproval(requestId, Approval.Decision.approved());
 // 或修改参数后放行：Approval.Decision.approvedWithArguments(modifiedArgs)
 // 或拒绝并让模型继续：Approval.Decision.denied("参数不合规")
 // 或拒绝并立即终止本轮 Run：Approval.Decision.deniedAndTerminate("高危操作已中止")

@@ -56,9 +56,7 @@ final class SkillFrontmatter {
         Extracted ext = extract(markdown);
         List<Skill.Diagnostic> diagnostics = new ArrayList<>();
         if (ext.unclosed()) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.PARSE,
+            diagnostics.add(Skill.Diagnostic.error(
                     fallbackName == null ? "" : fallbackName,
                     source,
                     "Unclosed YAML frontmatter (missing closing '---')"));
@@ -87,45 +85,31 @@ final class SkillFrontmatter {
             if ("true".equals(lower)) {
                 disableModelInvocation = true;
             } else if (!"false".equals(lower)) {
-                diagnostics.add(new Skill.Diagnostic(
-                        Skill.Diagnostic.Severity.WARNING,
-                        Skill.Diagnostic.Kind.VALIDATION,
-                        name,
-                        source,
-                        "disable-model-invocation must be a boolean (true/false), got: " + disableRaw));
+                diagnostics.add(Skill.Diagnostic.warning(
+                        name, source, "disable-model-invocation must be a boolean (true/false), got: " + disableRaw));
             }
         }
 
         boolean validToLoad = true;
         if (name.isEmpty()) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR, Skill.Diagnostic.Kind.VALIDATION, "", source, "name is required"));
+            diagnostics.add(Skill.Diagnostic.error("", source, "name is required"));
             validToLoad = false;
         } else {
             validateName(name, expectedDirName, source, diagnostics);
         }
 
         if (description.isEmpty()) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "description is required"));
+            diagnostics.add(Skill.Diagnostic.error(name, source, "description is required"));
             validToLoad = false;
         } else if (description.length() > MAX_DESCRIPTION_LENGTH) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
+            diagnostics.add(Skill.Diagnostic.warning(
                     name,
                     source,
                     "description exceeds " + MAX_DESCRIPTION_LENGTH + " characters (" + description.length() + ")"));
         }
 
         if (compatibility.length() > MAX_COMPATIBILITY_LENGTH) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
+            diagnostics.add(Skill.Diagnostic.warning(
                     name,
                     source,
                     "compatibility exceeds " + MAX_COMPATIBILITY_LENGTH + " characters (" + compatibility.length()
@@ -154,18 +138,14 @@ final class SkillFrontmatter {
         String source = metadata.location().isEmpty() ? "<inline>" : metadata.location();
         validateName(metadata.name(), expectedDirName, source, diagnostics);
         if (metadata.description().length() > MAX_DESCRIPTION_LENGTH) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
+            diagnostics.add(Skill.Diagnostic.warning(
                     metadata.name(),
                     source,
                     "description exceeds " + MAX_DESCRIPTION_LENGTH + " characters ("
                             + metadata.description().length() + ")"));
         }
         if (metadata.compatibility().length() > MAX_COMPATIBILITY_LENGTH) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
+            diagnostics.add(Skill.Diagnostic.warning(
                     metadata.name(),
                     source,
                     "compatibility exceeds " + MAX_COMPATIBILITY_LENGTH + " characters ("
@@ -177,12 +157,8 @@ final class SkillFrontmatter {
     private static void validateName(
             String name, String expectedDirName, String source, List<Skill.Diagnostic> diagnostics) {
         if (name.length() > MAX_NAME_LENGTH) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "name exceeds " + MAX_NAME_LENGTH + " characters (" + name.length() + ")"));
+            diagnostics.add(Skill.Diagnostic.warning(
+                    name, source, "name exceeds " + MAX_NAME_LENGTH + " characters (" + name.length() + ")"));
         }
         boolean invalidChar = false;
         for (int i = 0; i < name.length(); i++) {
@@ -193,36 +169,18 @@ final class SkillFrontmatter {
             }
         }
         if (invalidChar) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "name contains invalid characters (must be lowercase a-z, 0-9, and hyphens only)"));
+            diagnostics.add(Skill.Diagnostic.warning(
+                    name, source, "name contains invalid characters (must be lowercase a-z, 0-9, and hyphens only)"));
         }
         if (name.startsWith("-") || name.endsWith("-")) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "name must not start or end with a hyphen"));
+            diagnostics.add(Skill.Diagnostic.warning(name, source, "name must not start or end with a hyphen"));
         }
         if (name.contains("--")) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "name must not contain consecutive hyphens"));
+            diagnostics.add(Skill.Diagnostic.warning(name, source, "name must not contain consecutive hyphens"));
         }
         if (expectedDirName != null && !expectedDirName.isBlank() && !name.equals(expectedDirName)) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.WARNING,
-                    Skill.Diagnostic.Kind.VALIDATION,
-                    name,
-                    source,
-                    "name '" + name + "' does not match parent directory '" + expectedDirName + "'"));
+            diagnostics.add(Skill.Diagnostic.warning(
+                    name, source, "name '" + name + "' does not match parent directory '" + expectedDirName + "'"));
         }
     }
 
@@ -249,9 +207,7 @@ final class SkillFrontmatter {
             }
             int colon = findMappingColon(line);
             if (colon <= 0) {
-                diagnostics.add(new Skill.Diagnostic(
-                        Skill.Diagnostic.Severity.WARNING,
-                        Skill.Diagnostic.Kind.PARSE,
+                diagnostics.add(Skill.Diagnostic.warning(
                         fallbackName == null ? "" : fallbackName,
                         source,
                         "Ignoring malformed frontmatter line: " + trimmed));

@@ -64,11 +64,13 @@ class SkillsTest {
         Skill skill = result.skill().orElseThrow();
         assertThat(skill.name()).isEqualTo("pdf-processing");
         assertThat(skill.description()).isEqualTo("Extract text, inspect forms, and merge PDF files.");
-        assertThat(skill.license()).isEqualTo("MIT");
-        assertThat(skill.compatibility()).isEqualTo("Requires python3 and PyPDF2");
-        assertThat(skill.allowedTools()).containsExactly("read", "grep");
-        assertThat(skill.properties()).containsEntry("author", "data-eng").containsEntry("version", "1.2");
-        assertThat(skill.disableModelInvocation()).isFalse();
+        assertThat(skill.metadata().license()).isEqualTo("MIT");
+        assertThat(skill.metadata().compatibility()).isEqualTo("Requires python3 and PyPDF2");
+        assertThat(skill.metadata().allowedTools()).containsExactly("read", "grep");
+        assertThat(skill.metadata().properties())
+                .containsEntry("author", "data-eng")
+                .containsEntry("version", "1.2");
+        assertThat(skill.metadata().disableModelInvocation()).isFalse();
         assertThat(skill.loadBody()).isEqualTo("# PDF Instructions\nUse scripts/extract.sh.");
     }
 
@@ -91,8 +93,8 @@ class SkillsTest {
         assertThat(parsed.skill()).isPresent();
         Skill s = parsed.skill().orElseThrow();
         assertThat(s.description()).isEqualTo("Line one\nLine two");
-        assertThat(s.allowedTools()).containsExactly("read", "bash");
-        assertThat(s.properties()).containsEntry("team", "core").containsEntry("tier", "1");
+        assertThat(s.metadata().allowedTools()).containsExactly("read", "bash");
+        assertThat(s.metadata().properties()).containsEntry("team", "core").containsEntry("tier", "1");
         assertThat(parsed.diagnostics())
                 .extracting(Skill.Diagnostic::message)
                 .anyMatch(m -> m.contains("invalid characters"))
@@ -104,14 +106,13 @@ class SkillsTest {
         // Missing description skips loading and emits ERROR diagnostic
         Skill.ParseResult noDesc = Skill.parse("---\nname: review\n---\nBody");
         assertThat(noDesc.skill()).isEmpty();
-        assertThat(noDesc.diagnostics())
-                .anyMatch(d -> d.severity() == Skill.Diagnostic.Severity.ERROR
-                        && d.message().contains("description is required"));
+        assertThat(noDesc.diagnostics()).anyMatch(d -> d.error() && d.message().contains("description is required"));
 
-        // Unclosed frontmatter emits PARSE ERROR
+        // Unclosed frontmatter emits parse error
         Skill.ParseResult unclosed = Skill.parse("---\nname: broken\ndescription: hi\n");
         assertThat(unclosed.skill()).isEmpty();
-        assertThat(unclosed.diagnostics()).anyMatch(d -> d.kind() == Skill.Diagnostic.Kind.PARSE);
+        assertThat(unclosed.diagnostics())
+                .anyMatch(d -> d.error() && d.message().contains("Unclosed YAML frontmatter"));
 
         // Single-character quote value must not crash unquoting
         Skill.ParseResult singleQuote = Skill.parse("---\nname: review\ndescription: \"\n---\nBody");
@@ -319,7 +320,8 @@ class SkillsTest {
         Skills firstWins = Skills.builder().skill(first).skill(second).build();
         assertThat(firstWins.find("dup").orElseThrow().loadBody()).isEqualTo("v1");
         assertThat(firstWins.diagnostics()).hasSize(1);
-        assertThat(firstWins.diagnostics().getFirst().kind()).isEqualTo(Skill.Diagnostic.Kind.COLLISION);
+        assertThat(firstWins.diagnostics().getFirst().error()).isFalse();
+        assertThat(firstWins.diagnostics().getFirst().message()).contains("Duplicate skill");
 
         Skills lastWins = Skills.builder()
                 .collisionPolicy(Skills.CollisionPolicy.LAST_WINS)

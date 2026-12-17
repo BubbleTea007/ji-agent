@@ -62,13 +62,7 @@ public final class SkillSources {
                 verifiedDir = WorkspaceFs.resolve(root, STANDARD_SKILLS_DIR, true);
             } catch (JiException e) {
                 return new Skill.LoadResult(
-                        List.of(),
-                        List.of(new Skill.Diagnostic(
-                                Skill.Diagnostic.Severity.WARNING,
-                                Skill.Diagnostic.Kind.IO,
-                                "",
-                                skillsDir.toString(),
-                                e.getMessage())));
+                        List.of(), List.of(Skill.Diagnostic.warning("", skillsDir.toString(), e.getMessage())));
             }
             if (!Files.isDirectory(verifiedDir)) return Skill.LoadResult.EMPTY;
             return scanDirectory(verifiedDir, realRoot, true, realRoot, null);
@@ -192,12 +186,8 @@ public final class SkillSources {
                 children = list.sorted(Comparator.comparing(p -> p.getFileName().toString()))
                         .toList();
             } catch (IOException e) {
-                diagnostics.add(new Skill.Diagnostic(
-                        Skill.Diagnostic.Severity.WARNING,
-                        Skill.Diagnostic.Kind.IO,
-                        "",
-                        dir.toString(),
-                        "Failed to list directory: " + e.getMessage()));
+                diagnostics.add(
+                        Skill.Diagnostic.warning("", dir.toString(), "Failed to list directory: " + e.getMessage()));
                 return;
             }
 
@@ -261,21 +251,12 @@ public final class SkillSources {
         try {
             raw = WorkspaceFs.readUtf8NoFollowBounded(realFile, MAX_SKILL_BYTES);
         } catch (IOException | JiException e) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.IO,
-                    "",
-                    location,
-                    "Failed to read SKILL.md: " + e.getMessage()));
+            diagnostics.add(Skill.Diagnostic.error("", location, "Failed to read SKILL.md: " + e.getMessage()));
             return;
         }
         if (raw == null) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.IO,
-                    "",
-                    location,
-                    "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
+            diagnostics.add(Skill.Diagnostic.error(
+                    "", location, "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
             return;
         }
 
@@ -314,12 +295,8 @@ public final class SkillSources {
                 while (slashUrls.hasMoreElements()) candidates.add(slashUrls.nextElement());
             }
         } catch (IOException e) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.IO,
-                    "",
-                    "classpath:" + prefix,
-                    "Failed to enumerate classpath resources: " + e.getMessage()));
+            diagnostics.add(Skill.Diagnostic.error(
+                    "", "classpath:" + prefix, "Failed to enumerate classpath resources: " + e.getMessage()));
             return new Skill.LoadResult(skills, diagnostics);
         }
         // Also inspect JAR URLs on URLClassLoader directly to handle JARs built without explicit directory entries.
@@ -347,12 +324,8 @@ public final class SkillSources {
                         }
                     }
                 } catch (URISyntaxException e) {
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.WARNING,
-                            Skill.Diagnostic.Kind.IO,
-                            "",
-                            url.toString(),
-                            "Invalid classpath directory URL: " + e.getMessage()));
+                    diagnostics.add(Skill.Diagnostic.warning(
+                            "", url.toString(), "Invalid classpath directory URL: " + e.getMessage()));
                 }
             } else if ("jar".equals(protocol)) {
                 String spec = url.getFile();
@@ -416,9 +389,7 @@ public final class SkillSources {
                 String location = "classpath:" + skillResource;
                 byte[] bytes = readClasspathBounded(loader, skillResource, MAX_SKILL_BYTES);
                 if (bytes == null) {
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.ERROR,
-                            Skill.Diagnostic.Kind.IO,
+                    diagnostics.add(Skill.Diagnostic.error(
                             "",
                             location,
                             "Classpath SKILL.md unreadable or exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
@@ -436,12 +407,8 @@ public final class SkillSources {
                                 skill.withContentLoader(new ClasspathContentLoader(loader, skillDir, bundled))));
             }
         } catch (IOException e) {
-            diagnostics.add(new Skill.Diagnostic(
-                    Skill.Diagnostic.Severity.ERROR,
-                    Skill.Diagnostic.Kind.IO,
-                    "",
-                    url.toString(),
-                    "Failed to scan JAR skill source: " + e.getMessage()));
+            diagnostics.add(
+                    Skill.Diagnostic.error("", url.toString(), "Failed to scan JAR skill source: " + e.getMessage()));
         }
     }
 

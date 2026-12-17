@@ -12,14 +12,14 @@ import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.middleware.Skills;
 
 /**
- * Lightweight {@link AgentPlugin} discovering workspace-scoped context files
+ * Package-private {@link AgentPlugin} discovering workspace-scoped context files
  * ({@code AGENTS.md}/{@code CLAUDE.md} inside the workspace root, never escaping parent directories)
  * and Agent Skills under {@code .agents/skills} backed by {@link Skills}.
  */
-public final class WorkspaceResources implements AgentPlugin {
+final class WorkspaceResources implements AgentPlugin {
     private static final long MAX_RESOURCE_BYTES = 512 * 1024;
 
-    public record ContextFile(Path path, String content) {}
+    record ContextFile(Path path, String content) {}
 
     private final Path workspace;
     private final List<ContextFile> contextFiles;

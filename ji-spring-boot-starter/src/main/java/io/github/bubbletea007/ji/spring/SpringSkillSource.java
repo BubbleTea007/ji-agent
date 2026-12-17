@@ -58,12 +58,8 @@ final class SpringSkillSource implements Skill.Source {
             try {
                 matched = resolver.getResources(pattern);
             } catch (IOException e) {
-                diagnostics.add(new Skill.Diagnostic(
-                        Skill.Diagnostic.Severity.WARNING,
-                        Skill.Diagnostic.Kind.IO,
-                        "",
-                        rawLocation,
-                        "Failed to scan skill location '" + rawLocation + "': " + e.getMessage()));
+                diagnostics.add(Skill.Diagnostic.warning(
+                        "", rawLocation, "Failed to scan skill location '" + rawLocation + "': " + e.getMessage()));
                 continue;
             }
             Arrays.sort(matched, Comparator.comparing(SpringSkillSource::safeUrlString));
@@ -83,21 +79,12 @@ final class SpringSkillSource implements Skill.Source {
                 try {
                     bytes = readResourceBounded(res, MAX_SKILL_BYTES);
                 } catch (IOException e) {
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.ERROR,
-                            Skill.Diagnostic.Kind.IO,
-                            "",
-                            urlStr,
-                            "Failed to read SKILL.md: " + e.getMessage()));
+                    diagnostics.add(Skill.Diagnostic.error("", urlStr, "Failed to read SKILL.md: " + e.getMessage()));
                     continue;
                 }
                 if (bytes == null) {
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.ERROR,
-                            Skill.Diagnostic.Kind.IO,
-                            "",
-                            urlStr,
-                            "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
+                    diagnostics.add(Skill.Diagnostic.error(
+                            "", urlStr, "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
                     continue;
                 }
 

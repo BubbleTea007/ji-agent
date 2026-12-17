@@ -10,14 +10,15 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.middleware.Interceptors;
+import io.github.bubbletea007.ji.middleware.Skills;
 import io.github.bubbletea007.ji.session.SessionManager;
 
 /**
  * Immutable, composable workspace bundle implementing {@link AgentPlugin}.
  *
- * <p>Mounts {@link StandardTools} and {@link WorkspaceResources} ({@code AGENTS.md}/{@code SKILL.md})
- * onto any {@link Agent.Builder}, provides a shared {@link JsonlSessionStore} per workspace, and
- * derives isolated child workspaces via {@link #resolve(String)}.
+ * <p>Mounts {@link StandardTools}, workspace context files ({@code AGENTS.md}/{@code CLAUDE.md}),
+ * and {@code .agents/skills} ({@link Skills}) onto any {@link Agent.Builder}, provides a shared
+ * {@link JsonlSessionStore} per workspace, and derives isolated child workspaces via {@link #resolve(String)}.
  *
  * <p>By default {@link #of(Path)} exposes {@link ToolsMode#READ_ONLY} path-confined file tools; opt
  * in explicitly via {@link #allTools(Path)} or {@link #withTools(ToolsMode)} ({@link ToolsMode#ALL})
@@ -298,8 +299,9 @@ public final class Workspace implements AgentPlugin {
                 sandboxPolicy);
     }
 
-    public WorkspaceResources resources() {
-        return WorkspaceResources.discover(path, loadSkills);
+    /** Discovers {@code .agents/skills} inside this workspace (or {@link Skills#empty()} when disabled). */
+    public Skills skills() {
+        return loadSkills ? Skills.from(SkillSources.workspace(path)) : Skills.empty();
     }
 
     public JsonlSessionStore sessionStore() {

@@ -41,7 +41,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff` and symmetric durable `resume()` / `resume(ResumeInput)`), `RunContext`, `AgentTool`, `AgentInterceptor`, `Approval`, `SessionCheckpoint`.
 * `ji.middleware`: built-in middleware built strictly on `ji.ai` + `ji.core` public APIs (`Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`).
 * `ji.session`: linear append-only `SessionManager`, `SessionStore`, `SessionHeader`, `SessionEntry` (6 variants), `SessionEvent`, and prefix `fork()`.
-* `ji.agent`: `Workspace`, `StandardTools`, `SkillSources`, `WorkspaceResources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
+* `ji.agent`: `Workspace`, `StandardTools`, `SkillSources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
 * `ji.mcp`: standalone MCP client module (`McpPlugin`, `McpConnection`).
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
@@ -410,8 +410,7 @@ Agent agent = Agent.builder(fastModel)
 SignalBus bus = new SignalBus();
 
 Approval approval = Approval.builder(
-                Approval.viaSignalBus(
-                        bus,
+                bus.approvalHandler(
                         req -> {
                             // Forward req.requestId(), req.toolName(), req.arguments(), req.annotations()
                             // to your UI or approval workflow
@@ -421,7 +420,7 @@ Approval approval = Approval.builder(
         .build();
 
 // Deliver the human decision from another thread (race-free regardless of await/deliver ordering):
-Approval.decide(bus, requestId, Approval.Decision.approved());
+bus.decideApproval(requestId, Approval.Decision.approved());
 // Or approve with rewritten args: Approval.Decision.approvedWithArguments(modifiedArgs)
 // Or deny and let the model adapt: Approval.Decision.denied("Invalid arguments")
 // Or deny and immediately terminate the run: Approval.Decision.deniedAndTerminate("Operation aborted")

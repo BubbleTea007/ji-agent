@@ -27,6 +27,7 @@ import org.graalvm.polyglot.io.IOAccess;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 
@@ -58,7 +59,7 @@ final class GraalJsRuntime implements AutoCloseable {
                 .build();
     }
 
-    CodeSandbox.Result execute(
+    CodeSandbox.Execution execute(
             String code,
             List<CodeSandbox.ToolSpec> tools,
             Map<String, Object> storeSnapshot,
@@ -101,7 +102,7 @@ final class GraalJsRuntime implements AutoCloseable {
                 "maxStoreValueChars", limits.maxStoreValueChars(),
                 "maxStoreTotalChars", limits.maxStoreTotalChars()));
 
-        List<CodeSandbox.OutputItem> outputs = Collections.synchronizedList(new ArrayList<>());
+        List<Content> outputs = Collections.synchronizedList(new ArrayList<>());
         List<CodeSandbox.ToolInvocation> invocations = Collections.synchronizedList(new ArrayList<>());
         BlockingQueue<HostEvent> queue = new LinkedBlockingQueue<>();
         Semaphore concurrencyGate = new Semaphore(limits.maxConcurrentToolCalls());
@@ -144,13 +145,12 @@ final class GraalJsRuntime implements AutoCloseable {
                 switch (kind) {
                     case "output_text" -> {
                         String text = arguments.length > 1 ? arguments[1].asString() : "";
-                        boolean console = arguments.length > 2 && arguments[2].asBoolean();
-                        outputs.add(new CodeSandbox.OutputItem.Text(text, console));
+                        outputs.add(Content.text(text));
                     }
                     case "output_image" -> {
                         String data = arguments.length > 1 ? arguments[1].asString() : "";
                         String mime = arguments.length > 2 ? arguments[2].asString() : "";
-                        outputs.add(new CodeSandbox.OutputItem.Image(data, mime));
+                        outputs.add(Content.image(data, mime));
                     }
                     case "done" -> {
                         boolean ok = arguments.length > 1 && arguments[1].asBoolean();
@@ -292,14 +292,15 @@ final class GraalJsRuntime implements AutoCloseable {
             if (finished.ok()) {
                 Object returnVal = parseReturnValue(finished.payloadJson());
                 CodeSandbox.StoreDelta delta = parseStoreDelta(finished.writesJson());
-                return new CodeSandbox.Result(
-                        true,
-                        returnVal,
-                        List.copyOf(outputs),
-                        List.copyOf(invocations),
-                        delta,
-                        null,
-                        elapsedMs(startedNanos));
+                return new CodeSandbox.Execution(
+                        new CodeSandbox.Result(
+                                true,
+                                returnVal,
+                                List.copyOf(outputs),
+                                List.copyOf(invocations),
+                                null,
+                                elapsedMs(startedNanos)),
+                        delta);
             }
             return failed(outputs, invocations, parseJsError(finished.payloadJson()), startedNanos);
         }
@@ -377,9 +378,9 @@ final class GraalJsRuntime implements AutoCloseable {
         });
     }
 
-    private static CodeSandbox.Result cancelledResult(
+    private static CodeSandbox.Execution cancelledResult(
             CancellationToken parentCancel,
-            List<CodeSandbox.OutputItem> outputs,
+            List<Content> outputs,
             List<CodeSandbox.ToolInvocation> invocations,
             long startedNanos) {
         if (parentCancel.isCancelled()) {
@@ -398,19 +399,15 @@ final class GraalJsRuntime implements AutoCloseable {
                 startedNanos);
     }
 
-    private static CodeSandbox.Result failed(
-            List<CodeSandbox.OutputItem> outputs,
+    private static CodeSandbox.Execution failed(
+            List<Content> outputs,
             List<CodeSandbox.ToolInvocation> invocations,
             CodeSandbox.ErrorInfo error,
             long startedNanos) {
-        return new CodeSandbox.Result(
-                false,
-                null,
-                List.copyOf(outputs),
-                List.copyOf(invocations),
-                CodeSandbox.StoreDelta.EMPTY,
-                error,
-                elapsedMs(startedNanos));
+        return new CodeSandbox.Execution(
+                new CodeSandbox.Result(
+                        false, null, List.copyOf(outputs), List.copyOf(invocations), error, elapsedMs(startedNanos)),
+                CodeSandbox.StoreDelta.EMPTY);
     }
 
     private static Object parseReturnValue(String json) {

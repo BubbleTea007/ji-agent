@@ -87,7 +87,7 @@ class JiSkillsAutoConfigurationTest {
                     assertThat(skills.all()).extracting(Skill::name).containsExactly("spring-guide");
                     assertThat(skills.find("spring-guide").orElseThrow().loadBody())
                             .isEqualTo("Workspace override body.");
-                    assertThat(skills.diagnostics()).anyMatch(d -> d.kind() == Skill.Diagnostic.Kind.COLLISION);
+                    assertThat(skills.diagnostics()).anyMatch(d -> d.message().contains("Duplicate skill"));
 
                     Agent agent = ctx.getBean(Agent.class);
                     assertThat(agent.tools()).extracting(AgentTool::name).containsExactly(Skills.ACTIVATE_TOOL_NAME);

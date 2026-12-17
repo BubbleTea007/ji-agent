@@ -59,25 +59,19 @@ public final class Skill {
     }
 
     /** Non-fatal warning or error collected during skill discovery, parsing, or validation. */
-    public record Diagnostic(Severity severity, Kind kind, String skillName, String source, String message) {
-        public enum Severity {
-            WARNING,
-            ERROR
-        }
-
-        public enum Kind {
-            VALIDATION,
-            PARSE,
-            IO,
-            COLLISION
-        }
-
+    public record Diagnostic(boolean error, String skillName, String source, String message) {
         public Diagnostic {
-            severity = Objects.requireNonNull(severity, "severity");
-            kind = Objects.requireNonNull(kind, "kind");
             skillName = skillName == null ? "" : skillName;
             source = source == null ? "" : source;
             message = Objects.requireNonNull(message, "message");
+        }
+
+        public static Diagnostic warning(String skillName, String source, String message) {
+            return new Diagnostic(false, skillName, source, message);
+        }
+
+        public static Diagnostic error(String skillName, String source, String message) {
+            return new Diagnostic(true, skillName, source, message);
         }
     }
 
@@ -153,11 +147,6 @@ public final class Skill {
         return parse(markdown, null, null, null, null);
     }
 
-    /** Parses a {@code SKILL.md} document with optional fallback name and display location. */
-    public static ParseResult parse(String markdown, String fallbackName, String location) {
-        return parse(markdown, fallbackName, null, location, null);
-    }
-
     /**
      * Parses a {@code SKILL.md} document with full directory/location context used by external
      * {@link Source} implementations.
@@ -207,34 +196,6 @@ public final class Skill {
 
     public String description() {
         return metadata.description();
-    }
-
-    public String license() {
-        return metadata.license();
-    }
-
-    public String compatibility() {
-        return metadata.compatibility();
-    }
-
-    public Map<String, String> properties() {
-        return metadata.properties();
-    }
-
-    public List<String> allowedTools() {
-        return metadata.allowedTools();
-    }
-
-    public boolean disableModelInvocation() {
-        return metadata.disableModelInvocation();
-    }
-
-    public String location() {
-        return metadata.location();
-    }
-
-    public String baseDir() {
-        return metadata.baseDir();
     }
 
     public boolean supportsResources() {
@@ -309,21 +270,6 @@ public final class Skill {
     /** Returns a copy of this skill backed by a custom {@link ContentLoader}. */
     public Skill withContentLoader(ContentLoader nextLoader) {
         return new Skill(metadata, Objects.requireNonNull(nextLoader, "loader"));
-    }
-
-    /** Returns a copy of this skill with updated location/baseDir metadata. */
-    public Skill withLocations(String location, String baseDir) {
-        Metadata updated = new Metadata(
-                metadata.name(),
-                metadata.description(),
-                metadata.license(),
-                metadata.compatibility(),
-                metadata.properties(),
-                metadata.allowedTools(),
-                metadata.disableModelInvocation(),
-                location,
-                baseDir);
-        return new Skill(updated, loader);
     }
 
     @Override

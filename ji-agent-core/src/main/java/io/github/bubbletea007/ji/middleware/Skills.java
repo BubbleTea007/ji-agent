@@ -119,8 +119,9 @@ public final class Skills implements AgentPlugin {
             Retriever customRetriever) {
         this.byName = Map.copyOf(orderedSkills);
         this.all = List.copyOf(orderedSkills.values());
-        this.modelVisible =
-                this.all.stream().filter(s -> !s.disableModelInvocation()).toList();
+        this.modelVisible = this.all.stream()
+                .filter(s -> !s.metadata().disableModelInvocation())
+                .toList();
         this.diagnostics = List.copyOf(diagnostics);
         this.disclosureMode = disclosureMode;
         this.slashCommands = slashCommands;
@@ -252,9 +253,9 @@ public final class Skills implements AgentPlugin {
                     .append(SkillFrontmatter.escapeXml(skill.description()))
                     .append("</description>\n");
             if (disclosureMode == DisclosureMode.PROMPT_ONLY
-                    && !skill.location().isEmpty()) {
+                    && !skill.metadata().location().isEmpty()) {
                 sb.append("    <location>")
-                        .append(SkillFrontmatter.escapeXml(skill.location()))
+                        .append(SkillFrontmatter.escapeXml(skill.metadata().location()))
                         .append("</location>\n");
             }
             sb.append("  </skill>\n");
@@ -381,7 +382,7 @@ public final class Skills implements AgentPlugin {
                                 return ToolResult.error("Skill name is required.");
                             }
                             Skill skill = byName.get(name);
-                            if (skill == null || skill.disableModelInvocation()) {
+                            if (skill == null || skill.metadata().disableModelInvocation()) {
                                 return ToolResult.error(unknownSkillMessage(name));
                             }
                             String rendered = formatSkillActivation(skill, ctx.cancellation());
@@ -408,7 +409,7 @@ public final class Skills implements AgentPlugin {
                             Skill skill = byName.get(skillName);
                             Set<String> activated = ctx.runContext().get(ACTIVATED_KEY);
                             boolean explicitlyActivated = activated != null && activated.contains(skillName);
-                            if (skill == null || (skill.disableModelInvocation() && !explicitlyActivated)) {
+                            if (skill == null || (skill.metadata().disableModelInvocation() && !explicitlyActivated)) {
                                 return ToolResult.error(unknownSkillMessage(skillName));
                             }
                             String normalized;
@@ -464,9 +465,9 @@ public final class Skills implements AgentPlugin {
         sb.append("<skill_content name=\"")
                 .append(SkillFrontmatter.escapeXml(skill.name()))
                 .append('"');
-        if (!skill.baseDir().isEmpty()) {
+        if (!skill.metadata().baseDir().isEmpty()) {
             sb.append(" base_dir=\"")
-                    .append(SkillFrontmatter.escapeXml(skill.baseDir()))
+                    .append(SkillFrontmatter.escapeXml(skill.metadata().baseDir()))
                     .append('"');
         }
         sb.append(">\n");
@@ -596,15 +597,14 @@ public final class Skills implements AgentPlugin {
         public Skills build() {
             Map<String, Skill> merged = new LinkedHashMap<>();
             List<Skill.Diagnostic> diagnostics = new ArrayList<>();
+            Skill.Diagnostic firstCollision = null;
             for (Skill.Source source : sources) {
                 Skill.LoadResult result;
                 try {
                     result = source.load();
                 } catch (JiException e) {
                     if (e.code() == JiException.Code.INVALID_CONFIG) throw e;
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.ERROR,
-                            Skill.Diagnostic.Kind.IO,
+                    diagnostics.add(Skill.Diagnostic.error(
                             "",
                             source.toString(),
                             e.getMessage() != null
@@ -612,9 +612,7 @@ public final class Skills implements AgentPlugin {
                                     : e.getClass().getSimpleName()));
                     continue;
                 } catch (RuntimeException e) {
-                    diagnostics.add(new Skill.Diagnostic(
-                            Skill.Diagnostic.Severity.ERROR,
-                            Skill.Diagnostic.Kind.IO,
+                    diagnostics.add(Skill.Diagnostic.error(
                             "",
                             source.toString(),
                             e.getMessage() != null
@@ -628,34 +626,34 @@ public final class Skills implements AgentPlugin {
                     if (skill == null) continue;
                     Skill existing = merged.get(skill.name());
                     if (existing != null) {
-                        String winnerLoc = existing.location().isEmpty() ? "<inline>" : existing.location();
-                        String loserLoc = skill.location().isEmpty() ? "<inline>" : skill.location();
-                        switch (collisionPolicy) {
+                        String winnerLoc = existing.metadata().location().isEmpty()
+                                ? "<inline>"
+                                : existing.metadata().location();
+                        String loserLoc = skill.metadata().location().isEmpty()
+                                ? "<inline>"
+                                : skill.metadata().location();
+                        Skill.Diagnostic collision = switch (collisionPolicy) {
                             case FIRST_WINS ->
-                                diagnostics.add(new Skill.Diagnostic(
-                                        Skill.Diagnostic.Severity.WARNING,
-                                        Skill.Diagnostic.Kind.COLLISION,
+                                Skill.Diagnostic.warning(
                                         skill.name(),
                                         loserLoc,
                                         "Duplicate skill '" + skill.name() + "' ignored; keeping first from "
-                                                + winnerLoc));
+                                                + winnerLoc);
                             case LAST_WINS -> {
                                 merged.put(skill.name(), skill);
-                                diagnostics.add(new Skill.Diagnostic(
-                                        Skill.Diagnostic.Severity.WARNING,
-                                        Skill.Diagnostic.Kind.COLLISION,
+                                yield Skill.Diagnostic.warning(
                                         skill.name(),
                                         winnerLoc,
-                                        "Duplicate skill '" + skill.name() + "' overridden by " + loserLoc));
+                                        "Duplicate skill '" + skill.name() + "' overridden by " + loserLoc);
                             }
                             case FAIL_FAST ->
-                                diagnostics.add(new Skill.Diagnostic(
-                                        Skill.Diagnostic.Severity.ERROR,
-                                        Skill.Diagnostic.Kind.COLLISION,
+                                Skill.Diagnostic.error(
                                         skill.name(),
                                         loserLoc,
-                                        "Duplicate skill '" + skill.name() + "' conflicts with " + winnerLoc));
-                        }
+                                        "Duplicate skill '" + skill.name() + "' conflicts with " + winnerLoc);
+                        };
+                        diagnostics.add(collision);
+                        if (firstCollision == null) firstCollision = collision;
                     } else {
                         merged.put(skill.name(), skill);
                     }
@@ -669,12 +667,8 @@ public final class Skills implements AgentPlugin {
                     }
                 }
             }
-            if (collisionPolicy == CollisionPolicy.FAIL_FAST) {
-                for (Skill.Diagnostic d : diagnostics) {
-                    if (d.kind() == Skill.Diagnostic.Kind.COLLISION) {
-                        throw new JiException(JiException.Code.INVALID_CONFIG, d.message());
-                    }
-                }
+            if (collisionPolicy == CollisionPolicy.FAIL_FAST && firstCollision != null) {
+                throw new JiException(JiException.Code.INVALID_CONFIG, firstCollision.message());
             }
             if (strictValidation && !diagnostics.isEmpty()) {
                 Skill.Diagnostic first = diagnostics.getFirst();

@@ -63,8 +63,8 @@ class SkillSourcesTest {
         assertThat(skills.all()).extracting(Skill::name).containsExactly("db-audit");
 
         Skill audit = skills.find("db-audit").orElseThrow();
-        assertThat(audit.location()).isEqualTo(".agents/skills/db-audit/SKILL.md");
-        assertThat(audit.baseDir()).isEqualTo(".agents/skills/db-audit");
+        assertThat(audit.metadata().location()).isEqualTo(".agents/skills/db-audit/SKILL.md");
+        assertThat(audit.metadata().baseDir()).isEqualTo(".agents/skills/db-audit");
         assertThat(audit.supportsResources()).isTrue();
         assertThat(audit.listResources()).extracting(Skill.Resource::path).contains("references/indexes.md");
         assertThat(audit.readResource("references/indexes.md", 8192)).contains("Prefer composite B-tree indexes.");
@@ -178,14 +178,14 @@ class SkillSourcesTest {
             assertThat(skills.all()).extracting(Skill::name).containsExactlyInAnyOrder("java-style", "jar-skill");
 
             Skill javaStyle = skills.find("java-style").orElseThrow();
-            assertThat(javaStyle.location()).isEqualTo("classpath:bundled-skills/java-style/SKILL.md");
-            assertThat(javaStyle.baseDir()).isEmpty();
+            assertThat(javaStyle.metadata().location()).isEqualTo("classpath:bundled-skills/java-style/SKILL.md");
+            assertThat(javaStyle.metadata().baseDir()).isEmpty();
             assertThat(javaStyle.loadBody()).isEqualTo("Use records.");
             assertThat(javaStyle.readResource("references/style.md", 8192)).contains("4-space indentation.");
 
             Skill jarSkill = skills.find("jar-skill").orElseThrow();
-            assertThat(jarSkill.location()).isEqualTo("classpath:bundled-skills/jar-skill/SKILL.md");
-            assertThat(jarSkill.baseDir()).isEmpty();
+            assertThat(jarSkill.metadata().location()).isEqualTo("classpath:bundled-skills/jar-skill/SKILL.md");
+            assertThat(jarSkill.metadata().baseDir()).isEmpty();
             assertThat(jarSkill.loadBody()).isEqualTo("JAR instructions.");
             assertThat(jarSkill.listResources())
                     .extracting(Skill.Resource::path)

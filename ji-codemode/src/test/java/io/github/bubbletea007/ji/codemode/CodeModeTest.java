@@ -68,12 +68,9 @@ class CodeModeTest {
             assertThat(res.returnValue()).isEqualTo(List.of("item:a", "item:b", "item:c"));
             assertThat(res.calls()).hasSize(3);
             assertThat(res.outputs())
-                    .anyMatch(o -> o instanceof CodeSandbox.OutputItem.Text t
-                            && !t.console()
+                    .anyMatch(o -> o instanceof Content.Text t
                             && t.text().contains("mcp__orders__fetch_item(args: { id: string }): Promise<string>;"))
-                    .anyMatch(o -> o instanceof CodeSandbox.OutputItem.Text t
-                            && t.console()
-                            && t.text().equals("count 1"));
+                    .anyMatch(o -> o instanceof Content.Text t && t.text().equals("count 1"));
         }
     }
 
@@ -91,17 +88,15 @@ class CodeModeTest {
                     """, List.of(), state, CancellationToken.none());
             assertThat(r1.ok()).isTrue();
             assertThat(r1.returnValue()).isEqualTo(List.of(1, 2));
-            r1.storeDelta().applyTo(state);
             assertThat(state).containsEntry("runs", 1).containsEntry("items", List.of(1, 2));
 
-            // Failed script must NOT report store mutations
+            // Failed script must NOT mutate store
             CodeSandbox.Result rFail = sandbox.execute("""
                     store("runs", 999);
                     throw new Error("boom");
                     """, List.of(), state, CancellationToken.none());
             assertThat(rFail.ok()).isFalse();
             assertThat(rFail.error().kind()).isEqualTo(CodeSandbox.ErrorInfo.Kind.RUNTIME);
-            assertThat(rFail.storeDelta().isEmpty()).isTrue();
             assertThat(state).containsEntry("runs", 1);
 
             // exit() commits store writes cleanly and stops execution
@@ -114,8 +109,7 @@ class CodeModeTest {
                     """, List.of(), state, CancellationToken.none());
             assertThat(rExit.ok()).isTrue();
             assertThat(rExit.returnValue()).isEqualTo("done-early");
-            assertThat(rExit.outputs()).containsExactly(new CodeSandbox.OutputItem.Text("early", false));
-            rExit.storeDelta().applyTo(state);
+            assertThat(rExit.outputs()).containsExactly(Content.text("early"));
             assertThat(state).containsEntry("runs", 2).doesNotContainKey("items");
         }
     }
@@ -418,12 +412,10 @@ class CodeModeTest {
                         })
                 .readOnly();
 
-        CodeSandbox.Limits shortLimits =
-                CodeSandbox.Limits.builder().timeout(Duration.ofMillis(180)).build();
-        assertThat(shortLimits.toBuilder().build()).isEqualTo(shortLimits);
-
-        try (CodeMode codeMode =
-                CodeMode.builder().tool(slowTool).limits(shortLimits).build()) {
+        try (CodeMode codeMode = CodeMode.builder()
+                .tool(slowTool)
+                .sandbox(s -> s.timeout(Duration.ofMillis(180)))
+                .build()) {
             List<ChatModel.Request> captured = new ArrayList<>();
             ChatModel model = scriptedModel(
                     captured,
