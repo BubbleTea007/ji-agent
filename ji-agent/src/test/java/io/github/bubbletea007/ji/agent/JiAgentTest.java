@@ -185,19 +185,20 @@ class JiAgentTest {
     void workspaceComposesToolsResourcesWithoutEscapingParentDirAndIsolatesChildren() throws Exception {
         Path parent = workspace.resolve("parent");
         Path childDir = parent.resolve("tenant-a");
-        Path skillDir = childDir.resolve(".ji/skills/review");
+        Path skillDir = childDir.resolve(".agents/skills/review");
         Files.createDirectories(skillDir);
         Files.writeString(parent.resolve("AGENTS.md"), "PARENT_SECRET_RULE");
         Files.writeString(childDir.resolve("AGENTS.md"), "Child rule.");
-        Files.writeString(skillDir.resolve("SKILL.md"), "---\nname: review\ndescription: \"\n---\n");
+        Files.writeString(
+                skillDir.resolve("SKILL.md"),
+                "---\nname: review\ndescription: Review Java pull requests.\n---\nCheck tests first.\n");
 
-        // Symlinked .agents/skills pointing outside the workspace MUST NOT be loaded.
+        // Symlinked skill directory inside .agents/skills pointing outside the workspace MUST NOT be loaded.
         Path outsideSkills = Files.createTempDirectory("ji-outside-skills-");
         try {
             Files.createDirectories(outsideSkills.resolve("evil"));
             Files.writeString(outsideSkills.resolve("evil/SKILL.md"), "---\nname: evil\ndescription: escaped\n---\n");
-            Files.createDirectories(childDir.resolve(".agents"));
-            Files.createSymbolicLink(childDir.resolve(".agents/skills"), outsideSkills);
+            Files.createSymbolicLink(childDir.resolve(".agents/skills/evil"), outsideSkills.resolve("evil"));
 
             // Safe default: Workspace.of(path) defaults to READ_ONLY (bash/write/edit require explicit allTools).
             Workspace ws = Workspace.of(childDir);
@@ -209,14 +210,14 @@ class JiAgentTest {
             Agent agent = Agent.builder(model).systemPrompt("Base.").plugin(ws).build();
             assertThat(agent.tools())
                     .extracting(AgentTool::name)
-                    .containsExactlyInAnyOrder("read", "ls", "find", "grep");
+                    .containsExactlyInAnyOrder("read", "ls", "find", "grep", "activate_skill");
             agent.run("hi");
 
             String prompt = captured.getFirst().prompt().systemPrompt();
             assertThat(prompt)
                     .contains("Base.")
                     .contains("Child rule.")
-                    .contains("review")
+                    .contains("<name>review</name>")
                     .doesNotContain("PARENT_SECRET_RULE")
                     .doesNotContain("evil");
             assertThat(ws.sessionStore()).isSameAs(ws.sessionStore());
@@ -225,7 +226,7 @@ class JiAgentTest {
             assertThat(nested.path()).isEqualTo(childDir.resolve("sub"));
             assertThatThrownBy(() -> ws.resolve("../escape")).isInstanceOf(IllegalArgumentException.class);
         } finally {
-            Files.deleteIfExists(childDir.resolve(".agents/skills"));
+            Files.deleteIfExists(childDir.resolve(".agents/skills/evil"));
             Files.deleteIfExists(outsideSkills.resolve("evil/SKILL.md"));
             Files.deleteIfExists(outsideSkills.resolve("evil"));
             Files.deleteIfExists(outsideSkills);

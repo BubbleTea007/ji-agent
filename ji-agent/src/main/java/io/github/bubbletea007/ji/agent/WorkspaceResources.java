@@ -1,49 +1,47 @@
 package io.github.bubbletea007.ji.agent;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Stream;
 
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentPlugin;
+import io.github.bubbletea007.ji.middleware.Skills;
 
 /**
  * Lightweight {@link AgentPlugin} discovering workspace-scoped context files
  * ({@code AGENTS.md}/{@code CLAUDE.md} inside the workspace root, never escaping parent directories)
- * and skills ({@code SKILL.md} with YAML frontmatter).
+ * and Agent Skills under {@code .agents/skills} backed by {@link Skills}.
  */
 public final class WorkspaceResources implements AgentPlugin {
     private static final long MAX_RESOURCE_BYTES = 512 * 1024;
 
     public record ContextFile(Path path, String content) {}
 
-    public record Skill(String name, String description, Path file) {}
-
     private final Path workspace;
     private final List<ContextFile> contextFiles;
-    private final List<Skill> skills;
+    private final Skills skills;
 
-    private WorkspaceResources(Path workspace, List<ContextFile> contextFiles, List<Skill> skills) {
+    private WorkspaceResources(Path workspace, List<ContextFile> contextFiles, Skills skills) {
         this.workspace = workspace;
         this.contextFiles = List.copyOf(contextFiles);
-        this.skills = List.copyOf(skills);
+        this.skills = Objects.requireNonNull(skills, "skills");
     }
 
-    /** Discovers {@code AGENTS.md}/{@code CLAUDE.md} and skills ({@code .ji/skills}, {@code .agents/skills}). */
+    /** Discovers {@code AGENTS.md}/{@code CLAUDE.md} and {@code .agents/skills} inside {@code workspace}. */
     public static WorkspaceResources discover(Path workspace) {
+        return discover(workspace, true);
+    }
+
+    /** Discovers workspace context files and optionally {@code .agents/skills}. */
+    public static WorkspaceResources discover(Path workspace, boolean loadSkills) {
         Path root =
                 Objects.requireNonNull(workspace, "workspace").toAbsolutePath().normalize();
         List<ContextFile> contexts = discoverContextFiles(root);
-        List<Skill> skills = discoverSkills(root, List.of(root.resolve(".ji/skills"), root.resolve(".agents/skills")));
+        Skills skills = loadSkills ? Skills.from(SkillSources.workspace(root)) : Skills.empty();
         return new WorkspaceResources(root, contexts, skills);
     }
 
@@ -55,12 +53,13 @@ public final class WorkspaceResources implements AgentPlugin {
         return contextFiles;
     }
 
-    public List<Skill> skills() {
+    /** Returns the discovered {@link Skills} catalog for {@code .agents/skills}. */
+    public Skills skills() {
         return skills;
     }
 
-    /** Formats discovered context files and skill catalog as a system prompt addendum. */
-    public String renderSystemPromptSection() {
+    /** Formats discovered context files ({@code AGENTS.md}/{@code CLAUDE.md}) as a system prompt addendum. */
+    public String renderContextPromptSection() {
         StringBuilder sb = new StringBuilder();
         for (ContextFile cf : contextFiles) {
             if (!sb.isEmpty()) sb.append("\n\n");
@@ -70,24 +69,24 @@ public final class WorkspaceResources implements AgentPlugin {
                     .append(")\n")
                     .append(cf.content().trim());
         }
-        if (!skills.isEmpty()) {
-            if (!sb.isEmpty()) sb.append("\n\n");
-            sb.append("# Available Skills\n");
-            for (Skill s : skills) {
-                sb.append("- **").append(s.name()).append("**");
-                if (!s.description().isBlank()) sb.append(": ").append(s.description());
-                sb.append(" (`")
-                        .append(workspace.relativize(s.file()).toString().replace('\\', '/'))
-                        .append("`)\n");
-            }
-        }
         return sb.toString().trim();
+    }
+
+    /** Formats discovered context files and skill catalog as a combined system prompt addendum. */
+    public String renderSystemPromptSection() {
+        String contextSection = renderContextPromptSection();
+        String skillSection = skills.renderCatalog();
+        if (contextSection.isEmpty()) return skillSection;
+        if (skillSection.isEmpty()) return contextSection;
+        return contextSection + "\n\n" + skillSection;
     }
 
     @Override
     public void configure(Agent.Builder builder) {
-        String section = renderSystemPromptSection();
-        if (!section.isEmpty()) builder.appendSystemPrompt(section);
+        Objects.requireNonNull(builder, "builder");
+        String contextSection = renderContextPromptSection();
+        if (!contextSection.isEmpty()) builder.appendSystemPrompt(contextSection);
+        skills.configure(builder);
     }
 
     private static List<ContextFile> discoverContextFiles(Path workspace) {
@@ -105,66 +104,5 @@ public final class WorkspaceResources implements AgentPlugin {
             }
         }
         return out;
-    }
-
-    private static List<Skill> discoverSkills(Path workspace, List<Path> roots) {
-        Path realRoot = WorkspaceFs.realOrNormalized(workspace);
-        Map<String, Skill> byName = new LinkedHashMap<>();
-        for (Path dir : roots) {
-            if (!Files.isDirectory(dir)) continue;
-            Path realDir = WorkspaceFs.realOrNormalized(dir);
-            if (!realDir.startsWith(realRoot)) continue;
-            try (Stream<Path> walk = Files.walk(dir, 3)) {
-                List<Path> skillFiles = walk.filter(
-                                p -> p.getFileName().toString().equals("SKILL.md"))
-                        .sorted(Comparator.comparing(Path::toString))
-                        .toList();
-                for (Path file : skillFiles) {
-                    Path target = WorkspaceFs.resolveConfinedRegularFile(realRoot, file, true);
-                    if (target == null) continue;
-                    Skill skill = parseSkill(file, target);
-                    if (skill != null) byName.putIfAbsent(skill.name(), skill);
-                }
-            } catch (IOException | UncheckedIOException ignored) {
-            }
-        }
-        return List.copyOf(byName.values());
-    }
-
-    private static Skill parseSkill(Path logicalFile, Path verifiedTarget) {
-        try {
-            String raw = WorkspaceFs.readUtf8NoFollowBounded(verifiedTarget, MAX_RESOURCE_BYTES);
-            if (raw == null) return null;
-            Map<String, String> fm = parseFrontmatter(raw);
-            String fallbackName = logicalFile.getParent() != null
-                    ? logicalFile.getParent().getFileName().toString()
-                    : "skill";
-            String name = fm.getOrDefault("name", fallbackName);
-            String desc = fm.getOrDefault("description", "");
-            return new Skill(name, desc, logicalFile);
-        } catch (IOException | JiException e) {
-            return null;
-        }
-    }
-
-    private static Map<String, String> parseFrontmatter(String text) {
-        if (text == null || !(text.startsWith("---\n") || text.startsWith("---\r\n"))) return Map.of();
-        int start = text.indexOf('\n') + 1;
-        int end = text.indexOf("\n---", start);
-        if (end < 0) return Map.of();
-        Map<String, String> map = new LinkedHashMap<>();
-        for (String line : text.substring(start, end).split("\\R")) {
-            int colon = line.indexOf(':');
-            if (colon > 0) {
-                String k = line.substring(0, colon).trim();
-                String v = line.substring(colon + 1).trim();
-                if (v.length() >= 2
-                        && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
-                    v = v.substring(1, v.length() - 1);
-                }
-                if (!k.isEmpty()) map.put(k, v);
-            }
-        }
-        return map;
     }
 }

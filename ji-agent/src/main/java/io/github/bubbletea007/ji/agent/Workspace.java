@@ -42,6 +42,7 @@ public final class Workspace implements AgentPlugin {
     private final ToolsMode toolsMode;
     private final boolean confine;
     private final boolean loadResources;
+    private final boolean loadSkills;
     private final boolean fsyncSessions;
     private final CommandRunner commandRunner;
     private final SandboxPolicy sandboxPolicy;
@@ -53,6 +54,7 @@ public final class Workspace implements AgentPlugin {
             ToolsMode toolsMode,
             boolean confine,
             boolean loadResources,
+            boolean loadSkills,
             boolean fsyncSessions,
             CommandRunner commandRunner,
             SandboxPolicy sandboxPolicy) {
@@ -63,6 +65,7 @@ public final class Workspace implements AgentPlugin {
         this.toolsMode = Objects.requireNonNull(toolsMode, "toolsMode");
         this.confine = confine;
         this.loadResources = loadResources;
+        this.loadSkills = loadSkills;
         this.fsyncSessions = fsyncSessions;
         this.commandRunner = commandRunner == null ? CommandRunner.host() : commandRunner;
         this.sandboxPolicy = sandboxPolicy == null ? SandboxPolicy.host() : sandboxPolicy;
@@ -74,6 +77,7 @@ public final class Workspace implements AgentPlugin {
             ToolsMode toolsMode,
             boolean confine,
             boolean loadResources,
+            boolean loadSkills,
             boolean fsyncSessions,
             CommandRunner commandRunner,
             SandboxPolicy sandboxPolicy) {
@@ -83,6 +87,7 @@ public final class Workspace implements AgentPlugin {
                 toolsMode,
                 confine,
                 loadResources,
+                loadSkills,
                 fsyncSessions,
                 commandRunner,
                 sandboxPolicy);
@@ -91,7 +96,7 @@ public final class Workspace implements AgentPlugin {
     /** Creates a workspace defaulting to confined {@link ToolsMode#READ_ONLY} file tools. */
     public static Workspace of(Path path) {
         return new Workspace(
-                path, null, ToolsMode.READ_ONLY, true, true, false, CommandRunner.host(), SandboxPolicy.host());
+                path, null, ToolsMode.READ_ONLY, true, true, true, false, CommandRunner.host(), SandboxPolicy.host());
     }
 
     public static Workspace readOnly(Path path) {
@@ -100,7 +105,8 @@ public final class Workspace implements AgentPlugin {
 
     /** Creates a workspace explicitly opting into {@link ToolsMode#ALL}, including {@code bash} (not an OS sandbox). */
     public static Workspace allTools(Path path) {
-        return new Workspace(path, null, ToolsMode.ALL, true, true, false, CommandRunner.host(), SandboxPolicy.host());
+        return new Workspace(
+                path, null, ToolsMode.ALL, true, true, true, false, CommandRunner.host(), SandboxPolicy.host());
     }
 
     public Path path() {
@@ -121,6 +127,10 @@ public final class Workspace implements AgentPlugin {
 
     public boolean loadResources() {
         return loadResources;
+    }
+
+    public boolean loadSkills() {
+        return loadSkills;
     }
 
     public boolean fsyncSessions() {
@@ -146,7 +156,16 @@ public final class Workspace implements AgentPlugin {
     }
 
     public Workspace withTools(ToolsMode mode) {
-        return copy(path, customSessionsDir, mode, confine, loadResources, fsyncSessions, commandRunner, sandboxPolicy);
+        return copy(
+                path,
+                customSessionsDir,
+                mode,
+                confine,
+                loadResources,
+                loadSkills,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
     }
 
     public Workspace allTools() {
@@ -168,6 +187,7 @@ public final class Workspace implements AgentPlugin {
                 toolsMode,
                 confine,
                 loadResources,
+                loadSkills,
                 fsyncSessions,
                 commandRunner,
                 sandboxPolicy);
@@ -180,6 +200,25 @@ public final class Workspace implements AgentPlugin {
                 toolsMode,
                 confine,
                 loadResources,
+                loadSkills,
+                fsyncSessions,
+                commandRunner,
+                sandboxPolicy);
+    }
+
+    /**
+     * Controls whether {@link #configure(Agent.Builder)} mounts {@code .agents/skills} via
+     * {@link io.github.bubbletea007.ji.middleware.Skills} (default {@code true}). Disable when
+     * composing workspace skills into a separate multi-source {@code Skills} plugin.
+     */
+    public Workspace withLoadSkills(boolean loadSkills) {
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                loadSkills,
                 fsyncSessions,
                 commandRunner,
                 sandboxPolicy);
@@ -192,6 +231,7 @@ public final class Workspace implements AgentPlugin {
                 toolsMode,
                 confine,
                 loadResources,
+                loadSkills,
                 fsyncSessions,
                 commandRunner,
                 sandboxPolicy);
@@ -199,17 +239,44 @@ public final class Workspace implements AgentPlugin {
 
     /** Enables or disables {@code fsync} on the workspace's {@link JsonlSessionStore} (default {@code false}). */
     public Workspace withFsyncSessions(boolean fsync) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsync, commandRunner, sandboxPolicy);
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                loadSkills,
+                fsync,
+                commandRunner,
+                sandboxPolicy);
     }
 
     /** Replaces the {@code bash} execution backend. The default is the local, non-sandboxed host runner. */
     public Workspace withCommandRunner(CommandRunner runner) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, runner, sandboxPolicy);
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                loadSkills,
+                fsyncSessions,
+                runner,
+                sandboxPolicy);
     }
 
     /** Replaces the {@link SandboxPolicy} passed to the {@code bash} runner. */
     public Workspace withSandboxPolicy(SandboxPolicy policy) {
-        return copy(path, customSessionsDir, toolsMode, confine, loadResources, fsyncSessions, commandRunner, policy);
+        return copy(
+                path,
+                customSessionsDir,
+                toolsMode,
+                confine,
+                loadResources,
+                loadSkills,
+                fsyncSessions,
+                commandRunner,
+                policy);
     }
 
     /**
@@ -225,13 +292,14 @@ public final class Workspace implements AgentPlugin {
                 toolsMode,
                 confine,
                 loadResources,
+                loadSkills,
                 fsyncSessions,
                 commandRunner,
                 sandboxPolicy);
     }
 
     public WorkspaceResources resources() {
-        return WorkspaceResources.discover(path);
+        return WorkspaceResources.discover(path, loadSkills);
     }
 
     public JsonlSessionStore sessionStore() {
@@ -286,6 +354,6 @@ public final class Workspace implements AgentPlugin {
             case READ_ONLY -> builder.tools(StandardTools.readOnly(path, confine));
             case NONE -> {}
         }
-        if (loadResources) WorkspaceResources.discover(path).configure(builder);
+        if (loadResources) WorkspaceResources.discover(path, loadSkills).configure(builder);
     }
 }

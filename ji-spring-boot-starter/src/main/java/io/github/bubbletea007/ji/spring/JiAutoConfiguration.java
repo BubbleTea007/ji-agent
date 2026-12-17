@@ -45,10 +45,12 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.context.annotation.Scope;
 import org.springframework.core.env.Environment;
+import org.springframework.core.io.support.ResourcePatternResolver;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.core.Agent;
@@ -58,6 +60,8 @@ import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.AgentTools;
 import io.github.bubbletea007.ji.middleware.Compactor;
+import io.github.bubbletea007.ji.middleware.Skill;
+import io.github.bubbletea007.ji.middleware.Skills;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
@@ -90,6 +94,39 @@ public class JiAutoConfiguration {
     @ConditionalOnProperty(prefix = "ji.agent", name = "scan-tool-beans", havingValue = "true", matchIfMissing = true)
     static BeanDefinitionRegistryPostProcessor jiAnnotatedToolRegistrar() {
         return new AnnotatedToolRegistrar();
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "ji.skills", name = "enabled", havingValue = "true", matchIfMissing = true)
+    @ConditionalOnMissingBean
+    Skills jiSkills(
+            JiProperties properties,
+            ResourcePatternResolver resourcePatternResolver,
+            ObjectProvider<Skill.Source> skillSources,
+            ObjectProvider<Skill> skillBeans) {
+        JiProperties.SkillsProps cfg = properties.skills();
+        Skills.Builder builder = Skills.builder()
+                .disclosure(cfg.disclosure())
+                .collisionPolicy(cfg.collisionPolicy())
+                .slashCommands(cfg.slashCommands())
+                .strictValidation(cfg.strict())
+                .searchThreshold(cfg.searchThreshold())
+                .onDiagnostic(d -> LOG.warn("ji-skills [" + d.kind() + "] " + d.source() + ": " + d.message()));
+        if (cfg.maxResourceBytes() != null) {
+            builder.maxResourceBytes(cfg.maxResourceBytes().toBytes());
+        }
+        skillSources.orderedStream().forEach(builder::source);
+        skillBeans.orderedStream().forEach(builder::skill);
+        if (!cfg.locations().isEmpty()) {
+            builder.source(new SpringSkillSource(resourcePatternResolver, cfg.locations()));
+        }
+        try {
+            return builder.build();
+        } catch (JiException e) {
+            throw new JiConfigurationException(
+                    "Invalid ji.skills configuration: " + e.getMessage(),
+                    "Fix the reported SKILL.md diagnostics, resolve duplicate skill names, or set ji.skills.strict=false.");
+        }
     }
 
     @Bean

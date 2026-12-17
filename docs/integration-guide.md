@@ -41,7 +41,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff` and symmetric durable `resume()` / `resume(ResumeInput)`), `RunContext`, `AgentTool`, `AgentInterceptor`, `Approval`, `SessionCheckpoint`.
 * `ji.middleware`: built-in middleware built strictly on `ji.ai` + `ji.core` public APIs (`Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`).
 * `ji.session`: linear append-only `SessionManager`, `SessionStore`, `SessionHeader`, `SessionEntry` (6 variants), `SessionEvent`, and prefix `fork()`.
-* `ji.agent`: `Workspace`, `StandardTools`, `WorkspaceResources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
+* `ji.agent`: `Workspace`, `StandardTools`, `SkillSources`, `WorkspaceResources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
 * `ji.mcp`: standalone MCP client module (`McpPlugin`, `McpConnection`).
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
@@ -572,7 +572,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 ```java
 Workspace ws = Workspace.of(Path.of("./repo")) // defaults to READ_ONLY; use .allTools() to opt into write/edit/bash
         .withConfine(true)                     // default true: blocks traversal and chained/dangling symlink escapes for file tools
-        .withLoadResources(true)               // discovers AGENTS.md / CLAUDE.md and .ji/skills or .agents/skills SKILL.md
+        .withLoadResources(true)               // discovers AGENTS.md / CLAUDE.md and .agents/skills SKILL.md
         .withSessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)

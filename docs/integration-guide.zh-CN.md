@@ -41,7 +41,7 @@
 * `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 与对称持久化恢复 `resume()` / `resume(ResumeInput)` 的 `AgentSession`、`RunContext`、`AgentTool`、`AgentInterceptor`、`Approval`、`SessionCheckpoint`。
 * `ji.middleware`：严格基于 `ji.ai` + `ji.core` 公开 API 构建的内置中间件（`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`），与用户代码完全平权。
 * `ji.session`：线性追加式 `SessionManager`、`SessionStore`、`SessionHeader`、`SessionEntry`（6 个核心变体）、`SessionEvent` 与前缀 `fork()`。
-* `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`WorkspaceResources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
+* `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`SkillSources`、`WorkspaceResources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
 * `ji.mcp`：独立 MCP 客户端模块（`McpPlugin`、`McpConnection`）。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
@@ -572,7 +572,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 ```java
 Workspace ws = Workspace.of(Path.of("./repo")) // 默认 READ_ONLY；如需 write/edit/bash 请显式调用 .allTools()
         .withConfine(true)                     // 默认 true：仅对文件工具生效，禁止路径穿越与链式/悬空符号链接越狱
-        .withLoadResources(true)               // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .ji/skills、.agents/skills 下的 SKILL.md
+        .withLoadResources(true)               // 自动加载根目录 AGENTS.md / CLAUDE.md 及 .agents/skills 下的 SKILL.md
         .withSessionsDirectory(Path.of("./sessions"));
 
 Agent agent = Agent.builder(model)

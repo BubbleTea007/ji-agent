@@ -18,6 +18,7 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
 import io.github.bubbletea007.ji.core.Handoff;
 import io.github.bubbletea007.ji.middleware.Compactor;
+import io.github.bubbletea007.ji.middleware.Skills;
 
 /**
  * Immutable Java 21 record configuration properties for ji-agent.
@@ -27,6 +28,7 @@ import io.github.bubbletea007.ji.middleware.Compactor;
  * @param session Persistent session directory, working-directory, capacity, and compaction settings.
  * @param workspace Optional Workspace plugin configuration (active when ji-agent is on the classpath).
  * @param mcp Optional declarative MCP client servers (active when ji-mcp is on the classpath).
+ * @param skills Optional Agent Skills discovery and progressive disclosure settings.
  */
 @ConfigurationProperties(prefix = "ji")
 public record JiProperties(
@@ -34,7 +36,8 @@ public record JiProperties(
         @DefaultValue AgentProps agent,
         @DefaultValue SessionProps session,
         @DefaultValue WorkspaceProps workspace,
-        @DefaultValue McpProps mcp) {
+        @DefaultValue McpProps mcp,
+        @DefaultValue SkillsProps skills) {
 
     public enum ModelType {
         OPENAI,
@@ -91,6 +94,17 @@ public record JiProperties(
                 ? new WorkspaceProps(null, WorkspaceToolsMode.NONE, true, true, List.of(), false)
                 : workspace;
         mcp = mcp == null ? new McpProps(Map.of(), null, 20_000, false) : mcp;
+        skills = skills == null
+                ? new SkillsProps(
+                        true,
+                        List.of(),
+                        Skills.DisclosureMode.TOOLS,
+                        Skills.CollisionPolicy.FIRST_WINS,
+                        false,
+                        false,
+                        null,
+                        0)
+                : skills;
     }
 
     private static <V> Map<String, V> copyOrdered(Map<String, V> source) {
@@ -289,12 +303,50 @@ public record JiProperties(
     }
 
     /**
+     * Agent Skills discovery and progressive disclosure settings (ji.skills.*).
+     *
+     * @param enabled Enables unified Skills plugin auto-configuration (default true).
+     * @param locations Spring resource locations to scan for SKILL.md (e.g. classpath*:skills/, file:./custom-skills/).
+     * @param disclosure Progressive disclosure mode (TOOLS or PROMPT_ONLY; default TOOLS).
+     * @param collisionPolicy Policy when multiple sources define the same skill name (FIRST_WINS, LAST_WINS, or FAIL_FAST).
+     * @param slashCommands Enables automatic /skill:&lt;name&gt; expansion on user input (default false).
+     * @param strict Fails startup on any skill parse, validation, or collision diagnostic (default false).
+     * @param maxResourceBytes Maximum byte size per bundled skill resource read via read_skill_resource (minimum 1KB).
+     * @param searchThreshold Switches to BM25 search_skills when visible skills exceed this count (0 disables search).
+     */
+    public record SkillsProps(
+            @DefaultValue("true") boolean enabled,
+            List<String> locations,
+            @DefaultValue("TOOLS") Skills.DisclosureMode disclosure,
+            @DefaultValue("FIRST_WINS") Skills.CollisionPolicy collisionPolicy,
+            @DefaultValue("false") boolean slashCommands,
+            @DefaultValue("false") boolean strict,
+            DataSize maxResourceBytes,
+            @DefaultValue("0") int searchThreshold) {
+        public SkillsProps {
+            locations = locations == null ? List.of() : List.copyOf(locations);
+            disclosure = disclosure == null ? Skills.DisclosureMode.TOOLS : disclosure;
+            collisionPolicy = collisionPolicy == null ? Skills.CollisionPolicy.FIRST_WINS : collisionPolicy;
+            if (maxResourceBytes != null && maxResourceBytes.toBytes() < 1024) {
+                throw new JiConfigurationException(
+                        "ji.skills.max-resource-bytes must be >= 1KB (was " + maxResourceBytes + ").",
+                        "Set ji.skills.max-resource-bytes to at least 1KB (e.g. 256KB).");
+            }
+            if (searchThreshold < 0) {
+                throw new JiConfigurationException(
+                        "ji.skills.search-threshold must be >= 0 (was " + searchThreshold + ").",
+                        "Set ji.skills.search-threshold to 0 (inline catalog) or a positive integer.");
+            }
+        }
+    }
+
+    /**
      * Optional Workspace plugin settings.
      *
      * @param path Root directory of the workspace; enables auto-configuration of the Workspace bean.
      * @param tools Standard tool exposure (NONE, READ_ONLY, or ALL); defaults to NONE.
      * @param confine Confines file tools strictly inside path, blocking traversal and symlink escapes.
-     * @param loadResources Discovers AGENTS.md/CLAUDE.md and SKILL.md inside path.
+     * @param loadResources Discovers AGENTS.md/CLAUDE.md and .agents/skills inside path.
      * @param bashEnvAllowlist Optional sensitive environment variable names explicitly allowed through to bash.
      * @param inheritFullBashEnv Opts out of default secret environment scrubbing for bash (default false).
      */

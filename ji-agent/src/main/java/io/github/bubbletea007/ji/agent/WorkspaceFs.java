@@ -294,7 +294,7 @@ final class WorkspaceFs {
     }
 
     /** Hierarchical {@code .gitignore} / {@code .ignore} matcher (ripgrep/fd semantics). */
-    private static final class IgnoreStack {
+    static final class IgnoreStack {
         private record Rule(boolean negated, boolean dirOnly, boolean anchored, Pattern regex) {}
 
         private record Frame(Path dir, List<Rule> rules) {}
