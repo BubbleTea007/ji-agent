@@ -126,6 +126,12 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
     <artifactId>ji-agent</artifactId>
   </dependency>
 
+  <!-- Optional: Sandboxed Code Mode (GraalJS Community + Virtual Threads) -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-codemode</artifactId>
+  </dependency>
+
   <!-- Optional: Standalone MCP client (Session + Stateless 2026-07-28) -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
@@ -161,6 +167,7 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
 |---|---|---|
 | **Core** | `ji-agent-core` | Pure runtime (Jackson 3 only): models, agent loop, sessions, checkpoints, middleware, `ToolSearch`, `Skills` |
 | **Workspace** | `ji-agent` | Confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, `SkillSources`, `JsonlSessionStore` |
+| **Code Mode** | `ji-codemode` | Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`) with concurrent `Promise.all` & TS declarations |
 | **MCP** | `ji-mcp` | Standalone MCP client (`Session` + `Stateless`) with `UNTRUSTED` default tool annotations |
 | **ACP** | `ji-acp` | Zero-extra-dependency ACP v1 JSON-RPC server connecting any `Agent` to JetBrains IDEs & Zed |
 | **Eval** | `ji-eval` | `MockChatModel`, bidirectional VCR JSONL record/replay, `Grader`, and Virtual-Thread `Eval` suites |

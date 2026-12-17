@@ -68,9 +68,16 @@ class ArchitectureTest {
         packageToRoots.forEach((packageName, roots) ->
                 assertEquals(1, roots.size(), () -> "Split package '" + packageName + "' is provided by " + roots));
         assertEquals(
-                Set.of("ji-agent-core", "ji-agent", "ji-mcp", "ji-acp", "ji-eval", "ji-spring-boot-starter"),
+                Set.of(
+                        "ji-agent-core",
+                        "ji-agent",
+                        "ji-codemode",
+                        "ji-mcp",
+                        "ji-acp",
+                        "ji-eval",
+                        "ji-spring-boot-starter"),
                 modules,
-                "Expected exactly the six published module roots, found: " + modules);
+                "Expected exactly the seven published module roots, found: " + modules);
         assertTrue(packageToRoots.size() > 0, "No project packages were scanned");
     }
 
@@ -151,8 +158,10 @@ class ArchitectureTest {
                 .dependOnClassesThat()
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..")
+                        "io.modelcontextprotocol..",
+                        "org.graalvm..")
                 .check(classes);
     }
 
@@ -189,9 +198,11 @@ class ArchitectureTest {
                 .resideInAnyPackage(
                         "java.nio.file..",
                         "org.slf4j..",
+                        "org.graalvm..",
                         "io.modelcontextprotocol..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..")
@@ -287,9 +298,11 @@ class ArchitectureTest {
                 .dependOnClassesThat()
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..")
+                        "io.github.bubbletea007.ji.spring..",
+                        "org.graalvm..")
                 .check(classes);
 
         noClasses()
@@ -298,11 +311,28 @@ class ArchitectureTest {
                 .should()
                 .dependOnClassesThat()
                 .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.modelcontextprotocol..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..")
+                        "io.github.bubbletea007.ji.spring..",
+                        "org.graalvm..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage("io.github.bubbletea007.ji.codemode..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(
+                        "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.mcp..",
+                        "io.modelcontextprotocol..",
+                        "io.github.bubbletea007.ji.acp..",
+                        "io.github.bubbletea007.ji.eval..",
+                        "io.github.bubbletea007.ji.spring..",
+                        "org.slf4j..")
                 .check(classes);
 
         noClasses()
@@ -312,11 +342,13 @@ class ArchitectureTest {
                 .dependOnClassesThat()
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.modelcontextprotocol..",
                         "io.github.bubbletea007.ji.eval..",
                         "io.github.bubbletea007.ji.spring..",
-                        "org.slf4j..")
+                        "org.slf4j..",
+                        "org.graalvm..")
                 .check(classes);
 
         noClasses()
@@ -326,12 +358,14 @@ class ArchitectureTest {
                 .dependOnClassesThat()
                 .resideInAnyPackage(
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.modelcontextprotocol..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.spring..",
                         "org.slf4j..",
-                        "org.junit..")
+                        "org.junit..",
+                        "org.graalvm..")
                 .check(classes);
     }
 
@@ -378,6 +412,7 @@ class ArchitectureTest {
                         "io.github.bubbletea007.ji.session..",
                         "io.github.bubbletea007.ji.middleware..",
                         "io.github.bubbletea007.ji.agent..",
+                        "io.github.bubbletea007.ji.codemode..",
                         "io.github.bubbletea007.ji.mcp..",
                         "io.github.bubbletea007.ji.acp..",
                         "io.github.bubbletea007.ji.eval..")
@@ -426,7 +461,7 @@ class ArchitectureTest {
     @Test
     void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingArraysGenericsAndThrows() {
         List<String> forbiddenPrefixes =
-                List.of("io.modelcontextprotocol.", "tools.jackson.", "com.fasterxml.jackson.");
+                List.of("io.modelcontextprotocol.", "org.graalvm.", "tools.jackson.", "com.fasterxml.jackson.");
 
         ArchCondition<JavaClass> haveCleanPublicSignatures =
                 new ArchCondition<>("not expose third-party SDK or Jackson types/annotations in public API") {
