@@ -258,15 +258,17 @@ class SubagentsTest {
                         toolTurn(
                                 Usage.ZERO,
                                 Content.toolCall(
-                                        "c6", Subagents.SPAWN_TOOL_NAME, Map.of("agent", "orphan", "task", "bg")),
+                                        "c6", Subagents.SPAWN_TOOL_NAME, Map.of("agent", "orphan", "task", "bg")));
+                    case 4 -> {
+                        awaitLatch(orphanStarted);
+                        yield toolTurn(
+                                Usage.ZERO,
                                 Content.toolCall(
                                         "c7",
                                         Subagents.SPAWN_TOOL_NAME,
                                         Map.of("agent", "fast", "task", "over-limit")));
-                    default -> {
-                        awaitLatch(orphanStarted);
-                        yield assistant("Finished early.", Usage.ZERO);
                     }
+                    default -> assistant("Finished early.", Usage.ZERO);
                 };
             }
         };
