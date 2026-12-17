@@ -34,9 +34,9 @@
 ```text
 $ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
 io.github.bubbletea007:ji-agent-core:jar:0.4.0
-\- tools.jackson.core:jackson-databind:jar:3.3.0:compile
+\- tools.jackson.core:jackson-databind:jar:3.3.1:compile
    +- com.fasterxml.jackson.core:jackson-annotations:jar:2.23:compile
-   \- tools.jackson.core:jackson-core:jar:3.3.0:compile
+   \- tools.jackson.core:jackson-core:jar:3.3.1:compile
 ```
 
 > 零厂商 AI SDK · 零 OkHttp · 零 Kotlin · 零 Reactor · 零 SLF4J · 内核运行时零反射 —— 纯原生 JDK 21 `HttpClient` HTTP/2 SSE 与虚拟线程驱动，由 ArchUnit 在每次构建中强制守护。

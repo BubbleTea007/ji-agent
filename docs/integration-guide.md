@@ -31,7 +31,7 @@
 |---|---|
 | Pure in-memory / server-side agent with zero file or process I/O (including `ji.middleware` `Interceptors`, `Compactor`, `ToolSearch`, `Skills`, `Subagents`, `SignalBus`) | `ji-agent-core` |
 | Path-confined workspace file tools (`read`/`write`/`edit`/`ls`/`find`/`grep`) + opt-in non-OS-sandboxed `bash`, `AGENTS.md`/`.agents/skills` discovery (`SkillSources`), JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
-| Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`, concurrent `Promise.all`) | `ji-codemode` (depends on `ji-agent-core` and GraalJS Community 24.2+ UPL-1.0) |
+| Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`, concurrent `Promise.all`) | `ji-codemode` (depends on `ji-agent-core` and GraalJS Community 25.6+ MIT/UPL-1.0) |
 | Connecting to MCP servers | `ji-mcp` (depends on `ji-agent-core` and official `io.modelcontextprotocol.sdk:mcp`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
 | Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |

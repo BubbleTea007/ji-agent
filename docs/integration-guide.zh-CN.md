@@ -31,7 +31,7 @@
 |---|---|
 | 纯内存 / 服务端无文件 I/O Agent（内置 `ji.middleware`：`Interceptors`、`Compactor`、`ToolSearch`、`Skills`、`Subagents`、`SignalBus`） | `ji-agent-core` |
 | 路径受限工作区文件工具（`read`/`write`/`edit`/`ls`/`find`/`grep`）及显式开启的非 OS 沙箱 `bash`、`AGENTS.md`/`.agents/skills`（`SkillSources`）、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
-| 沙箱化 ES2024 编程式工具编排（`CodeMode`、`CodeSandbox`、`Promise.all` 并发） | `ji-codemode`（依赖 `ji-agent-core` 与 GraalJS Community 24.2+ UPL-1.0） |
+| 沙箱化 ES2024 编程式工具编排（`CodeMode`、`CodeSandbox`、`Promise.all` 并发） | `ji-codemode`（依赖 `ji-agent-core` 与 GraalJS Community 25.6+ MIT/UPL-1.0） |
 | 需要连接 MCP Server | `ji-mcp`（显式依赖 `ji-agent-core` 与官方 `io.modelcontextprotocol.sdk:mcp`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
 | Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |

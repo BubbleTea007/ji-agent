@@ -13,7 +13,7 @@
   - Jackson 3（`tools.jackson.*`）。禁止在源码或公开 API 中直接使用 Jackson 2 类型；Jackson 3 传递引入的 `com.fasterxml.jackson.core:jackson-annotations:2.x` 是官方既定坐标，不属于违规
   - Spring Boot 4.2+（仅限 `ji-spring-boot-starter`）
   - 官方 MCP Java SDK 2.2+（仅限独立模块 `ji-mcp` 的 `SdkMcpConnection` 内部适配）
-  - GraalJS Community 24.2+（UPL-1.0，仅限独立模块 `ji-codemode` 的 `GraalJsRuntime` 内部适配）
+  - GraalJS Community 25.6+（MIT / UPL-1.0，仅限独立模块 `ji-codemode` 的 `GraalJsRuntime` 内部适配）
   - Spotless + Palantir Java Format（4 空格缩进、120 列）
 
 ---
