@@ -29,8 +29,9 @@
 
 | 接入场景 | 需要引入的模块 |
 |---|---|
-| 纯内存 / 服务端无文件 I/O Agent（内置 `ji.middleware`：`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`） | `ji-agent-core` |
-| 路径受限工作区文件工具（`read`/`write`/`edit`/`ls`/`find`/`grep`）及显式开启的非 OS 沙箱 `bash`、`AGENTS.md`/`SKILL.md`、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
+| 纯内存 / 服务端无文件 I/O Agent（内置 `ji.middleware`：`Interceptors`、`Compactor`、`ToolSearch`、`Skills`、`Subagents`、`SignalBus`） | `ji-agent-core` |
+| 路径受限工作区文件工具（`read`/`write`/`edit`/`ls`/`find`/`grep`）及显式开启的非 OS 沙箱 `bash`、`AGENTS.md`/`.agents/skills`（`SkillSources`）、JSONL 持久化 | `ji-agent`（传递依赖 `ji-agent-core`） |
+| 沙箱化 ES2024 编程式工具编排（`CodeMode`、`CodeSandbox`、`Promise.all` 并发） | `ji-codemode`（依赖 `ji-agent-core` 与 GraalJS Community 24.2+ UPL-1.0） |
 | 需要连接 MCP Server | `ji-mcp`（显式依赖 `ji-agent-core` 与官方 `io.modelcontextprotocol.sdk:mcp`） |
 | 将 Agent 通过 ACP v1 接入 JetBrains IDE / Zed | `ji-acp`（仅依赖 `ji-agent-core`，零新增运行时依赖） |
 | Agent 测试、VCR 录制回放与 CI 评估门禁 | `ji-eval`（仅依赖 `ji-agent-core`，零 JUnit 或第三方依赖） |
@@ -39,9 +40,10 @@
 核心包分层（由 ArchUnit 强制校验，零环依赖）：
 * `ji.ai`：无状态模型客户端、协议实现、`Chain`、Schema、流式事件、取消令牌与异常。
 * `ji.core`：不可变 `Agent`、内置原生粘性 `Handoff` 与对称持久化恢复 `resume()` / `resume(ResumeInput)` 的 `AgentSession`、`RunContext`、`AgentTool`、`AgentInterceptor`、`Approval`、`SessionCheckpoint`。
-* `ji.middleware`：严格基于 `ji.ai` + `ji.core` 公开 API 构建的内置中间件（`Interceptors`、`Compactor`、`ToolSearch`、`SignalBus`），与用户代码完全平权。
+* `ji.middleware`：严格基于 `ji.ai` + `ji.core` 公开 API 构建的内置中间件（`Interceptors`、`Compactor`、`ToolSearch`、`Skills`、`Subagents`、`SignalBus`），与用户代码完全平权。
 * `ji.session`：线性追加式 `SessionManager`、`SessionStore`、`SessionHeader`、`SessionEntry`（6 个核心变体）、`SessionEvent` 与前缀 `fork()`。
 * `ji.agent`：工作区插件 `Workspace`、`StandardTools`、`SkillSources`、`CommandRunner`、`SandboxPolicy`、`JsonlSessionStore`。
+* `ji.codemode`：独立沙箱编程式工具编排模块（`CodeMode`、`CodeSandbox`）。
 * `ji.mcp`：独立 MCP 客户端模块（`McpPlugin`、`McpConnection`）。
 * `ji.acp`：零新增依赖的 ACP v1 NDJSON JSON-RPC 2.0 服务端（`AcpServer`、`AcpClient`、`AcpSessionFactory`）。
 * `ji.eval`：零新增依赖的测试与评估套件（`MockChatModel`、`Vcr`、`RecordingChatModel`、`RecordingTools`、`Grader`、`Eval`）。
@@ -71,10 +73,16 @@
     <artifactId>ji-agent-core</artifactId>
   </dependency>
 
-  <!-- 可选：Workspace 工具集与 JsonlSessionStore -->
+  <!-- 可选：Workspace 工具集、SkillSources 与 JsonlSessionStore -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- 可选：沙箱化 Code Mode（GraalJS Community + Virtual Threads） -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-codemode</artifactId>
   </dependency>
 
   <!-- 可选：独立 MCP 客户端桥接（自带官方 io.modelcontextprotocol.sdk:mcp） -->

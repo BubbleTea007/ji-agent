@@ -7,8 +7,8 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -167,14 +167,31 @@ public final class JsonlSessionStore implements SessionStore {
                 }
                 try {
                     Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+                } catch (FileSystemException e) {
+                    // Windows rejects moving onto an open/locked destination file (and some filesystems
+                    // reject ATOMIC_MOVE); rewrite the verified temp file back into the still-locked channel.
+                    rewriteLockedChannel(tmp, ch);
                 }
             } finally {
                 Files.deleteIfExists(tmp);
             }
             return null;
         });
+    }
+
+    private void rewriteLockedChannel(Path tmp, FileChannel target) throws IOException {
+        try (FileChannel src = WorkspaceFs.openChannelNoFollow(tmp, StandardOpenOption.READ)) {
+            long total = src.size();
+            target.position(0);
+            long copied = 0;
+            while (copied < total) {
+                long n = src.transferTo(copied, total - copied, target);
+                if (n <= 0) break;
+                copied += n;
+            }
+            target.truncate(copied);
+            if (fsync) target.force(false);
+        }
     }
 
     @Override

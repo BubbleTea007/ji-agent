@@ -29,8 +29,9 @@
 
 | Use Case | Module(s) to Add |
 |---|---|
-| Pure in-memory / server-side agent with zero file or process I/O (including `ji.middleware` `Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`) | `ji-agent-core` |
-| Path-confined workspace file tools (`read`/`write`/`edit`/`ls`/`find`/`grep`) + opt-in non-OS-sandboxed `bash`, `AGENTS.md`/`SKILL.md` discovery, JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
+| Pure in-memory / server-side agent with zero file or process I/O (including `ji.middleware` `Interceptors`, `Compactor`, `ToolSearch`, `Skills`, `Subagents`, `SignalBus`) | `ji-agent-core` |
+| Path-confined workspace file tools (`read`/`write`/`edit`/`ls`/`find`/`grep`) + opt-in non-OS-sandboxed `bash`, `AGENTS.md`/`.agents/skills` discovery (`SkillSources`), JSONL persistence | `ji-agent` (transitively brings in `ji-agent-core`) |
+| Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`, concurrent `Promise.all`) | `ji-codemode` (depends on `ji-agent-core` and GraalJS Community 24.2+ UPL-1.0) |
 | Connecting to MCP servers | `ji-mcp` (depends on `ji-agent-core` and official `io.modelcontextprotocol.sdk:mcp`) |
 | Exposing an agent to JetBrains IDEs / Zed over ACP v1 | `ji-acp` (depends only on `ji-agent-core`; zero extra runtime dependencies) |
 | Testing, VCR JSONL replay & CI agent evaluation | `ji-eval` (depends only on `ji-agent-core`; zero JUnit or third-party dependencies) |
@@ -39,9 +40,10 @@
 Strict cycle-free package layering (enforced by ArchUnit):
 * `ji.ai`: stateless `ChatModel` HTTP/2 SSE providers, protocols, `Chain`, `Schema`, `AssistantEvent`, `CancellationToken`, `JiException`.
 * `ji.core`: immutable `Agent`, `AgentSession` (with native sticky `Handoff` and symmetric durable `resume()` / `resume(ResumeInput)`), `RunContext`, `AgentTool`, `AgentInterceptor`, `Approval`, `SessionCheckpoint`.
-* `ji.middleware`: built-in middleware built strictly on `ji.ai` + `ji.core` public APIs (`Interceptors`, `Compactor`, `ToolSearch`, `SignalBus`).
+* `ji.middleware`: built-in middleware built strictly on `ji.ai` + `ji.core` public APIs (`Interceptors`, `Compactor`, `ToolSearch`, `Skills`, `Subagents`, `SignalBus`).
 * `ji.session`: linear append-only `SessionManager`, `SessionStore`, `SessionHeader`, `SessionEntry` (6 variants), `SessionEvent`, and prefix `fork()`.
 * `ji.agent`: `Workspace`, `StandardTools`, `SkillSources`, `CommandRunner`, `SandboxPolicy`, `JsonlSessionStore`.
+* `ji.codemode`: sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`).
 * `ji.mcp`: standalone MCP client module (`McpPlugin`, `McpConnection`).
 * `ji.acp`: zero-extra-dependency ACP v1 NDJSON JSON-RPC 2.0 server (`AcpServer`, `AcpClient`, `AcpSessionFactory`).
 * `ji.eval`: zero-extra-dependency testing & evaluation (`MockChatModel`, `Vcr`, `RecordingChatModel`, `RecordingTools`, `Grader`, `Eval`).
@@ -71,10 +73,16 @@ Strict cycle-free package layering (enforced by ArchUnit):
     <artifactId>ji-agent-core</artifactId>
   </dependency>
 
-  <!-- Optional: Workspace tools & JsonlSessionStore -->
+  <!-- Optional: Workspace tools, SkillSources & JsonlSessionStore -->
   <dependency>
     <groupId>io.github.bubbletea007</groupId>
     <artifactId>ji-agent</artifactId>
+  </dependency>
+
+  <!-- Optional: Sandboxed Code Mode (GraalJS Community + Virtual Threads) -->
+  <dependency>
+    <groupId>io.github.bubbletea007</groupId>
+    <artifactId>ji-codemode</artifactId>
   </dependency>
 
   <!-- Optional: standalone MCP client bridge (brings in official io.modelcontextprotocol.sdk:mcp) -->
