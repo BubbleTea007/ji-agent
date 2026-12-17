@@ -9,7 +9,6 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
@@ -190,7 +189,7 @@ class CodeModeTest {
     @Test
     void timeoutAndParentCancellationAbortInFlightToolCalls() throws Exception {
         CountDownLatch started = new CountDownLatch(1);
-        AtomicBoolean toolSawCancel = new AtomicBoolean(false);
+        CountDownLatch toolSawCancel = new CountDownLatch(1);
         CodeSandbox.ToolSpec slow =
                 new CodeSandbox.ToolSpec("slow", "Slow tool", Schema.object().build(), (args, cancel) -> {
                     started.countDown();
@@ -200,7 +199,7 @@ class CodeModeTest {
                             return null;
                         });
                     } catch (JiException e) {
-                        if (e.code() == JiException.Code.ABORTED) toolSawCancel.set(true);
+                        if (e.code() == JiException.Code.ABORTED) toolSawCancel.countDown();
                         throw e;
                     }
                     return "late";
@@ -208,14 +207,14 @@ class CodeModeTest {
 
         // Timeout cancels both sandbox and in-flight virtual thread tool
         try (CodeSandbox sandbox =
-                CodeSandbox.builder().timeout(Duration.ofMillis(150)).build()) {
+                CodeSandbox.builder().timeout(Duration.ofMillis(500)).build()) {
+            // Warm up Engine + cached prelude so slow CI runners don't spend the timeout budget on cold init.
+            assertThat(sandbox.execute("return 1;", List.of()).ok()).isTrue();
             CodeSandbox.Result res = sandbox.execute("return await tools.slow();", List.of(slow));
             assertThat(res.ok()).isFalse();
             assertThat(res.error().kind()).isEqualTo(CodeSandbox.ErrorInfo.Kind.TIMEOUT);
-            assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
-            // Give virtual thread brief moment to observe cancel
-            Thread.sleep(50);
-            assertThat(toolSawCancel.get()).isTrue();
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(toolSawCancel.await(2, TimeUnit.SECONDS)).isTrue();
         }
 
         // Parent CancellationToken cancels with ABORTED
@@ -400,6 +399,7 @@ class CodeModeTest {
     }
 
     @Test
+    @SuppressWarnings("try")
     void propagatesSandboxTimeoutCancellationIntoBlockingNestedJavaTools() throws Exception {
         CountDownLatch nestedCancelled = new CountDownLatch(1);
         AgentTool<Map<String, Object>> slowTool = AgentTool.ofMap(
@@ -412,10 +412,11 @@ class CodeModeTest {
                         })
                 .readOnly();
 
-        try (CodeMode codeMode = CodeMode.builder()
-                .tool(slowTool)
-                .sandbox(s -> s.timeout(Duration.ofMillis(180)))
-                .build()) {
+        try (CodeSandbox sandbox =
+                CodeSandbox.builder().timeout(Duration.ofMillis(500)).build()) {
+            assertThat(sandbox.execute("return 1;", List.of()).ok()).isTrue();
+            CodeMode codeMode =
+                    CodeMode.builder().tool(slowTool).sandbox(sandbox).build();
             List<ChatModel.Request> captured = new ArrayList<>();
             ChatModel model = scriptedModel(
                     captured,
