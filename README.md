@@ -165,7 +165,7 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
 
 | Module | Artifact | Purpose |
 |---|---|---|
-| **Core** | `ji-agent-core` | Pure runtime (Jackson 3 only): models, agent loop, sessions, checkpoints, middleware, `ToolSearch`, `Skills` |
+| **Core** | `ji-agent-core` | Pure runtime (Jackson 3 only): models, agent loop, sessions, checkpoints, middleware, `ToolSearch`, `Skills`, async `Subagents` |
 | **Workspace** | `ji-agent` | Confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, `SkillSources`, `JsonlSessionStore` |
 | **Code Mode** | `ji-codemode` | Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`) with concurrent `Promise.all` & TS declarations |
 | **MCP** | `ji-mcp` | Standalone MCP client (`Session` + `Stateless`) with `UNTRUSTED` default tool annotations |

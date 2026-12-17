@@ -165,7 +165,7 @@ flowchart LR
 
 | 模块 | Artifact | 职责 |
 |---|---|---|
-| **Core** | `ji-agent-core` | 纯核心运行时（仅依赖 Jackson 3）：多模型协议、执行循环、会话与检查点、中间件、`ToolSearch`、`Skills` |
+| **Core** | `ji-agent-core` | 纯核心运行时（仅依赖 Jackson 3）：多模型协议、执行循环、会话与检查点、中间件、`ToolSearch`、`Skills`、异步 `Subagents` |
 | **Workspace** | `ji-agent` | 路径受限文件工具、可插拔 `CommandRunner` + `SandboxPolicy`、`SkillSources`、`JsonlSessionStore` |
 | **Code Mode** | `ji-codemode` | 沙箱化 ES2024 代码模式工具调用（`CodeMode`、`CodeSandbox`），支持并发 `Promise.all` 与 TS 声明渲染 |
 | **MCP** | `ji-mcp` | 独立 MCP 客户端（`Session` + `Stateless`），远端工具注解默认 `UNTRUSTED` |
