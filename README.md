@@ -42,7 +42,7 @@ io.github.bubbletea007:ji-agent-core:jar:0.4.0
 > Zero vendor AI SDKs. Zero OkHttp. Zero Kotlin. Zero Reactor. Zero SLF4J. Zero reflection in the core runtime — built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads, and enforced on every build by ArchUnit.
 
 ```java
-Agent agent = Agent.builder(Models.openai("gpt-4.1-mini").build())
+Agent agent = Agent.builder(Models.openai("gpt-6.2-sol").build())
         .systemPrompt("You are a precise Java engineering assistant.")
         .toolsFrom(new OrderService())                                    // @Tool zero-boilerplate binding
         .plugin(Skills.from(SkillSources.workspace(Path.of("."))))        // .agents/skills progressive disclosure
@@ -180,7 +180,7 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
 ### 1. OpenAI-Compatible Providers (DeepSeek / OpenRouter), Retry & Fallback
 
 ```java
-ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-chat")
+ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
         .extraBody("thinking", Map.of("type", "enabled"))
@@ -224,14 +224,14 @@ ji:
       provider: deepseek
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-chat
+      model: deepseek-v4-pro
       reasoning: true
       max-retries: 2
       primary: true
     claude:
       type: anthropic
       api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-4-20250514
+      model: claude-sonnet-5-5
   agent:
     system-prompt: "You are Ji."
     executor-mode: auto

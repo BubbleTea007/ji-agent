@@ -15,7 +15,7 @@
 5. [Streaming Events, Cancellation & Guardrails](#5-streaming-events-cancellation--guardrails)
 6. [Lifecycle Interceptors & Human-in-the-Loop Approvals (`AgentInterceptor` & `Approval`)](#6-lifecycle-interceptors--human-in-the-loop-approvals-agentinterceptor--approval)
 7. [Multi-Turn Sessions, Append-Only Persistence & Compaction (`AgentSession` & `ji.session`)](#7-multi-turn-sessions-append-only-persistence--compaction-agentsession--jisession)
-8. [Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-mcp`, `ji-acp`, `ji-eval`)](#8-workspace-tools-mcp-acp--eval-ji-agent-ji-mcp-ji-acp-ji-eval)
+8. [Workspace, Skills, Code Mode, MCP, ACP & Eval (`ji-agent`, `ji-codemode`, `ji-mcp`, `ji-acp`, `ji-eval`)](#8-workspace-skills-code-mode-mcp-acp--eval-ji-agent-ji-codemode-ji-mcp-ji-acp-ji-eval)
 9. [Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)](#9-spring-boot-4-auto-configuration-ji-spring-boot-starter)
 10. [Error Codes (`JiException`) & Enforced Architecture Boundaries](#10-error-codes-jiexception--enforced-architecture-boundaries)
 11. [Production Observability & Multi-Tenant Security](#11-production-observability--multi-tenant-security)
@@ -125,7 +125,7 @@ Strict cycle-free package layering (enforced by ArchUnit):
 ChatModel gpt = Models.openai("gpt-6.2-sol").build();
 
 // 2) OpenAI flagship (explicit apiMode optional: RESPONSES default on official host, CHAT_COMPLETIONS on compatible hosts)
-ChatModel astra = Models.openai("gpt-6.2-astra")
+ChatModel astra = Models.openai("gpt-6.3-astra")
         .apiMode(Models.ApiMode.RESPONSES)
         .build();
 
@@ -252,11 +252,16 @@ AgentTool<CalcInput> addTool = AgentTool.of(
   * `MODEL_ONLY`: declared to the model, blocked from nested `ctx.callTool(...)`.
   * `DEFERRED`: omitted from default model declarations, callable via `ctx.callTool(...)` or enabled via `session.setActiveTools(...)`.
   * `HIDDEN`: neither declared nor callable.
-* **Nested calls**: `ctx.callTool("other_tool", Map.of(...))` routes through argument validation, interceptors, and events (max nesting depth 16), tagging events with `parentToolCallId`.
+* **Nested calls**: `ctx.callTool("other_tool", Map.of(...))` (or `ctx.callTool(name, args, scopedCancel)` to attach a tighter per-call/sandbox timeout linked to the parent token) routes through argument validation, interceptors, and events (max nesting depth 16), tagging events with `parentToolCallId`.
 
-### 4.3 Multi-Agent Composition: Subagents (`agent.asTool`) & Peer Handoffs (`Handoff`)
+### 4.3 Multi-Agent Composition: Sync Subagents (`agent.asTool`), Peer Handoffs (`Handoff`) & Async Background `Subagents`
 
-1. **Subagent delegation (`agent.asTool(...)`)**: exposes any `Agent` as an isolated `AgentTool` on another `Agent`, propagating `CancellationToken`, `parentToolCallId`, and rolling up `Usage`:
+Choose the topology that matches your workflow:
+* **`agent.asTool(...)`** (`ji.core`): synchronous single-shot RPC — parent blocks until the child finishes.
+* **`Handoff.to(...)`** (`ji.core`): peer control transfer on the **same** conversation history (triage → specialist).
+* **`Subagents`** (`ji.middleware`): asynchronous Virtual-Thread fork-join — spawn multiple specialists in parallel, poll, race (`ANY`) or join (`ALL`), continue completed subagent sessions, and auto-cancel orphans when the parent run exits.
+
+1. **Sync subagent delegation (`agent.asTool(...)`)**: exposes any `Agent` as an isolated `AgentTool` on another `Agent`, propagating `CancellationToken`, `parentToolCallId`, and rolling up `Usage`:
 
 ```java
 Agent researcher = Agent.builder(fastModel)
@@ -283,6 +288,22 @@ try (AgentSession session = triage.newSession()) {
     // session.agent() is now billing; subsequent turns route directly to billing
     session.run("Here is my receipt.");
 }
+```
+
+3. **Async background subagents (`Subagents` plugin)**: zero-dependency structured concurrency in `ji.middleware` exposing four fixed tools (`spawn_agent`, `await_agent`, `poll_agents`, `cancel_agent`) with concurrency/spawn caps, multi-turn continuation via `task_id`, single-count token usage roll-up, and guaranteed child cancellation/cleanup when the parent run finishes or cancels:
+
+```java
+Subagents subagents = Subagents.builder()
+        .agent("researcher", "Parallel codebase exploration", researcher)
+        .agent("reviewer", "Deep Java 21 safety & concurrency review", reviewer)
+        .maxConcurrent(4)
+        .maxTotalSpawns(16)
+        .defaultSubagentTimeout(Duration.ofMinutes(2))
+        .build();
+
+Agent coordinator = Agent.builder(strongModel)
+        .plugin(subagents)
+        .build();
 ```
 
 ### 4.4 Structured Outputs (`Class<T>` & `TypeToken<T>`)
@@ -570,7 +591,7 @@ compactor.summarize(session.messages(), "Preserve file paths and key decisions")
 
 ---
 
-## 8. Workspace Tools, MCP, ACP & Eval (`ji-agent`, `ji-mcp`, `ji-acp`, `ji-eval`)
+## 8. Workspace, Skills, Code Mode, MCP, ACP & Eval (`ji-agent`, `ji-codemode`, `ji-mcp`, `ji-acp`, `ji-eval`)
 
 ### 8.1 `Workspace` Plugin
 
@@ -677,6 +698,54 @@ Eval.Report report = Eval.suite("support-eval")
         .assertPassRate(0.95);
 ```
 
+### 8.5 Agent Skills Progressive Disclosure (`Skills` & `SkillSources`)
+
+`Skills` (`ji.middleware`) implements the 3-tier `agentskills.io` (`SKILL.md`) progressive disclosure model strictly on `ji.core` public APIs (KV-cache-stable: Tier 2 instructions load via tool results instead of mutating the system prompt):
+* **Tier 1 (Catalog)**: compact `<available_skills>` XML metadata in the static system prompt, or zero-dependency BM25 `search_skills` when `searchThreshold` is exceeded.
+* **Tier 2 (Activation)**: read-only `activate_skill` loads full Markdown instructions on demand; optional `/skill:<name>` slash command expansion for user-triggered activation.
+* **Tier 3 (Resources)**: conditional read-only `read_skill_resource` exposes bundled `references/`, `assets/`, or `scripts/` strictly confined to each skill's root directory (rejecting traversal, symlink escapes, and binary files).
+
+```java
+Skills skills = Skills.builder()
+        .source(SkillSources.workspace(Path.of(".")))          // scans .agents/skills (confined)
+        .source(SkillSources.classpath("bundled-skills"))      // exploded dirs & JARs
+        .enableSlashCommands()                                 // supports /skill:<name> args
+        .searchThreshold(25)                                   // switch to BM25 search_skills above 25 skills
+        .build();
+
+Agent agent = Agent.builder(model)
+        .plugin(skills)
+        .build();
+```
+
+`Workspace.of(root)` automatically discovers `.agents/skills` when `loadResources` and `loadSkills` are enabled; opt into user-global `~/.agents/skills` explicitly via `SkillSources.userHome()`.
+
+### 8.6 Sandboxed Programmatic Tool Calling (`ji-codemode`)
+
+Add the optional `io.github.bubbletea007:ji-codemode` module (backed by GraalJS Community 25.6+ MIT/UPL-1.0, isolated behind package-private `GraalJsRuntime`) to let the model orchestrate multi-step tool calls, loops, filtering, and concurrent `Promise.all` inside a locked-down ES2024 sandbox without flooding the LLM context window:
+
+```java
+try (CodeSandbox sandbox = CodeSandbox.builder()
+        .timeout(Duration.ofSeconds(30))
+        .maxStatements(1_000_000)
+        .maxToolCalls(64)
+        .maxConcurrentToolCalls(8)
+        .build()) {
+
+    CodeMode codeMode = CodeMode.builder()
+            .tools(StandardTools.readOnly(Path.of("."), true))
+            .sandbox(sandbox) // shared Engine; caller owns sandbox.close()
+            .build();
+
+    Agent agent = Agent.builder(model)
+            .plugin(Workspace.of(Path.of(".")).withTools(Workspace.ToolsMode.NONE)) // AGENTS.md without duplicate direct tools
+            .plugin(codeMode)
+            .build();
+}
+```
+
+Wrapped tools are registered as `Exposure.DEFERRED` and invoked through `AgentTool.Context.callTool(name, args, cancel)`, preserving every `AgentInterceptor`, `Approval`, `CancellationToken` (including sandbox timeout cancellation of blocking nested tools), and usage guardrail. See [`FullStackCodingAgentExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/FullStackCodingAgentExample.java) and [`CodeModeEvalBenchmarkExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/CodeModeEvalBenchmarkExample.java).
+
 ---
 
 ## 9. Spring Boot 4 Auto-Configuration (`ji-spring-boot-starter`)
@@ -731,6 +800,16 @@ ji:
     max-tokens: 4096
     temperature: 0.2
     scan-tool-beans: true                  # default true: scans non-@Lazy singleton beans for @Tool methods
+  skills:
+    enabled: true                          # default true; auto-configures Skills plugin when sources/locations/beans exist
+    locations:                             # supports classpath*:, classpath:, file:, and nested Fat-JAR resources
+      - classpath*:skills/
+    disclosure: tools                      # tools (default) | prompt-only
+    collision-policy: first-wins           # first-wins (default) | last-wins | fail-fast
+    slash-commands: false                  # default false; expands /skill:<name> prompts
+    strict: false                          # default false; fails startup on any skill diagnostic
+    max-resource-bytes: 256KB              # optional; Tier 3 read_skill_resource cap (default 256KB, min 1KB)
+    search-threshold: 0                    # default 0 (inline catalog); >0 switches to BM25 search_skills
   workspace:
     path: ./workspace                      # requires ji-agent on classpath (otherwise startup fails fast)
     tools: read-only                       # none (default) | read-only | all

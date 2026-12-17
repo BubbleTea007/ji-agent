@@ -42,7 +42,7 @@ io.github.bubbletea007:ji-agent-core:jar:0.4.0
 > 零厂商 AI SDK · 零 OkHttp · 零 Kotlin · 零 Reactor · 零 SLF4J · 内核运行时零反射 —— 纯原生 JDK 21 `HttpClient` HTTP/2 SSE 与虚拟线程驱动，由 ArchUnit 在每次构建中强制守护。
 
 ```java
-Agent agent = Agent.builder(Models.openai("gpt-4.1-mini").build())
+Agent agent = Agent.builder(Models.openai("gpt-6.2-sol").build())
         .systemPrompt("你是一个严谨的 Java 工程助手。")
         .toolsFrom(new OrderService())                                    // @Tool 零样板绑定
         .plugin(Skills.from(SkillSources.workspace(Path.of("."))))        // .agents/skills 渐进式披露
@@ -180,7 +180,7 @@ agent.stream("审计订单 #42，若存在重复扣款则发起退款。")
 ### 1. 接入 DeepSeek / OpenRouter 兼容厂商、重试与降级
 
 ```java
-ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-chat")
+ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
         .apiKey(System.getenv("DEEPSEEK_API_KEY"))
         .reasoning(true)
         .extraBody("thinking", Map.of("type", "enabled"))
@@ -224,14 +224,14 @@ ji:
       provider: deepseek
       base-url: https://api.deepseek.com/v1
       api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-chat
+      model: deepseek-v4-pro
       reasoning: true
       max-retries: 2
       primary: true
     claude:
       type: anthropic
       api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-4-20250514
+      model: claude-sonnet-5-5
   agent:
     system-prompt: "You are Ji."
     executor-mode: auto

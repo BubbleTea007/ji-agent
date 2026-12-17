@@ -34,7 +34,7 @@ public final class AcpStdioExample {
 
     public static void main(String[] args) throws IOException {
         Path fallbackRoot = Path.of(args.length > 0 ? args[0] : System.getProperty("user.dir"));
-        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-4.1-mini"))
+        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-6.2-sol"))
                 .build()
                 .withRetry(2);
         ModelRegistry registry = ModelRegistry.of(model);

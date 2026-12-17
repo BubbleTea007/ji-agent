@@ -10,6 +10,8 @@
 |---|---|---|
 | `read` / `ls` / `find` / `grep` | 路径受限（`confine=true`，拒绝符号链接逃逸） | 是（仅限文件访问） |
 | `write` / `edit` | 路径受限（同上） | 是（仅限文件访问） |
+| `Skills`（`read_skill_resource`） | 严格限定在单个技能真实根目录内，拒绝符号链接逃逸与二进制文件 | 是（仅限技能目录只读） |
+| `ji-codemode`（`CodeSandbox`） | GraalJS `HostAccess.NONE` / `IOAccess.NONE` / 无网络/线程/进程 + 原型锁定 + 语句/超时/输出配额 | 是（应用层脚本沙箱，**非 OS 级内存隔离**） |
 | `bash` | 以**当前用户**身份执行 `/bin/sh -c`，工作目录为 workspace | **否** |
 | 环境变量清洗 | 敏感变量名前缀/子串 denylist | **否**（best-effort） |
 | `Workspace` 默认工具集 | `READ_ONLY`，不含 `bash` | 是（默认不暴露执行） |
@@ -89,4 +91,5 @@ StandardTools.all(workspace, true, runner, policy);
 - 不保证 `bash` 无法访问网络；
 - 不保证 denylist 能覆盖所有凭据命名；
 - 不保证第三方 `CommandRunner` 的实现正确（它必须自己通过安全审计）；
-- 不提供 OS 级沙箱实现，也不在本仓库维护 `bwrap` / `sandbox-exec` 封装。
+- 不提供 OS 级沙箱实现，也不在本仓库维护 `bwrap` / `sandbox-exec` 封装；
+- `ji-codemode` 的 `CodeSandbox` 禁止宿主反射/IO/网络/线程并通过语句数、超时与输出配额防护死循环，但**共享宿主 JVM 堆内存**，高对抗多租户场景下仍应在进程/容器层做内存与 CPU 限额；`SkillSources.userHome()` 默认关闭，仅在调用方显式引入时加载 `~/.agents/skills`。

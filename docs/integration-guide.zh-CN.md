@@ -15,7 +15,7 @@
 5. [流式事件、取消信号与预算护栏](#5-流式事件取消信号与预算护栏)
 6. [生命周期拦截器与人工审批 (`AgentInterceptor` & `Approval`)](#6-生命周期拦截器与人工审批-agentinterceptor--approval)
 7. [多轮会话、追加式持久化与无损压缩 (`AgentSession` & `ji.session`)](#7-多轮会话追加式持久化与无损压缩-agentsession--jisession)
-8. [Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-mcp`、`ji-acp`、`ji-eval`)](#8-workspace-工作区工具mcpacp-与评估套件-ji-agentji-mcpji-acpji-eval)
+8. [Workspace 工作区、Skills、Code Mode、MCP、ACP 与评估套件 (`ji-agent`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval`)](#8-workspace-工作区skills-code-modemp-acp-与评估套件-ji-agentji-codemodeji-mcpji-acpji-eval)
 9. [Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)](#9-spring-boot-4-自动装配接入-ji-spring-boot-starter)
 10. [错误码体系 (`JiException`) 与架构边界](#10-错误码体系-jiexception-与架构边界)
 11. [生产可观测性与多租户安全实践](#11-生产可观测性与多租户安全实践)
@@ -125,7 +125,7 @@
 ChatModel gpt = Models.openai("gpt-6.2-sol").build();
 
 // 2) OpenAI 旗舰（apiMode 可选：官方端点默认 RESPONSES，兼容端点默认 CHAT_COMPLETIONS）
-ChatModel astra = Models.openai("gpt-6.2-astra")
+ChatModel astra = Models.openai("gpt-6.3-astra")
         .apiMode(Models.ApiMode.RESPONSES)
         .build();
 
@@ -252,11 +252,16 @@ AgentTool<CalcInput> addTool = AgentTool.of(
   * `MODEL_ONLY`：仅对模型声明，禁止嵌套调用。
   * `DEFERRED`：默认不对模型声明，仅允许 `ctx.callTool(...)` 调用或通过 `session.setActiveTools(...)` 激活。
   * `HIDDEN`：完全隐藏且不可调用。
-* **嵌套工具调用**：工具执行时调用 `ctx.callTool("other_tool", Map.of(...))` 会经过完整的参数校验、拦截器链与事件分发（最大嵌套深度 16），事件自动携带 `parentToolCallId`。
+* **嵌套工具调用**：工具执行时调用 `ctx.callTool("other_tool", Map.of(...))`（或 `ctx.callTool(name, args, scopedCancel)` 为单次嵌套调用/沙箱超时附加子取消令牌）会经过完整的参数校验、拦截器链与事件分发（最大嵌套深度 16），事件自动携带 `parentToolCallId`。
 
-### 4.3 多 Agent 协作：子代理委派（`agent.asTool`）与平级交接（`Handoff`）
+### 4.3 多 Agent 协作：同步子代理（`agent.asTool`）、平级交接（`Handoff`）与异步后台 `Subagents`
 
-1. **子代理委派（`agent.asTool(...)`）**：任意 `Agent` 都可直接封装为另一个 `Agent` 的工具，自动继承父级 `CancellationToken`、`parentToolCallId` 并向上汇总 `Usage`：
+三种协作原语正交互补，按执行拓扑选择：
+* **`agent.asTool(...)`**（`ji.core`）：同步单次 RPC，父代理阻塞等待子代理返回。
+* **`Handoff.to(...)`**（`ji.core`）：在同一份会话历史上平级移交控制权（如分诊 → 专家）。
+* **`Subagents`**（`ji.middleware`）：基于 Java 21 虚拟线程的异步 Fork-Join，支持后台并发派发、轮询、`ALL`/`ANY` 汇合、复用已完成子代理会话继续追问，以及父任务退出时自动取消全部孤儿子代理。
+
+1. **同步子代理委派（`agent.asTool(...)`）**：任意 `Agent` 都可直接封装为另一个 `Agent` 的工具，自动继承父级 `CancellationToken`、`parentToolCallId` 并向上汇总 `Usage`：
 
 ```java
 Agent researcher = Agent.builder(fastModel)
@@ -283,6 +288,22 @@ try (AgentSession session = triage.newSession()) {
     // 此时 session.agent() 为 billing，后续轮次直接路由给 billing
     session.run("这是我的付款凭证。");
 }
+```
+
+3. **异步后台子代理（`Subagents` 插件）**：零额外依赖、结构化并发，暴露四个固定工具（`spawn_agent`、`await_agent`、`poll_agents`、`cancel_agent`），支持并发/总派发上限、按 `task_id` 延续子会话、不重复计数的 Token 汇总与孤儿自动清理：
+
+```java
+Subagents subagents = Subagents.builder()
+        .agent("researcher", "并行代码库调研与架构梳理", researcher)
+        .agent("reviewer", "Java 21 并发与安全深度评审", reviewer)
+        .maxConcurrent(4)
+        .maxTotalSpawns(16)
+        .defaultSubagentTimeout(Duration.ofMinutes(2))
+        .build();
+
+Agent coordinator = Agent.builder(strongModel)
+        .plugin(subagents)
+        .build();
 ```
 
 ### 4.4 结构化输出（`Class<T>` 与泛型 `TypeToken<T>`）
@@ -570,7 +591,7 @@ compactor.summarize(session.messages(), "保留所有文件路径与结论")
 
 ---
 
-## 8. Workspace 工作区工具、MCP、ACP 与评估套件 (`ji-agent`、`ji-mcp`、`ji-acp`、`ji-eval`)
+## 8. Workspace 工作区、Skills、Code Mode、MCP、ACP 与评估套件 (`ji-agent`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval`)
 
 ### 8.1 `Workspace` 插件
 
@@ -677,6 +698,54 @@ Eval.Report report = Eval.suite("support-eval")
         .assertPassRate(0.95);
 ```
 
+### 8.5 Agent Skills 渐进式披露（`Skills` 与 `SkillSources`）
+
+`Skills`（`ji.middleware`）严格基于 `ji.core` 公开 API 实现 `agentskills.io`（`SKILL.md`）三层渐进式披露（KV-Cache 稳定：L2 正文经工具结果按需加载，不篡改系统提示词前缀）：
+* **L1（目录）**：在静态系统提示词中注入紧凑 `<available_skills>` XML 元数据；当可见技能数超过 `searchThreshold` 时自动切换为零依赖 BM25 `search_skills`。
+* **L2（激活）**：只读 `activate_skill` 按需加载完整 Markdown 指令；可选开启 `/skill:<name>` 斜杠命令展开。
+* **L3（附属资源）**：仅当存在附属文件时才暴露只读 `read_skill_resource`，严格限制在单个技能真实根目录内（拒绝路径穿越、符号链接逃逸与二进制文件）。
+
+```java
+Skills skills = Skills.builder()
+        .source(SkillSources.workspace(Path.of(".")))          // 扫描 .agents/skills（严格路径受限）
+        .source(SkillSources.classpath("bundled-skills"))      // 支持目录与 JAR 包内资源
+        .enableSlashCommands()                                 // 启用 /skill:<name> 展开
+        .searchThreshold(25)                                   // 超过 25 个技能自动切 BM25 search_skills
+        .build();
+
+Agent agent = Agent.builder(model)
+        .plugin(skills)
+        .build();
+```
+
+`Workspace.of(root)` 在 `loadResources` 与 `loadSkills` 开启时会自动扫描 `.agents/skills`；用户全局 `~/.agents/skills` 需通过 `SkillSources.userHome()` 显式引入。
+
+### 8.6 沙箱化编程式工具编排（`ji-codemode`）
+
+引入可选模块 `io.github.bubbletea007:ji-codemode`（底层 GraalJS Community 25.6+ MIT/UPL-1.0，完全隐藏在包私有 `GraalJsRuntime` 后），让模型在受限 ES2024 沙箱内用脚本完成循环、过滤与 `Promise.all` 并发编排，中间结果不进入 LLM 上下文：
+
+```java
+try (CodeSandbox sandbox = CodeSandbox.builder()
+        .timeout(Duration.ofSeconds(30))
+        .maxStatements(1_000_000)
+        .maxToolCalls(64)
+        .maxConcurrentToolCalls(8)
+        .build()) {
+
+    CodeMode codeMode = CodeMode.builder()
+            .tools(StandardTools.readOnly(Path.of("."), true))
+            .sandbox(sandbox) // 复用同一 Engine；调用方负责关闭 sandbox
+            .build();
+
+    Agent agent = Agent.builder(model)
+            .plugin(Workspace.of(Path.of(".")).withTools(Workspace.ToolsMode.NONE)) // 挂载 AGENTS.md，避免重复暴露直调文件工具
+            .plugin(codeMode)
+            .build();
+}
+```
+
+被托管工具自动降级为 `Exposure.DEFERRED`，脚本内所有调用均通过 `AgentTool.Context.callTool(name, args, cancel)` 走完拦截器链、`Approval`、全链路超时取消与用量统计。完整示例见 [`FullStackCodingAgentExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/FullStackCodingAgentExample.java) 与 [`CodeModeEvalBenchmarkExample.java`](../examples/src/main/java/io/github/bubbletea007/ji/examples/CodeModeEvalBenchmarkExample.java)。
+
 ---
 
 ## 9. Spring Boot 4 自动装配接入 (`ji-spring-boot-starter`)
@@ -731,6 +800,16 @@ ji:
     max-tokens: 4096
     temperature: 0.2
     scan-tool-beans: true                  # 默认 true：自动扫描声明了 @Tool 的非 @Lazy 单例 Bean
+  skills:
+    enabled: true                          # 默认 true；存在 locations / Skill.Source / Skill Bean 时自动装配
+    locations:                             # 支持 classpath*:、classpath:、file: 及 Spring Boot 嵌套 Fat-JAR
+      - classpath*:skills/
+    disclosure: tools                      # tools（默认） | prompt-only
+    collision-policy: first-wins           # first-wins（默认） | last-wins | fail-fast
+    slash-commands: false                  # 默认 false；展开 /skill:<name> 斜杠命令
+    strict: false                          # 默认 false；存在任何诊断问题时启动期 fail-fast
+    max-resource-bytes: 256KB              # 可选；L3 read_skill_resource 单文件上限（默认 256KB，最小 1KB）
+    search-threshold: 0                    # 默认 0（内联目录）；>0 时自动切为 BM25 search_skills
   workspace:
     path: ./workspace                      # 需类路径存在 ji-agent（否则启动期 fail-fast）
     tools: read-only                       # none（默认） | read-only | all

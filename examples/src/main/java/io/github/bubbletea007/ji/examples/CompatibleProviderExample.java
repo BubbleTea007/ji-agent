@@ -20,7 +20,7 @@ public final class CompatibleProviderExample {
     private CompatibleProviderExample() {}
 
     public static void main(String[] args) {
-        String modelId = System.getenv().getOrDefault("DEEPSEEK_MODEL", "deepseek-chat");
+        String modelId = System.getenv().getOrDefault("DEEPSEEK_MODEL", "deepseek-v4-pro");
         ChatModel model = Models.compatible("deepseek", "https://api.deepseek.com/v1", modelId)
                 .apiKey(System.getenv("DEEPSEEK_API_KEY"))
                 .reasoning(true)

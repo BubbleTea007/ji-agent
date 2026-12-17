@@ -51,7 +51,7 @@ public final class FullStackCodingAgentExample {
             }
         }
 
-        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-4.1-mini"))
+        ChatModel model = Models.openai(System.getenv().getOrDefault("JI_MODEL", "gpt-6.2-sol"))
                 .build()
                 .withRetry(2);
         ModelRegistry registry = ModelRegistry.of(model);
