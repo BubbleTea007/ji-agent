@@ -46,7 +46,15 @@
     </dependency>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-codemode</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-acp</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-eval</artifactId>
     </dependency>
   </dependencies>
 </project>

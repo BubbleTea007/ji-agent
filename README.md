@@ -251,7 +251,7 @@ ji:
 
 * **[Integration Guide (English)](docs/integration-guide.md)** · **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)**
 * **[Durable Recovery Design](docs/v0.4-design.md)** · **[Security Model](docs/security-model.md)**
-* **[Runnable Examples](examples/src/main/java/io/github/bubbletea007/ji/examples)**: `MinimalAgentExample`, `CompatibleProviderExample`, `AcpStdioExample`
+* **[Runnable Examples](examples/src/main/java/io/github/bubbletea007/ji/examples)**: `MinimalAgentExample`, `CompatibleProviderExample`, `AcpStdioExample`, `FullStackCodingAgentExample`, `CodeModeEvalBenchmarkExample`
 
 ```bash
 ./mvnw clean verify
