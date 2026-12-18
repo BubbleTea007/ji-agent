@@ -74,6 +74,7 @@
     <spotless.version>3.12.0</spotless.version>
     <palantir-java-format.version>2.103.0</palantir-java-format.version>
     <jacoco.version>0.8.16</jacoco.version>
+    <exec.skip>true</exec.skip>
   </properties>
 
   <dependencyManagement>

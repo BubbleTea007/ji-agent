@@ -37,7 +37,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 0.4.x crash matrix (rows 1-9 plus hardening/control-plane rows). Each test builds the exact tree
- * a crash would leave behind and asserts the recovery contract from {@code docs/v0.4-design.md}.
+ * a crash would leave behind and asserts the recovery contract from
+ * {@code docs/reference/internals/v0.4-recovery-rfc.md}.
  */
 class SuspendResumeMatrixTest {
     private FauxChatModel model;

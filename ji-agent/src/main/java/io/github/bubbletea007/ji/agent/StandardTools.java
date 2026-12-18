@@ -43,7 +43,7 @@ import io.github.bubbletea007.ji.core.ToolResult;
  * {@code bash} tool delegates to a {@link CommandRunner}; the default {@link CommandRunner#host()}
  * runs commands as the current user with no OS isolation (no chroot, namespaces, or seccomp), and
  * environment scrubbing is a best-effort denylist rather than a security boundary. See
- * {@code docs/security-model.md} before enabling {@link #all(Path, boolean)} in production.
+ * {@code docs/reference/security-model.md} before enabling {@link #all(Path, boolean)} in production.
  */
 public final class StandardTools {
     private static final int MAX_OUTPUT_CHARS = HostCommandRunner.MAX_OUTPUT_CHARS;

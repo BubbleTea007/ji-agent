@@ -20,7 +20,19 @@
     <maven.source.skip>true</maven.source.skip>
     <maven.javadoc.skip>true</maven.javadoc.skip>
     <gpg.skip>true</gpg.skip>
+    <exec.skip>false</exec.skip>
+    <exec.mainClass>io.github.bubbletea007.ji.examples.QuickstartOfflineExample</exec.mainClass>
   </properties>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.8.0</version>
+      </plugin>
+    </plugins>
+  </build>
 
   <profiles>
     <profile>
@@ -55,6 +67,11 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-eval</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 </project>

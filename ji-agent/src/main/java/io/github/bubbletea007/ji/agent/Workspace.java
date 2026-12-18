@@ -29,7 +29,7 @@ import io.github.bubbletea007.ji.session.SessionManager;
  * full authority (filesystem, network, credentials on disk) and performs only best-effort environment
  * filtering. Multi-tenant or untrusted workloads must supply a real isolation backend via
  * {@link #withCommandRunner(CommandRunner)} and a matching {@link #withSandboxPolicy(SandboxPolicy)}.
- * See {@code docs/security-model.md}.
+ * See {@code docs/reference/security-model.md}.
  */
 public final class Workspace implements AgentPlugin {
     public enum ToolsMode {

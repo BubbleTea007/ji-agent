@@ -1,0 +1,41 @@
+# ji-agent
+
+> Ultra-lean, 1-dependency Java 21 AI Agent SDK (`io.github.bubbletea007:ji-agent-core:0.5.0`). Built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads with Jackson 3 (`tools.jackson.*`) as the sole core dependency — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, and zero Jackson 2 conflicts (coexists cleanly in Spring Boot 3.x and Spring Boot 4.x).
+
+## Critical Integration Rules for Coding Assistants
+
+- **Maven BOM**: Import `io.github.bubbletea007:ji-bom:0.5.0` (`<type>pom</type><scope>import</scope>`).
+- **Compiler `-parameters`**: Classes declaring `@Tool` methods with parameters MUST be compiled with `-parameters` (`<parameters>true</parameters>` in `maven-compiler-plugin`; automatic in Spring Boot), or use programmatic `AgentTool.of(name, desc, InputRecord.class, (in, ctx) -> ...)`.
+- **Spring Boot 3.x vs 4.x**: Use `ji-spring-boot-starter` ONLY on Spring Boot 4.2+. On Spring Boot 3.x / Quarkus / Micronaut, depend on `ji-agent-core` directly and declare `@Bean ChatModel` + `@Bean Agent` manually.
+- **Trusted identity (`RunContext`)**: Never pass `userId` or `tenantId` as `@Tool` parameters or via `ThreadLocal`. Define `static final RunContext.Key<String> USER_ID = RunContext.Key.of("userId")`, seed `agent.stream(msg).context(USER_ID, uid)`, and declare `RunContext ctx` directly in `@Tool` method parameters (`ctx.get(USER_ID)` returns nullable `String`, NOT `Optional`).
+- **Durable approvals & DB persistence**: Use `Approval.durable().forDestructive().build()` with `SessionManager` + custom JDBC/Redis `SessionStore` (serialize records via `SessionHeader.toJson()` / `fromJson()` and `SessionEntry.toJson()` / `fromJson()` plus atomic `appendIfLeaf`). Resume via `session.resume(new AgentSession.ResumeInput(List.of(), Map.of(toolCallId, Approval.Decision.approved()))).complete()`.
+
+## Getting Started
+
+- [Pure Java 21 Quickstart](docs/getting-started/quickstart-java.md): Maven/Gradle setup, zero-API-key `MockChatModel` run, live streaming, structured `record` outputs.
+- [Spring Boot 4 Web Quickstart](docs/getting-started/quickstart-spring-boot.md): `application.yml`, `@Tool` beans with `RunContext`, and `SseEmitter` streaming controller with disconnect cancellation.
+- [Spring Boot 3.x & Manual Wiring](docs/getting-started/spring-boot-3-and-others.md): 20-line `@Configuration` wiring `ji-agent-core` in Spring Boot 3.x without Jackson 2/3 conflicts.
+
+## Core Concepts & Selection Matrices
+
+- [Architecture, Modules & Lifecycle](docs/concepts/architecture-and-modules.md): 7-module matrix and `Run -> Turn -> Model -> Tool` execution loop.
+- [Sessions & Trusted RunContext](docs/concepts/sessions-and-context.md): Stateless `Agent.run` vs `AgentSession` vs `SessionManager` vs `RunContext`.
+- [Tools & Progressive Discovery](docs/concepts/tools-and-discovery.md): Choosing `@Tool`, `AgentTool`, `ToolSearch` (BM25), `Skills` (`SKILL.md`), and `CodeMode` (GraalJS `Promise.all`).
+- [Multi-Agent Collaboration Patterns](docs/concepts/multi-agent-patterns.md): Choosing sync `agent.asTool`, sticky `Handoff.to`, and async Virtual-Thread `Subagents`.
+
+## Production How-To Playbooks
+
+- [Model Providers, Gateways & Failover](docs/guides/model-providers.md): OpenAI, Anthropic, Gemini, DeepSeek, Qwen, GLM, Ollama, mTLS `HttpClient` (`Redirect.NEVER`), retries & fallbacks.
+- [Custom Database / Redis SessionStore](docs/guides/custom-session-store.md): Full PostgreSQL/MySQL DDL and 60-line `JdbcSessionStore` with `appendIfLeaf` CAS.
+- [Human-in-the-Loop Approvals](docs/guides/human-in-the-loop.md): In-memory `SignalBus` vs stateless multi-pod `Approval.durable()` + HTTP `/approve`.
+- [Guardrails, Budgets & Compaction](docs/guides/guardrails-and-compaction.md): `Interceptors` guardrails and CJK-aware non-destructive `Compactor`.
+- [Workspace, MCP & IDE ACP Server](docs/guides/workspace-mcp-acp.md): `Workspace` + `CommandRunner`/`SandboxPolicy`, `ji-mcp`, and JetBrains/Zed `ji-acp`.
+- [Testing, VCR Replay & CI Evaluation](docs/guides/testing-and-eval.md): `MockChatModel`, `Vcr`, `SessionReplay`, `Eval`, and `Grader`.
+- [Production Readiness Checklist](docs/guides/production-checklist.md): Multi-tenant checklist, OpenTelemetry/Micrometer bridge, and operational boundaries.
+
+## Reference
+
+- [Spring Boot Configuration Reference (`ji.*`)](docs/reference/spring-properties.md)
+- [Exceptions (`JiException.Code`) & Events](docs/reference/exceptions-and-events.md)
+- [Security & Threat Model](docs/reference/security-model.md)
+- [Official AI Integration Skill (`SKILL.md`)](docs/skill/ji-agent/SKILL.md)

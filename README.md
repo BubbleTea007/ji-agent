@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/logo.svg">
-  <img alt="ji-agent" src="docs/logo.svg" width="112" height="112">
+  <img alt="ji-agent" src="docs/logo.svg" width="108" height="108">
 </picture>
 
 # ji-agent
@@ -15,6 +15,7 @@ Durable sessions · Human-in-the-loop approvals · Agent Skills (`SKILL.md`) · 
 <p>
   <a href="https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://central.sonatype.com/artifact/io.github.bubbletea007/ji-agent-core"><img alt="Maven Central" src="https://img.shields.io/maven-central/v/io.github.bubbletea007/ji-agent-core"></a>
+  <a href="https://javadoc.io/doc/io.github.bubbletea007/ji-agent-core"><img alt="Javadoc" src="https://javadoc.io/badge2/io.github.bubbletea007/ji-agent-core/javadoc.svg"></a>
   <img alt="Java 21+" src="https://img.shields.io/badge/Java-21%2B-1f2328">
   <img alt="Core Dependencies: 1" src="https://img.shields.io/badge/Core%20Deps-1%20(Jackson%203)-1f2328">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
@@ -23,13 +24,16 @@ Durable sessions · Human-in-the-loop approvals · Agent Skills (`SKILL.md`) · 
 <p>
   <strong>English</strong> &nbsp;·&nbsp;
   <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
-  <a href="docs/integration-guide.md">Integration Guide</a> &nbsp;·&nbsp;
-  <a href="examples/src/main/java/io/github/bubbletea007/ji/examples">Examples</a>
+  <a href="docs/getting-started/quickstart-java.md">5-Min Quickstart</a> &nbsp;·&nbsp;
+  <a href="docs/README.md">Documentation</a> &nbsp;·&nbsp;
+  <a href="examples/README.md">Runnable Examples</a>
 </p>
 
 </div>
 
 ---
+
+## Why `ji-agent`?
 
 ```text
 $ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
@@ -39,56 +43,14 @@ io.github.bubbletea007:ji-agent-core:jar:0.5.0
    \- tools.jackson.core:jackson-core:jar:3.3.1:compile
 ```
 
-> Zero vendor AI SDKs. Zero OkHttp. Zero Kotlin. Zero Reactor. Zero SLF4J. Zero reflection in the core runtime — built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads, and enforced on every build by ArchUnit.
-
-```java
-Agent agent = Agent.builder(Models.openai("gpt-6.2-sol").build())
-        .systemPrompt("You are a precise Java engineering assistant.")
-        .toolsFrom(new OrderService())                                    // @Tool zero-boilerplate binding
-        .plugin(Skills.from(SkillSources.workspace(Path.of("."))))        // .agents/skills progressive disclosure
-        .interceptor(Approval.durable().forDestructive().build())         // suspend & resume across restarts
-        .build();
-
-agent.stream("Audit order #42 and refund if duplicated.")
-        .onText(System.out::print)
-        .complete();
-```
+> **Zero vendor AI SDKs. Zero OkHttp. Zero Kotlin. Zero Reactor. Zero SLF4J.**  
+> Built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads, with strict module boundaries enforced on every build by ArchUnit. Because Jackson 3 lives under `tools.jackson.*`, `ji-agent-core` coexists cleanly alongside Jackson 2 (`com.fasterxml.jackson.*`) in existing **Spring Boot 3.x**, **Spring Boot 4.x**, Quarkus, or plain Java services.
 
 ---
 
-## Architecture at a Glance
+## 60-Second Quickstart
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
-    <img alt="ji-agent Runtime Architecture" src="docs/architecture-light.svg" width="100%">
-  </picture>
-</p>
-
-### Design Principles
-
-* **Single-dependency core, ArchUnit-enforced** — Four cycle-free packages (`ji.ai → ji.core → {ji.session, ji.middleware}`), zero split packages across seven modules, zero third-party types in public APIs, and zero file or process I/O in core.
-* **KV-cache-first, Code Mode & progressive discovery** — Canonical sorted JSON serialization and prompt prefix caching out of the box; `ToolSearch`, `agentskills.io` `Skills` (`SKILL.md` + BM25 `search_skills`), sandboxed `ji-codemode` (`Promise.all` tool orchestration), and async Virtual-Thread `Subagents` keep large workflows compact and fast.
-* **Durable sessions & human-in-the-loop approvals** — Linear append-only JSONL journals with crash-tail self-healing, prefix `fork()`, non-destructive CJK-aware `Compactor`, and `Approval.durable()` suspend/resume across process restarts.
-* **4-stage composable middleware** — Symmetric `Run → Turn → Model → Tool` around-interception (`AgentInterceptor`) with built-in guardrails (`parallelGuard`, `loopGuard`, `softLanding`, `verifyBeforeFinish`, `offloadToolOutput`, `cacheReadOnlyTools`, `escalateModel`).
-* **Full protocol & IDE reach** — Native OpenAI (Responses & Chat), Anthropic, Gemini, OpenAI-compatible vendors (DeepSeek / OpenRouter) with images & PDF documents (`Content.image`/`pdf`/`document`), standalone MCP (`Session` + `Stateless`), and zero-dependency ACP v1 for JetBrains IDEs & Zed.
-* **Built for Java 21 & Spring Boot 4** — Virtual Threads, `sealed interface` and `record` domain models, `RunContext` trusted context propagation across parallel tools & subagents, deterministic VCR & production JSONL `SessionReplay` CI evaluation (`ji-eval`), and declarative `ji.*` Spring Boot 4 auto-configuration.
-
-<details>
-<summary>Deep dive: runtime guarantees &amp; ArchUnit boundaries</summary>
-
-* **Execution & scheduling**: `PARALLEL` tool batches execute read-only/non-destructive tools concurrently on Virtual Threads while destructive tools establish read-after-write barriers; `AgentResponse.Metrics` tracks `firstTokenMs`, `modelDurationMs`, `toolDurationMs`, `toolCalls`, `toolErrors`, `cacheHitRate()`, and lossless `usageBreakdown`.
-* **Durable recovery contract**: single control-plane entry `SessionEntry.Checkpoint` with `IDLE / SUSPENDED / INTERRUPTED` recovery, O(1) tail-leaf `SessionStore.appendIfLeaf(...)`, best-effort prefix durability, and explicit at-least-once tool recovery semantics (see [docs/v0.4-design.md](docs/v0.4-design.md)).
-* **Security defaults**: `HttpClient.Redirect.NEVER`, credential redaction via `SecretRedactor`, ReDoS-safe `BoundedRegex`, `Workspace` defaulting to confined `READ_ONLY` (`bash` opt-in with pluggable `CommandRunner` + `SandboxPolicy`), and MCP tool annotations defaulting to `UNTRUSTED` (see [docs/security-model.md](docs/security-model.md)).
-
-</details>
-
----
-
-## Install
-
-Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
+### 1. Add `ji-agent-core`
 
 ```xml
 <dependency>
@@ -98,8 +60,109 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
 </dependency>
 ```
 
+### 2. Run Your First Agent (100% Standalone File)
+
+Set `OPENAI_API_KEY` (or swap `Models.openai(...)` for `Models.anthropic("claude-sonnet-5-5")`, `Models.gemini("gemini-4-neon")`, or `Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")` — or run offline with zero API keys via [`QuickstartOfflineExample`](examples/README.md)):
+
+```java
+import io.github.bubbletea007.ji.ai.ChatModel;
+import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.Models;
+import io.github.bubbletea007.ji.core.Agent;
+import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.ToolResult;
+
+public final class QuickStart {
+    record OrderQuery(@Description("Order ID, e.g. ORD-42") String orderId) {}
+
+    public static void main(String[] args) {
+        AgentTool<OrderQuery> lookupOrder = AgentTool.of(
+                        "lookup_order",
+                        "Look up payment status for an order",
+                        OrderQuery.class,
+                        (in, ctx) -> ToolResult.text("Order " + in.orderId() + ": charged twice ($49.00 x 2)."))
+                .readOnly();
+
+        ChatModel model = Models.openai("gpt-6.2-sol").build();
+        Agent agent = Agent.builder(model)
+                .systemPrompt("You are a concise billing support assistant.")
+                .tool(lookupOrder)
+                .build();
+
+        AgentResponse res = agent.stream("Check ORD-42 and tell me if a refund is needed.")
+                .onText(System.out::print)
+                .complete();
+        System.out.printf("%n[turns=%d, tokens=%d]%n", res.turns(), res.usage().totalTokens());
+    }
+}
+```
+
 <details>
-<summary>Full BOM &amp; optional modules (Workspace, MCP, ACP, Eval, Spring Boot 4)</summary>
+<summary>Prefer declarative <code>@Tool</code> methods or Spring Boot auto-configuration?</summary>
+
+**Declarative `@Tool` POJO / Spring Service** (enable `<parameters>true</parameters>` in `maven-compiler-plugin`; Spring Boot enables this automatically):
+
+```java
+public final class OrderTools {
+    @Tool(value = "Look up payment status for an order", readOnly = true)
+    public String lookupOrder(@Description("Order ID") String orderId, RunContext runCtx) {
+        String tenant = runCtx.get(TENANT_ID);
+        return "Order " + orderId + " for tenant " + (tenant != null ? tenant : "default");
+    }
+}
+
+Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
+```
+
+**Spring Boot 4 (`ji-spring-boot-starter`)**: configure `ji.models.*` in `application.yml` and inject `Agent` or `SessionManager` directly into your `@RestController`. Using **Spring Boot 3.x**? Wire `ji-agent-core` in 15 lines of `@Bean` config with zero Jackson classpath conflicts — see **[Spring Boot 3.x & Manual Wiring](docs/getting-started/spring-boot-3-and-others.md)**.
+
+</details>
+
+---
+
+## Where Should I Start?
+
+| Your Goal | Read This Next |
+|---|---|
+| **Run a pure Java 21 agent** (offline mock or live LLM + `@Tool`) | [Pure Java 21 Quickstart](docs/getting-started/quickstart-java.md) |
+| **Build a Spring Boot 4 SSE streaming chat API** | [Spring Boot 4 Web Quickstart](docs/getting-started/quickstart-spring-boot.md) |
+| **Integrate into an existing Spring Boot 3.x / Quarkus app** | [Spring Boot 3.x & Manual Wiring](docs/getting-started/spring-boot-3-and-others.md) |
+| **Understand `Agent` vs `AgentSession` vs `SessionManager` vs `RunContext`** | [Sessions & Trusted Context](docs/concepts/sessions-and-context.md) |
+| **Persist sessions in PostgreSQL / MySQL / Redis** | [Custom Database / Redis `SessionStore`](docs/guides/custom-session-store.md) |
+| **Add human-in-the-loop approval across pods & restarts** | [Human-in-the-Loop Approvals](docs/guides/human-in-the-loop.md) |
+| **Connect DeepSeek, Qwen, Ollama, vLLM, or corporate mTLS gateways** | [Model Providers & Routing](docs/guides/model-providers.md) |
+| **Choose between `@Tool`, `ToolSearch`, `Skills`, `CodeMode`, or `Subagents`** | [Tools & Discovery](docs/concepts/tools-and-discovery.md) · [Multi-Agent Patterns](docs/concepts/multi-agent-patterns.md) |
+| **Turn production JSONL incidents into deterministic CI tests** | [Testing, VCR & CI Evaluation](docs/guides/testing-and-eval.md) |
+
+👉 Full documentation hub: **[docs/README.md](docs/README.md)** · AI Coding Assistant index: **[llms.txt](llms.txt)** & **[Integration `SKILL.md`](docs/skill/ji-agent/SKILL.md)**
+
+---
+
+## Architecture & Module Matrix
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+    <img alt="ji-agent Runtime Architecture" src="docs/architecture-light.svg" width="100%">
+  </picture>
+</p>
+
+Import `ji-bom` to manage versions across all modules, and pull in only what your service needs:
+
+| Module | Artifact | Runtime Dependencies | When You Need It |
+|---|---|---|---|
+| **Core** | `ji-agent-core` | Jackson 3 only | Always: LLM providers, `Agent`, `AgentSession`, `Approval`, `Interceptors`, `Compactor`, `ToolSearch`, `Skills`, async `Subagents` |
+| **Workspace** | `ji-agent` | `ji-agent-core` | Confined local file tools (`read`/`write`/`edit`/`grep`), pluggable `CommandRunner` + `SandboxPolicy`, `SkillSources`, `JsonlSessionStore` |
+| **Code Mode** | `ji-codemode` | `ji-agent-core` + GraalJS 25.6+ | Sandboxed ES2024 script orchestration (`Promise.all` batching without bloating LLM context) |
+| **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | Connecting external MCP tool servers (`Stdio` / `Streamable HTTP`, `Session` + `Stateless`) |
+| **ACP** | `ji-acp` | `ji-agent-core` | Exposing your Java `Agent` to JetBrains IDEs & Zed over ACP v1 stdio |
+| **Eval** | `ji-eval` | `ji-agent-core` | `MockChatModel`, VCR cassette replay, production `SessionReplay`, and CI `Eval` + `Grader` suites |
+| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Declarative `ji.*` YAML auto-configuration, proxy-safe `@Tool` scanning, Fat-JAR `Skills`, Micrometer observations |
+
+<details>
+<summary>Maven BOM snippet (<code>ji-bom</code>)</summary>
 
 ```xml
 <dependencyManagement>
@@ -113,153 +176,27 @@ Requires **Java 21+** (and Spring Boot 4.x if using `ji-spring-boot-starter`).
     </dependency>
   </dependencies>
 </dependencyManagement>
-
-<dependencies>
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-agent-core</artifactId>
-  </dependency>
-
-  <!-- Optional: Workspace file/bash tools, SkillSources & JsonlSessionStore -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-agent</artifactId>
-  </dependency>
-
-  <!-- Optional: Sandboxed Code Mode (GraalJS Community + Virtual Threads) -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-codemode</artifactId>
-  </dependency>
-
-  <!-- Optional: Standalone MCP client (Session + Stateless 2026-07-28) -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-mcp</artifactId>
-  </dependency>
-
-  <!-- Optional: ACP v1 stdio server for JetBrains IDEs & Zed -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-acp</artifactId>
-  </dependency>
-
-  <!-- Optional: VCR record/replay, Grader & concurrent Eval suites -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-eval</artifactId>
-    <scope>test</scope>
-  </dependency>
-
-  <!-- Optional: Spring Boot 4 auto-configuration -->
-  <dependency>
-    <groupId>io.github.bubbletea007</groupId>
-    <artifactId>ji-spring-boot-starter</artifactId>
-  </dependency>
-</dependencies>
 ```
 
 </details>
 
-### Modules
-
-| Module | Artifact | Purpose |
-|---|---|---|
-| **Core** | `ji-agent-core` | Pure runtime (Jackson 3 only): models, agent loop, sessions, checkpoints, middleware, `ToolSearch`, `Skills`, async `Subagents` |
-| **Workspace** | `ji-agent` | Confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, `SkillSources`, `JsonlSessionStore` |
-| **Code Mode** | `ji-codemode` | Sandboxed ES2024 programmatic tool calling (`CodeMode`, `CodeSandbox`) with concurrent `Promise.all` & TS declarations |
-| **MCP** | `ji-mcp` | Standalone MCP client (`Session` + `Stateless`) with `UNTRUSTED` default tool annotations |
-| **ACP** | `ji-acp` | Zero-extra-dependency ACP v1 JSON-RPC server connecting any `Agent` to JetBrains IDEs & Zed |
-| **Eval** | `ji-eval` | `MockChatModel`, bidirectional VCR JSONL record/replay, `Grader`, and Virtual-Thread `Eval` suites |
-| **Spring Boot 4** | `ji-spring-boot-starter` | Declarative `ji.*` auto-configuration, proxy-safe `@Tool` scanning, Fat-JAR `Skills`, Micrometer observations |
-
 ---
 
-## Recipes
-
-### 1. OpenAI-Compatible Providers (DeepSeek / OpenRouter), Retry & Fallback
-
-```java
-ChatModel resilient = Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro")
-        .apiKey(System.getenv("DEEPSEEK_API_KEY"))
-        .reasoning(true)
-        .extraBody("thinking", Map.of("type", "enabled"))
-        .interceptor(HttpInterceptor.beforeRequest(call -> call.withBody("custom_param", true)))
-        .build()
-        .withRetry(3)
-        .withFallback(backupModel);
-```
-
-### 2. Workspace, Durable Sessions, Prefix `fork()` & Compaction
-
-```java
-Workspace ws = Workspace.of(Path.of(".")).readOnly();
-
-Agent agent = Agent.builder(resilient)
-        .plugin(ws)                                 // confined file tools + AGENTS.md + .agents/skills
-        .interceptor(Compactor.of(fastModel))       // non-destructive context compaction
-        .build();
-
-try (SessionManager sessions = ws.sessions(agent)
-                .modelRegistry(ModelRegistry.of(resilient, fastModel))
-                .build();
-        AgentSession session = sessions.open("session-1")) {
-    session.run("Design the authentication module.");
-    String checkpointId = sessions.leafId("session-1");
-    session.run("Explore an OAuth2 design.");
-
-    // Fork a clean linear branch from any prior checkpoint without mutating session-1
-    try (AgentSession alt = sessions.fork(session, checkpointId, "session-1-passkeys")) {
-        alt.run("Now evaluate passkeys instead.");
-    }
-}
-```
-
-### 3. Spring Boot 4 Declarative Configuration
-
-```yaml
-ji:
-  models:
-    reasoner:
-      provider: deepseek
-      base-url: https://api.deepseek.com/v1
-      api-key: ${DEEPSEEK_API_KEY}
-      model: deepseek-v4-pro
-      reasoning: true
-      max-retries: 2
-      primary: true
-    claude:
-      type: anthropic
-      api-key: ${ANTHROPIC_API_KEY}
-      model: claude-sonnet-5-5
-  agent:
-    system-prompt: "You are Ji."
-    executor-mode: auto
-  skills:
-    locations:
-      - classpath*:skills/
-  workspace:
-    path: ./workspace
-    tools: read-only
-  session:
-    dir: ./sessions
-```
-
----
-
-## Documentation & Verification
-
-* **[Integration Guide (English)](docs/integration-guide.md)** · **[完整接入文档 (简体中文)](docs/integration-guide.zh-CN.md)**
-* **[Durable Recovery Design](docs/v0.4-design.md)** · **[Security Model](docs/security-model.md)**
-* **[Runnable Examples](examples/src/main/java/io/github/bubbletea007/ji/examples)**: `MinimalAgentExample`, `CompatibleProviderExample`, `AcpStdioExample`, `FullStackCodingAgentExample`, `CodeModeEvalBenchmarkExample`
+## Try Runnable Examples Locally
 
 ```bash
+# Run the offline zero-API-key quickstart & CodeMode benchmark immediately:
+./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.QuickstartOfflineExample
+./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.CodeModeEvalBenchmarkExample
+
+# Run full test suite + 14 ArchUnit architecture rules + Spotless check:
 ./mvnw clean verify
 ```
 
 ---
 
-## License & Acknowledgments
+## Contributing, Security & License
 
-MIT License — see [LICENSE](LICENSE) and [NOTICE](NOTICE).  
-Core runtime philosophy inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi), re-engineered from first principles in idiomatic Java 21 and Spring Boot 4.
+* **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) and architecture invariants in [AGENTS.md](AGENTS.md).
+* **Security**: See [SECURITY.md](SECURITY.md) and the [Workspace & Sandbox Threat Model](docs/reference/security-model.md).
+* **License**: [MIT License](LICENSE) — see [NOTICE](NOTICE). Core runtime philosophy inspired by [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi), re-engineered from first principles in idiomatic Java 21.
