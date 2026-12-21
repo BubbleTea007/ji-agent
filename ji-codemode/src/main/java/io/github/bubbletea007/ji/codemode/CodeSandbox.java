@@ -152,6 +152,10 @@ public final class CodeSandbox implements AutoCloseable {
         return new Builder();
     }
 
+    int maxOutputChars() {
+        return limits.maxOutputChars();
+    }
+
     public Result execute(String code, List<ToolSpec> tools) {
         return execute(code, tools, null, CancellationToken.none());
     }

@@ -285,6 +285,7 @@ final class SdkMcpConnection {
 
         @Override
         public List<ToolDef> listTools(CancellationToken signal) {
+            ensureOpen();
             CancellationToken cancel = signal == null ? CancellationToken.none() : signal;
             cancel.throwIfCancelled();
             List<ToolDef> defs = new ArrayList<>();
@@ -317,11 +318,18 @@ final class SdkMcpConnection {
 
         @Override
         public CallResult callTool(String toolName, Map<String, Object> arguments, CancellationToken signal) {
+            ensureOpen();
             Map<String, Object> args = arguments == null ? Map.of() : arguments;
             return runCancellable(
                     signal,
                     "invoke MCP tool '" + toolName + "' on server '" + serverName + "'",
                     () -> caller.call(toolName, args));
+        }
+
+        private void ensureOpen() {
+            if (closed.get()) {
+                throw new JiException(JiException.Code.TOOL, "MCP connection '" + serverName + "' is closed");
+            }
         }
 
         @Override
@@ -346,8 +354,14 @@ final class SdkMcpConnection {
                     blocks.add(new Content.Text(trc.text()));
                 } else if (er.resource() instanceof McpSchema.BlobResourceContents brc) {
                     String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
-                    int len = brc.blob() != null ? brc.blob().length() : 0;
-                    blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                    if ("application/pdf".equalsIgnoreCase(mime)
+                            && brc.blob() != null
+                            && !brc.blob().isBlank()) {
+                        blocks.add(new Content.Document(brc.blob(), mime, ""));
+                    } else {
+                        int len = brc.blob() != null ? brc.blob().length() : 0;
+                        blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                    }
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
@@ -375,8 +389,14 @@ final class SdkMcpConnection {
                     blocks.add(new Content.Text(trc.text()));
                 } else if (er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.BlobResourceContents brc) {
                     String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
-                    int len = brc.blob() != null ? brc.blob().length() : 0;
-                    blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                    if ("application/pdf".equalsIgnoreCase(mime)
+                            && brc.blob() != null
+                            && !brc.blob().isBlank()) {
+                        blocks.add(new Content.Document(brc.blob(), mime, ""));
+                    } else {
+                        int len = brc.blob() != null ? brc.blob().length() : 0;
+                        blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
+                    }
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
@@ -449,6 +469,7 @@ final class SdkMcpConnection {
             case McpConnection.ServerConfig.Http http -> {
                 var tb = HttpClientMcpTransport.builder(http.url())
                         .connectTimeout(http.timeout())
+                        .customizeClient(b -> b.followRedirects(HttpClient.Redirect.NEVER))
                         .jsonMapper(JSON);
                 if (!http.headers().isEmpty() || http.headerSupplier() != null) {
                     tb.requestCustomizer(McpHttpRequestCustomizer.fromSync((req, headers, ctx) -> {

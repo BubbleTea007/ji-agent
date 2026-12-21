@@ -18,7 +18,7 @@
 
 ## Core Concepts & Selection Matrices
 
-- [Architecture, Modules & Lifecycle](docs/concepts/architecture-and-modules.md): 7-module matrix and `Run -> Turn -> Model -> Tool` execution loop.
+- [Architecture, Modules & Lifecycle](docs/concepts/architecture-and-modules.md): 9-module star topology + `ji-agent` umbrella and `Run -> Turn -> Model -> Tool` execution loop.
 - [Sessions & Trusted RunContext](docs/concepts/sessions-and-context.md): Stateless `Agent.run` vs `AgentSession` vs `SessionManager` vs `RunContext`.
 - [Tools & Progressive Discovery](docs/concepts/tools-and-discovery.md): Choosing `@Tool`, `AgentTool`, `ToolSearch` (BM25), `Skills` (`SKILL.md`), and `CodeMode` (GraalJS `Promise.all`).
 - [Multi-Agent Collaboration Patterns](docs/concepts/multi-agent-patterns.md): Choosing sync `agent.asTool`, sticky `Handoff.to`, and async Virtual-Thread `Subagents`.

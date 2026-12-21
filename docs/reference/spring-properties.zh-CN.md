@@ -44,8 +44,10 @@ ji:
     max-tokens: 4096
     temperature: 0.2
     scan-tool-beans: true                  # 自动扫描单例 Bean 上的 @Tool 方法（默认 true）
+    observation:
+      enabled: true                        # 是否自动装配 Micrometer Observation 拦截器（默认 true）
   session:
-    dir: ./sessions                        # 本地 JSONL 目录（需引 ji-agent；自定义 @Bean SessionStore 时请删除此项）
+    dir: ./sessions                        # 本地 JSONL 目录（需引 ji-session-jsonl 或 ji-agent；自定义 @Bean SessionStore 时请删除此项）
     cwd: ./workspace                       # 写入 SessionHeader.cwd，默认跟随 ji.workspace.path
     fsync: false                           # 每次写入后强制磁盘 fsync（默认 false）
     max-active-sessions: 500               # SessionManager 内存最大缓存会话数，超限自动淘汰空闲会话（默认 0 不限）
@@ -56,7 +58,7 @@ ji:
       keep-recent-tokens: 20000
       # context-window: 128000
   skills:
-    enabled: true                          # 默认 true
+    enabled: true                          # 需引 ji-skills 或 ji-agent（默认 true）
     locations:                             # 支持 classpath*:、classpath:、file: 及 Spring Boot 嵌套 Fat-JAR
       - classpath*:skills/
     disclosure: tools                      # tools（默认） | prompt-only
@@ -66,7 +68,7 @@ ji:
     max-resource-bytes: 256KB              # L3 单附属文件读取大小上限（最小 1KB，默认 256KB）
     search-threshold: 0                    # >0 时超过该数量自动切换为 BM25 search_skills 检索
   workspace:
-    path: ./workspace                      # 工作区根目录（需类路径存在 ji-agent，否则启动期 fail-fast）
+    path: ./workspace                      # 工作区根目录（需类路径存在 ji-workspace 或 ji-agent，否则启动期 fail-fast）
     tools: read-only                       # none（默认） | read-only | all
     confine: true                          # 严格限制文件工具不可越出工作区（默认 true）
     load-resources: true                   # 自动发现 AGENTS.md / CLAUDE.md 与 .agents/skills（默认 true）
@@ -95,13 +97,13 @@ ji:
 | 自动注册的 Spring Bean | 装配条件与自定义扩展方式 |
 |---|---|
 | `ChatModel`（每个 `ji.models.<name>` 一个）与 `ModelRegistry` | 若用户手动声明了 `@Bean ChatModel` 则自动让位；支持注册 `ModelsBuilderCustomizer`（定制 mTLS `HttpClient` 等）及带 `@Order` 的 `HttpInterceptor` Bean |
-| `@Scope("prototype") Agent.Builder` 与单例 `Agent` | 自动聚合容器中所有 `AgentTool<?>`、`@Tool` 服务、`AgentInterceptor`、`AgentPlugin`、`AgentEvent.Listener` 与 `AgentBuilderCustomizer` |
+| 单例 `Agent` | 线程安全且不可变；自动聚合容器中所有 `AgentTool<?>`、`@Tool` 服务、`AgentInterceptor`、`AgentPlugin`、`AgentEvent.Listener` 与 `AgentBuilderCustomizer`（按请求派生请使用 `agent.toBuilder()`） |
 | `SessionManager` | 当容器中存在唯一 `Agent` 与 `SessionStore`（来自 `ji.session.dir` 或你自定义的 `@Bean JdbcSessionStore`）时自动装配；支持 `SessionManagerBuilderCustomizer` |
-| `Workspace` 与 `JsonlSessionStore` | 配置 `ji.workspace.path` 或 `ji.session.dir` 时触发（自动接管用户注册的 `@Bean CommandRunner` 与 `@Bean SandboxPolicy`） |
-| `McpPlugin` | 配置 `ji.mcp.servers.*` 时触发连接并在容器关闭时自动断开 |
-| Micrometer 观测 `AgentInterceptor` | 类路径存在 `ObservationRegistry` 时自动装配，零额外依赖输出 `ji.agent.run/model/tool` 观测数据 |
+| `Workspace` / `JsonlSessionStore` / `Skills` | 各自独立按需装配（`ji-workspace`、`ji-session-jsonl`、`ji-skills`，或通过全家桶 `ji-agent` 一次引入）；`Workspace` 自动接管用户注册的 `@Bean CommandRunner` 与 `@Bean SandboxPolicy` |
+| `McpPlugin` | 配置 `ji.mcp.servers.*` 时触发连接并在容器关闭时自动断开；支持通过 `McpPluginBuilderCustomizer` 编程式定制 |
+| Micrometer 观测 `AgentInterceptor` | 类路径存在 `ObservationRegistry` 且 `ji.agent.observation.enabled=true` 时以 `@Order(Ordered.HIGHEST_PRECEDENCE)` 自动装配，零额外依赖输出 `ji.agent.run/model/tool` 观测数据 |
 
-> **启动期 Fail-Fast 精准诊断**：若你在 YAML 中配置了 `ji.workspace.path`、`ji.session.dir` 或 `ji.mcp.servers.*`，却忘了在 `pom.xml` 引入可选的 `ji-agent` 或 `ji-mcp` 模块，应用会在启动瞬间经 `JiFailureAnalyzer` 打印清晰的 `APPLICATION FAILED TO START` 提示及需要粘贴的 Maven 坐标，绝不静默失效。
+> **启动期 Fail-Fast 精准诊断**：若你在 YAML 中配置了 `ji.workspace.path`、`ji.session.dir`、`ji.skills.locations` 或 `ji.mcp.servers.*`，却忘了在 `pom.xml` 引入对应的可选模块（`ji-workspace`、`ji-session-jsonl`、`ji-skills`、`ji-mcp` 或全家桶 `ji-agent`），应用会在启动瞬间经 `JiFailureAnalyzer` 打印清晰的 `APPLICATION FAILED TO START` 提示及需要粘贴的 Maven 坐标，绝不静默失效。
 
 ---
 

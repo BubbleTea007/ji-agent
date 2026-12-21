@@ -41,7 +41,17 @@
     </dependency>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
-      <artifactId>ji-agent</artifactId>
+      <artifactId>ji-workspace</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-session-jsonl</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-skills</artifactId>
       <optional>true</optional>
     </dependency>
     <dependency>

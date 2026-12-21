@@ -361,7 +361,7 @@ final class AcpCodec {
         if (result != null) {
             if (diffBlock != null) content.add(diffBlock);
             content.addAll(encodeToolCallContent(result.content()));
-            rawOutput = result.details() != null ? result.details() : result.text();
+            rawOutput = safeRawOutput(result);
         }
         return JsonCodec.obj(
                 "sessionUpdate", "tool_call_update",
@@ -369,6 +369,17 @@ final class AcpCodec {
                 "status", status,
                 "content", content.isEmpty() ? null : content,
                 "rawOutput", rawOutput);
+    }
+
+    private static Object safeRawOutput(ToolResult result) {
+        Object details = result.details();
+        if (details == null) return result.text();
+        try {
+            JsonCodec.write(details);
+            return details;
+        } catch (RuntimeException ignored) {
+            return result.text();
+        }
     }
 
     private static Map<String, Object> extractDiff(Content.ToolCall tc, Agent agent) {

@@ -11,10 +11,12 @@ import java.util.Set;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import com.tngtech.archunit.core.domain.JavaAnnotation;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.JavaConstructor;
 import com.tngtech.archunit.core.domain.JavaField;
+import com.tngtech.archunit.core.domain.JavaGenericArrayType;
 import com.tngtech.archunit.core.domain.JavaMethod;
 import com.tngtech.archunit.core.domain.JavaModifier;
 import com.tngtech.archunit.core.domain.JavaParameterizedType;
@@ -34,12 +36,56 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Enforces single-dependency core purity, 7-module zero-split-package topology, strict cycle-free
- * 4-package core DAG ({@code ji.ai -> ji.core -> {ji.session, ji.middleware}}), zero dependency
- * leakage (including arrays, generics, superclasses, throws, and annotations), and zero banned
- * runtime APIs across {@code ji-agent}.
+ * Enforces single-dependency core purity, 9-module star topology + zero-split-package ownership,
+ * strict cycle-free 4-package core DAG ({@code ji.ai -> ji.core -> {ji.session, ji.middleware}}),
+ * zero third-party API leakage (including inherited members, generics, type bounds, generic arrays,
+ * throws, and annotations), and strict optional-addon isolation.
  */
 class ArchitectureTest {
+    private static final String BASE = "io.github.bubbletea007.ji.";
+    private static final String ALL_JI = "io.github.bubbletea007.ji..";
+
+    private static final Map<String, String> PACKAGE_OWNERSHIP = Map.ofEntries(
+            Map.entry(BASE + "ai", "ji-agent-core"),
+            Map.entry(BASE + "core", "ji-agent-core"),
+            Map.entry(BASE + "session", "ji-agent-core"),
+            Map.entry(BASE + "middleware", "ji-agent-core"),
+            Map.entry(BASE + "workspace", "ji-workspace"),
+            Map.entry(BASE + "session.jsonl", "ji-session-jsonl"),
+            Map.entry(BASE + "skills", "ji-skills"),
+            Map.entry(BASE + "mcp", "ji-mcp"),
+            Map.entry(BASE + "codemode", "ji-codemode"),
+            Map.entry(BASE + "acp", "ji-acp"),
+            Map.entry(BASE + "eval", "ji-eval"),
+            Map.entry(BASE + "spring", "ji-spring-boot-starter"));
+
+    private static final List<String> OPTIONAL_ADDON_PACKAGES = List.of(
+            BASE + "workspace..",
+            BASE + "session.jsonl..",
+            BASE + "skills..",
+            BASE + "codemode..",
+            BASE + "mcp..",
+            BASE + "acp..",
+            BASE + "eval..");
+
+    private static final Set<String> BANNED_CORE_JDK_CLASSES = Set.of(
+            "java.io.File",
+            "java.io.FileInputStream",
+            "java.io.FileOutputStream",
+            "java.io.FileReader",
+            "java.io.FileWriter",
+            "java.io.RandomAccessFile",
+            "java.io.FileDescriptor",
+            "java.util.zip.ZipFile",
+            "java.util.jar.JarFile",
+            "java.lang.ProcessBuilder",
+            "java.lang.Process",
+            "java.lang.ProcessHandle",
+            "java.lang.Runtime");
+
+    private static final List<String> FORBIDDEN_API_PREFIXES = List.of(
+            "io.modelcontextprotocol.", "org.graalvm.", "org.snakeyaml.", "tools.jackson.", "com.fasterxml.jackson.");
+
     private static JavaClasses classes;
 
     @BeforeAll
@@ -50,35 +96,394 @@ class ArchitectureTest {
     }
 
     @Test
-    void noSplitPackagesAcrossPublishedModules() {
+    void exactModulePackageOwnershipAndZeroSplitPackages() {
         Map<String, Set<String>> packageToRoots = new LinkedHashMap<>();
-        Set<String> modules = new HashSet<>();
+        Map<String, String> observedOwnership = new LinkedHashMap<>();
         for (JavaClass clazz : classes) {
-            String packageName = clazz.getPackageName();
-            if (!packageName.startsWith("io.github.bubbletea007.ji")) continue;
+            String pkg = clazz.getPackageName();
+            if (!pkg.startsWith(BASE)) continue;
             URI source = clazz.getSource()
                     .map(s -> s.getUri())
                     .orElseThrow(() -> new AssertionError("Missing source URI for " + clazz.getName()));
-            SourceRoot root = sourceRoot(source, packageName);
-            packageToRoots
-                    .computeIfAbsent(packageName, ignored -> new HashSet<>())
-                    .add(root.key());
-            modules.add(root.module());
+            SourceRoot root = sourceRoot(source, pkg);
+            packageToRoots.computeIfAbsent(pkg, ignored -> new HashSet<>()).add(root.key());
+            observedOwnership.put(pkg, root.module());
         }
-        packageToRoots.forEach((packageName, roots) ->
-                assertEquals(1, roots.size(), () -> "Split package '" + packageName + "' is provided by " + roots));
-        assertEquals(
-                Set.of(
-                        "ji-agent-core",
-                        "ji-agent",
-                        "ji-codemode",
-                        "ji-mcp",
-                        "ji-acp",
-                        "ji-eval",
-                        "ji-spring-boot-starter"),
-                modules,
-                "Expected exactly the seven published module roots, found: " + modules);
-        assertTrue(packageToRoots.size() > 0, "No project packages were scanned");
+        packageToRoots.forEach((pkg, roots) ->
+                assertEquals(1, roots.size(), () -> "Split package '" + pkg + "' is provided by " + roots));
+        assertEquals(PACKAGE_OWNERSHIP, observedOwnership, "Unexpected package-to-module ownership");
+        assertTrue(!packageToRoots.isEmpty(), "No project packages were scanned");
+    }
+
+    @Test
+    void allTopLevelPackagesAreStrictlyFreeOfCycles() {
+        slices().matching(BASE + "(*)..").should().beFreeOfCycles().check(classes);
+    }
+
+    @Test
+    void noInternalPackageExistsInSdk() {
+        noClasses()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .should()
+                .resideInAPackage("..internal..")
+                .check(classes);
+    }
+
+    @Test
+    void springIsOnlyAllowedInSpringBootStarter() {
+        noClasses()
+                .that()
+                .resideOutsideOfPackage(BASE + "spring..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage("org.springframework..")
+                .check(classes);
+    }
+
+    @Test
+    void jiAutoConfigurationAndPropertiesNeverImportOptionalAddons() {
+        String[] forbidden = {
+            BASE + "workspace..",
+            BASE + "session.jsonl..",
+            BASE + "skills..",
+            BASE + "codemode..",
+            BASE + "mcp..",
+            BASE + "acp..",
+            BASE + "eval..",
+            "io.modelcontextprotocol..",
+            "org.graalvm..",
+            "org.snakeyaml.."
+        };
+        noClasses()
+                .that()
+                .haveNameMatching(
+                        "io\\.github\\.bubbletea007\\.ji\\.spring\\.(JiAutoConfiguration|JiProperties)(\\$.*)?")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(forbidden)
+                .check(classes);
+    }
+
+    @Test
+    void zeroThirdPartyAiSdksOkHttpKotlinJackson2OrJunitInMainSources() {
+        noClasses()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(
+                        "com.openai..",
+                        "com.anthropic..",
+                        "com.google.genai..",
+                        "dev.langchain4j..",
+                        "org.springframework.ai..",
+                        "okhttp3..",
+                        "kotlin..",
+                        "com.networknt..",
+                        "com.fasterxml.jackson.databind..",
+                        "com.fasterxml.jackson.core..",
+                        "com.fasterxml.jackson.datatype..",
+                        "com.fasterxml.jackson.dataformat..",
+                        "com.fasterxml.jackson.module..",
+                        "org.junit..")
+                .check(classes);
+    }
+
+    @Test
+    void jiAgentCoreHasNoFilesystemProcessMcpYamlGraalSpringOrSlf4jDependencies() {
+        String[] corePackages = {BASE + "ai..", BASE + "core..", BASE + "session", BASE + "middleware.."};
+        noClasses()
+                .that()
+                .resideInAnyPackage(corePackages)
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(
+                        "java.nio.file..",
+                        "org.slf4j..",
+                        "org.graalvm..",
+                        "org.snakeyaml..",
+                        "io.modelcontextprotocol..",
+                        BASE + "workspace..",
+                        BASE + "session.jsonl..",
+                        BASE + "skills..",
+                        BASE + "mcp..",
+                        BASE + "codemode..",
+                        BASE + "acp..",
+                        BASE + "eval..",
+                        BASE + "spring..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAnyPackage(corePackages)
+                .should()
+                .dependOnClassesThat()
+                .haveNameMatching(String.join("|", BANNED_CORE_JDK_CLASSES).replace(".", "\\."))
+                .check(classes);
+    }
+
+    @Test
+    void acyclicCoreDagAiToCoreToSessionAndMiddleware() {
+        noClasses()
+                .that()
+                .resideInAPackage(BASE + "ai..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(BASE + "core..", BASE + "session", BASE + "middleware..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage(BASE + "core..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage(BASE + "session", BASE + "middleware..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage(BASE + "middleware..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage(BASE + "session")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage(BASE + "session")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage(BASE + "middleware..")
+                .check(classes);
+    }
+
+    @Test
+    void optionalAddonsFormStrictStarTopologyOverCoreOnly() {
+        for (String addon : OPTIONAL_ADDON_PACKAGES) {
+            List<String> forbidden = new java.util.ArrayList<>();
+            for (String peer : OPTIONAL_ADDON_PACKAGES) {
+                if (!peer.equals(addon)) forbidden.add(peer);
+            }
+            forbidden.add(BASE + "spring..");
+            if (!addon.equals(BASE + "mcp..")) {
+                forbidden.add("io.modelcontextprotocol..");
+                forbidden.add("org.slf4j..");
+            }
+            if (!addon.equals(BASE + "codemode..")) forbidden.add("org.graalvm..");
+            if (!addon.equals(BASE + "skills..")) forbidden.add("org.snakeyaml..");
+
+            noClasses()
+                    .that()
+                    .resideInAPackage(addon)
+                    .should()
+                    .dependOnClassesThat()
+                    .resideInAnyPackage(forbidden.toArray(String[]::new))
+                    .check(classes);
+        }
+    }
+
+    @Test
+    void noDesktopEmbeddedHttpServerOrConsolePrintingInSdk() {
+        noClasses()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage("java.awt..", "com.sun.net.httpserver..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .and()
+                .resideOutsideOfPackage(BASE + "examples..")
+                .should()
+                .accessField(System.class, "out")
+                .orShould()
+                .accessField(System.class, "err")
+                .check(classes);
+    }
+
+    @Test
+    void jacksonIsIsolatedToAiAndMcpAdapters() {
+        noClasses()
+                .that()
+                .resideOutsideOfPackages(BASE + "ai..", BASE + "mcp..")
+                .should()
+                .dependOnClassesThat()
+                .resideInAnyPackage("tools.jackson..", "com.fasterxml.jackson.annotation..")
+                .check(classes);
+    }
+
+    @Test
+    void reflectionAndToolAnnotationsAreConfinedToOptInUserBindingAdapters() {
+        noClasses()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .and()
+                .resideOutsideOfPackage(BASE + "spring..")
+                .and()
+                .haveNameNotMatching(
+                        "io\\.github\\.bubbletea007\\.ji\\.(ai\\.(Schema|SchemaDeriver|TypeToken|JsonCodec)|core\\.AgentTools)(\\$.*)?")
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage("java.lang.reflect..")
+                .check(classes);
+
+        noClasses()
+                .that()
+                .resideInAnyPackage(OPTIONAL_ADDON_PACKAGES.toArray(String[]::new))
+                .should()
+                .dependOnClassesThat()
+                .haveNameMatching("io\\.github\\.bubbletea007\\.ji\\.core\\.(AgentTools|Tool)")
+                .check(classes);
+    }
+
+    @Test
+    void publicConcreteClassesOutsideSpringAreFinal() {
+        classes()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .and()
+                .resideOutsideOfPackages(BASE + "spring..", BASE + "examples..")
+                .and()
+                .arePublic()
+                .and()
+                .areNotInterfaces()
+                .and()
+                .areNotEnums()
+                .and()
+                .areNotRecords()
+                .and()
+                .doNotHaveModifier(JavaModifier.ABSTRACT)
+                .should()
+                .haveModifier(JavaModifier.FINAL)
+                .check(classes);
+    }
+
+    @Test
+    void publicApiDoesNotLeakThirdPartySdksJacksonOrYaml() {
+        ArchCondition<JavaClass> cleanPublicApi =
+                new ArchCondition<>("not expose third-party SDK, YAML, or Jackson types in public API") {
+                    @Override
+                    public void check(JavaClass clazz, ConditionEvents events) {
+                        checkAnnotations(clazz, "class " + clazz.getFullName(), clazz.getAnnotations(), events);
+                        for (JavaTypeVariable<?> tv : clazz.getTypeParameters()) {
+                            checkJavaType(
+                                    clazz, "class " + clazz.getFullName() + " type param", tv, events, new HashSet<>());
+                        }
+                        clazz.getSuperclass()
+                                .ifPresent(s -> checkJavaType(
+                                        clazz,
+                                        "class " + clazz.getFullName() + " superclass",
+                                        s,
+                                        events,
+                                        new HashSet<>()));
+                        for (JavaType iface : clazz.getInterfaces()) {
+                            checkJavaType(
+                                    clazz,
+                                    "class " + clazz.getFullName() + " interface",
+                                    iface,
+                                    events,
+                                    new HashSet<>());
+                        }
+                        boolean checkProtected = !clazz.getModifiers().contains(JavaModifier.FINAL);
+                        for (JavaMethod m : clazz.getAllMethods()) {
+                            if (m.getOwner().getFullName().equals(Object.class.getName())) continue;
+                            if (!isVisible(m.getModifiers(), checkProtected)
+                                    || m.getModifiers().contains(JavaModifier.SYNTHETIC)
+                                    || m.getModifiers().contains(JavaModifier.BRIDGE)) continue;
+                            String site = "method " + clazz.getFullName() + "#" + m.getName();
+                            checkAnnotations(clazz, site, m.getAnnotations(), events);
+                            for (JavaTypeVariable<?> tv : m.getTypeParameters()) {
+                                checkJavaType(clazz, site + " type param", tv, events, new HashSet<>());
+                            }
+                            checkJavaType(clazz, site + " return", m.getReturnType(), events, new HashSet<>());
+                            for (JavaType p : m.getParameterTypes()) {
+                                checkJavaType(clazz, site + " param", p, events, new HashSet<>());
+                            }
+                            for (JavaClass ex : m.getExceptionTypes()) {
+                                checkJavaType(clazz, site + " throws", ex, events, new HashSet<>());
+                            }
+                            m.getParameters()
+                                    .forEach(p -> checkAnnotations(clazz, site + " param", p.getAnnotations(), events));
+                        }
+                        for (JavaConstructor ctor : clazz.getConstructors()) {
+                            if (!isVisible(ctor.getModifiers(), checkProtected)
+                                    || ctor.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            String site = "constructor " + ctor.getFullName();
+                            checkAnnotations(clazz, site, ctor.getAnnotations(), events);
+                            for (JavaTypeVariable<?> tv : ctor.getTypeParameters()) {
+                                checkJavaType(clazz, site + " type param", tv, events, new HashSet<>());
+                            }
+                            for (JavaType p : ctor.getParameterTypes()) {
+                                checkJavaType(clazz, site + " param", p, events, new HashSet<>());
+                            }
+                            for (JavaClass ex : ctor.getExceptionTypes()) {
+                                checkJavaType(clazz, site + " throws", ex, events, new HashSet<>());
+                            }
+                            ctor.getParameters()
+                                    .forEach(p -> checkAnnotations(clazz, site + " param", p.getAnnotations(), events));
+                        }
+                        for (JavaField f : clazz.getAllFields()) {
+                            if (!isVisible(f.getModifiers(), checkProtected)
+                                    || f.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
+                            String site = "field " + clazz.getFullName() + "." + f.getName();
+                            checkAnnotations(clazz, site, f.getAnnotations(), events);
+                            checkJavaType(clazz, site, f.getType(), events, new HashSet<>());
+                        }
+                    }
+                };
+
+        classes()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .and()
+                .arePublic()
+                .should(cleanPublicApi)
+                .check(classes);
+    }
+
+    private static boolean isVisible(Set<JavaModifier> modifiers, boolean includeProtected) {
+        return modifiers.contains(JavaModifier.PUBLIC)
+                || (includeProtected && modifiers.contains(JavaModifier.PROTECTED));
+    }
+
+    private static void checkAnnotations(
+            JavaClass owner, String site, Set<? extends JavaAnnotation<?>> annotations, ConditionEvents events) {
+        for (var ann : annotations) {
+            String rawName = ann.getRawType().getName();
+            for (String prefix : FORBIDDEN_API_PREFIXES) {
+                if (rawName.startsWith(prefix)) {
+                    events.add(
+                            SimpleConditionEvent.violated(owner, site + " exposes forbidden annotation @" + rawName));
+                }
+            }
+        }
+    }
+
+    private static void checkJavaType(
+            JavaClass owner, String site, JavaType type, ConditionEvents events, Set<JavaType> seen) {
+        if (type == null || !seen.add(type)) return;
+        JavaClass erasure = type.toErasure();
+        JavaClass base = erasure.isArray() ? erasure.getBaseComponentType() : erasure;
+        String rawName = base.getName();
+        for (String prefix : FORBIDDEN_API_PREFIXES) {
+            if (rawName.startsWith(prefix)) {
+                events.add(SimpleConditionEvent.violated(owner, site + " exposes forbidden type " + rawName));
+            }
+        }
+        if (type instanceof JavaParameterizedType pt) {
+            for (JavaType arg : pt.getActualTypeArguments()) checkJavaType(owner, site, arg, events, seen);
+        } else if (type instanceof JavaGenericArrayType gat) {
+            checkJavaType(owner, site, gat.getComponentType(), events, seen);
+        } else if (type instanceof JavaWildcardType wt) {
+            for (JavaType b : wt.getUpperBounds()) checkJavaType(owner, site, b, events, seen);
+            for (JavaType b : wt.getLowerBounds()) checkJavaType(owner, site, b, events, seen);
+        } else if (type instanceof JavaTypeVariable<?> tv) {
+            for (JavaType b : tv.getUpperBounds()) checkJavaType(owner, site, b, events, seen);
+        }
     }
 
     private record SourceRoot(String key, String module) {}
@@ -107,10 +512,10 @@ class ArchitectureTest {
             } else if (moduleDir.getParent() != null) {
                 moduleDir = moduleDir.getParent();
             }
-            String moduleName = moduleDir == null
+            String mod = moduleDir == null
                     ? root.toString()
                     : moduleDir.getFileName().toString();
-            return new SourceRoot(root.toString(), moduleName);
+            return new SourceRoot(root.toString(), mod);
         }
         throw new AssertionError("Unsupported class source URI: " + source);
     }
@@ -118,532 +523,5 @@ class ArchitectureTest {
     private static String moduleName(String fileName) {
         String name = fileName.endsWith(".jar") ? fileName.substring(0, fileName.length() - 4) : fileName;
         return name.replaceFirst("-\\d.*$", "");
-    }
-
-    @Test
-    void allTopLevelPackagesAreStrictlyFreeOfCycles() {
-        slices().matching("io.github.bubbletea007.ji.(*)..")
-                .should()
-                .beFreeOfCycles()
-                .check(classes);
-    }
-
-    @Test
-    void noInternalPackageExistsInSdk() {
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .should()
-                .resideInAPackage("..internal..")
-                .check(classes);
-    }
-
-    @Test
-    void springIsOnlyAllowedInSpringBootStarter() {
-        noClasses()
-                .that()
-                .resideOutsideOfPackage("io.github.bubbletea007.ji.spring..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAPackage("org.springframework..")
-                .check(classes);
-    }
-
-    @Test
-    void jiAutoConfigurationNeverImportsOptionalAddons() {
-        noClasses()
-                .that()
-                .haveNameMatching("io\\.github\\.bubbletea007\\.ji\\.spring\\.JiAutoConfiguration(\\$.*)?")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..",
-                        "org.graalvm..")
-                .check(classes);
-    }
-
-    @Test
-    void zeroThirdPartyAiSdksOkHttpKotlinJackson2OrSchemaValidatorLibrariesAnywhere() {
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "com.openai..",
-                        "com.anthropic..",
-                        "okhttp3..",
-                        "kotlin..",
-                        "com.networknt..",
-                        "com.fasterxml.jackson.databind..",
-                        "com.fasterxml.jackson.core..",
-                        "com.fasterxml.jackson.datatype..")
-                .check(classes);
-    }
-
-    @Test
-    void jiAgentCoreHasNoFilesystemProcessMcpSpringOrSlf4jDependencies() {
-        noClasses()
-                .that()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.ai..",
-                        "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..",
-                        "io.github.bubbletea007.ji.middleware..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "java.nio.file..",
-                        "org.slf4j..",
-                        "org.graalvm..",
-                        "io.modelcontextprotocol..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.ai..",
-                        "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..",
-                        "io.github.bubbletea007.ji.middleware..")
-                .should()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.File")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.FileInputStream")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.FileOutputStream")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.FileReader")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.FileWriter")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.RandomAccessFile")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.io.FileDescriptor")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.lang.ProcessBuilder")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.lang.Process")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.lang.ProcessHandle")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("java.lang.Runtime")
-                .check(classes);
-    }
-
-    @Test
-    void acyclicCoreDagAiToCoreToSessionAndMiddleware() {
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.ai..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..",
-                        "io.github.bubbletea007.ji.middleware..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.core..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage("io.github.bubbletea007.ji.session..", "io.github.bubbletea007.ji.middleware..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.middleware..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAPackage("io.github.bubbletea007.ji.session..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.session..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAPackage("io.github.bubbletea007.ji.middleware..")
-                .check(classes);
-    }
-
-    @Test
-    void optionalAddonsAreMutuallyIndependent() {
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.mcp..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..",
-                        "org.graalvm..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.agent..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..",
-                        "org.graalvm..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.codemode..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..",
-                        "org.slf4j..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.acp..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..",
-                        "io.github.bubbletea007.ji.eval..",
-                        "io.github.bubbletea007.ji.spring..",
-                        "org.slf4j..",
-                        "org.graalvm..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.eval..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.modelcontextprotocol..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.spring..",
-                        "org.slf4j..",
-                        "org.junit..",
-                        "org.graalvm..")
-                .check(classes);
-    }
-
-    @Test
-    void noDesktopEmbeddedHttpServerOrConsolePrintingInSdk() {
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage("java.awt..", "com.sun.net.httpserver..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .and()
-                .resideOutsideOfPackage("io.github.bubbletea007.ji.examples..")
-                .should()
-                .accessField(System.class, "out")
-                .orShould()
-                .accessField(System.class, "err")
-                .check(classes);
-    }
-
-    @Test
-    void jacksonIsIsolatedToAiAndMcpAdapters() {
-        noClasses()
-                .that()
-                .resideOutsideOfPackages("io.github.bubbletea007.ji.ai..", "io.github.bubbletea007.ji.mcp..")
-                .should()
-                .dependOnClassesThat()
-                .resideInAnyPackage("tools.jackson..", "com.fasterxml.jackson.annotation..")
-                .check(classes);
-    }
-
-    @Test
-    void reflectionIsConfinedToOptInUserBindingAdapters() {
-        noClasses()
-                .that()
-                .resideInAnyPackage(
-                        "io.github.bubbletea007.ji.ai..",
-                        "io.github.bubbletea007.ji.core..",
-                        "io.github.bubbletea007.ji.session..",
-                        "io.github.bubbletea007.ji.middleware..",
-                        "io.github.bubbletea007.ji.agent..",
-                        "io.github.bubbletea007.ji.codemode..",
-                        "io.github.bubbletea007.ji.mcp..",
-                        "io.github.bubbletea007.ji.acp..",
-                        "io.github.bubbletea007.ji.eval..")
-                .and()
-                .haveNameNotMatching(
-                        "io\\.github\\.bubbletea007\\.ji\\.(ai\\.(Schema|SchemaDeriver|TypeToken|JsonCodec)|core\\.AgentTools)(\\$.*)?")
-                .should()
-                .dependOnClassesThat()
-                .resideInAPackage("java.lang.reflect..")
-                .check(classes);
-
-        noClasses()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji.agent..")
-                .should()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("io.github.bubbletea007.ji.core.AgentTools")
-                .orShould()
-                .dependOnClassesThat()
-                .haveFullyQualifiedName("io.github.bubbletea007.ji.core.Tool")
-                .check(classes);
-    }
-
-    @Test
-    void publicConcreteClassesOutsideSpringAreFinal() {
-        classes()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .and()
-                .resideOutsideOfPackages("io.github.bubbletea007.ji.spring..", "io.github.bubbletea007.ji.examples..")
-                .and()
-                .arePublic()
-                .and()
-                .areNotInterfaces()
-                .and()
-                .areNotEnums()
-                .and()
-                .areNotRecords()
-                .and()
-                .doNotHaveModifier(JavaModifier.ABSTRACT)
-                .should()
-                .haveModifier(JavaModifier.FINAL)
-                .check(classes);
-    }
-
-    @Test
-    void publicApiDoesNotLeakThirdPartySdksOrJacksonIncludingArraysGenericsAndThrows() {
-        List<String> forbiddenPrefixes =
-                List.of("io.modelcontextprotocol.", "org.graalvm.", "tools.jackson.", "com.fasterxml.jackson.");
-
-        ArchCondition<JavaClass> haveCleanPublicSignatures =
-                new ArchCondition<>("not expose third-party SDK or Jackson types/annotations in public API") {
-                    @Override
-                    public void check(JavaClass clazz, ConditionEvents events) {
-                        checkAnnotations(
-                                clazz,
-                                "class " + clazz.getFullName(),
-                                clazz.getAnnotations(),
-                                forbiddenPrefixes,
-                                events);
-                        clazz.getSuperclass()
-                                .ifPresent(s -> checkJavaType(
-                                        clazz,
-                                        "class " + clazz.getFullName() + " superclass",
-                                        s,
-                                        forbiddenPrefixes,
-                                        events,
-                                        new HashSet<>()));
-                        for (JavaType iface : clazz.getInterfaces()) {
-                            checkJavaType(
-                                    clazz,
-                                    "class " + clazz.getFullName() + " interface",
-                                    iface,
-                                    forbiddenPrefixes,
-                                    events,
-                                    new HashSet<>());
-                        }
-                        boolean checkProtected = !clazz.getModifiers().contains(JavaModifier.FINAL);
-                        for (JavaMethod method : clazz.getMethods()) {
-                            boolean visible = method.getModifiers().contains(JavaModifier.PUBLIC)
-                                    || (checkProtected && method.getModifiers().contains(JavaModifier.PROTECTED));
-                            if (!visible
-                                    || method.getModifiers().contains(JavaModifier.SYNTHETIC)
-                                    || method.getModifiers().contains(JavaModifier.BRIDGE)) continue;
-                            checkAnnotations(
-                                    clazz,
-                                    "method " + method.getFullName(),
-                                    method.getAnnotations(),
-                                    forbiddenPrefixes,
-                                    events);
-                            checkJavaType(
-                                    clazz,
-                                    "method " + method.getFullName() + " return type",
-                                    method.getReturnType(),
-                                    forbiddenPrefixes,
-                                    events,
-                                    new HashSet<>());
-                            for (JavaType param : method.getParameterTypes()) {
-                                checkJavaType(
-                                        clazz,
-                                        "method " + method.getFullName() + " parameter",
-                                        param,
-                                        forbiddenPrefixes,
-                                        events,
-                                        new HashSet<>());
-                            }
-                            for (JavaClass thrown : method.getExceptionTypes()) {
-                                checkJavaType(
-                                        clazz,
-                                        "method " + method.getFullName() + " throws",
-                                        thrown,
-                                        forbiddenPrefixes,
-                                        events,
-                                        new HashSet<>());
-                            }
-                            method.getParameters()
-                                    .forEach(p -> checkAnnotations(
-                                            clazz,
-                                            "method " + method.getFullName() + " parameter",
-                                            p.getAnnotations(),
-                                            forbiddenPrefixes,
-                                            events));
-                        }
-                        for (JavaConstructor ctor : clazz.getConstructors()) {
-                            boolean visible = ctor.getModifiers().contains(JavaModifier.PUBLIC)
-                                    || (checkProtected && ctor.getModifiers().contains(JavaModifier.PROTECTED));
-                            if (!visible || ctor.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
-                            checkAnnotations(
-                                    clazz,
-                                    "constructor " + ctor.getFullName(),
-                                    ctor.getAnnotations(),
-                                    forbiddenPrefixes,
-                                    events);
-                            for (JavaType param : ctor.getParameterTypes()) {
-                                checkJavaType(
-                                        clazz,
-                                        "constructor " + ctor.getFullName() + " parameter",
-                                        param,
-                                        forbiddenPrefixes,
-                                        events,
-                                        new HashSet<>());
-                            }
-                            for (JavaClass thrown : ctor.getExceptionTypes()) {
-                                checkJavaType(
-                                        clazz,
-                                        "constructor " + ctor.getFullName() + " throws",
-                                        thrown,
-                                        forbiddenPrefixes,
-                                        events,
-                                        new HashSet<>());
-                            }
-                            ctor.getParameters()
-                                    .forEach(p -> checkAnnotations(
-                                            clazz,
-                                            "constructor " + ctor.getFullName() + " parameter",
-                                            p.getAnnotations(),
-                                            forbiddenPrefixes,
-                                            events));
-                        }
-                        for (JavaField field : clazz.getFields()) {
-                            boolean visible = field.getModifiers().contains(JavaModifier.PUBLIC)
-                                    || (checkProtected && field.getModifiers().contains(JavaModifier.PROTECTED));
-                            if (!visible || field.getModifiers().contains(JavaModifier.SYNTHETIC)) continue;
-                            checkAnnotations(
-                                    clazz,
-                                    "field " + field.getFullName(),
-                                    field.getAnnotations(),
-                                    forbiddenPrefixes,
-                                    events);
-                            checkJavaType(
-                                    clazz,
-                                    "field " + field.getFullName(),
-                                    field.getType(),
-                                    forbiddenPrefixes,
-                                    events,
-                                    new HashSet<>());
-                        }
-                    }
-                };
-
-        classes()
-                .that()
-                .resideInAPackage("io.github.bubbletea007.ji..")
-                .and()
-                .arePublic()
-                .should(haveCleanPublicSignatures)
-                .check(classes);
-    }
-
-    private static void checkAnnotations(
-            JavaClass owner,
-            String site,
-            Set<? extends com.tngtech.archunit.core.domain.JavaAnnotation<?>> annotations,
-            List<String> forbiddenPrefixes,
-            ConditionEvents events) {
-        for (var ann : annotations) {
-            String rawName = ann.getRawType().getName();
-            for (String prefix : forbiddenPrefixes) {
-                if (rawName.startsWith(prefix)) {
-                    events.add(
-                            SimpleConditionEvent.violated(owner, site + " exposes forbidden annotation @" + rawName));
-                }
-            }
-        }
-    }
-
-    private static void checkJavaType(
-            JavaClass owner,
-            String site,
-            JavaType type,
-            List<String> forbiddenPrefixes,
-            ConditionEvents events,
-            Set<JavaType> seen) {
-        if (type == null || !seen.add(type)) return;
-        JavaClass erasure = type.toErasure();
-        JavaClass base = erasure.isArray() ? erasure.getBaseComponentType() : erasure;
-        String rawName = base.getName();
-        for (String prefix : forbiddenPrefixes) {
-            if (rawName.startsWith(prefix)) {
-                events.add(SimpleConditionEvent.violated(owner, site + " exposes forbidden type " + rawName));
-            }
-        }
-        if (type instanceof JavaParameterizedType pt) {
-            for (JavaType arg : pt.getActualTypeArguments()) {
-                checkJavaType(owner, site, arg, forbiddenPrefixes, events, seen);
-            }
-        } else if (type instanceof JavaWildcardType wt) {
-            for (JavaType b : wt.getUpperBounds()) checkJavaType(owner, site, b, forbiddenPrefixes, events, seen);
-            for (JavaType b : wt.getLowerBounds()) checkJavaType(owner, site, b, forbiddenPrefixes, events, seen);
-        } else if (type instanceof JavaTypeVariable<?> tv) {
-            for (JavaType b : tv.getUpperBounds()) checkJavaType(owner, site, b, forbiddenPrefixes, events, seen);
-        }
     }
 }

@@ -385,7 +385,13 @@ class SuspendResumeHardeningTest {
                             usage(3),
                             io.github.bubbletea007.ji.ai.JsonCodec.obj("provider", "test", "modelId", "m")));
 
-            session.resume(ResumeInput.empty());
+            io.github.bubbletea007.ji.ai.CancellationToken aborted =
+                    new io.github.bubbletea007.ji.ai.CancellationToken();
+            aborted.cancel();
+            assertThatThrownBy(() -> session.resume(ResumeInput.empty())
+                            .cancellation(aborted)
+                            .complete())
+                    .isInstanceOf(JiException.class);
 
             AgentSession.PendingExecution pending = session.pendingExecution().orElseThrow();
             assertThat(pending.phase()).isEqualTo(PendingPhase.INTERRUPTED);

@@ -34,10 +34,12 @@ public final class JsonCodec {
     private static final JsonMapper MAPPER = JsonMapper.builder()
             .changeDefaultPropertyInclusion(
                     i -> i.withValueInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL))
-            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .disable(SerializationFeature.FAIL_ON_EMPTY_BEANS)
             .addModule(buildCoreModule())
+            .build();
+    private static final JsonMapper CANONICAL_MAPPER = MAPPER.rebuild()
+            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
             .build();
 
     private JsonCodec() {}
@@ -45,6 +47,15 @@ public final class JsonCodec {
     public static String write(Object value) {
         try {
             return MAPPER.writeValueAsString(value);
+        } catch (JacksonException e) {
+            throw new JiException(JiException.Code.INVALID_JSON, "JSON write failed: " + e.getMessage(), e);
+        }
+    }
+
+    /** Writes JSON with deterministically sorted map keys (suitable for hashing and caching). */
+    public static String writeCanonical(Object value) {
+        try {
+            return CANONICAL_MAPPER.writeValueAsString(value);
         } catch (JacksonException e) {
             throw new JiException(JiException.Code.INVALID_JSON, "JSON write failed: " + e.getMessage(), e);
         }

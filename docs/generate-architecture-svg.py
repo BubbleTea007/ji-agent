@@ -365,8 +365,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <!-- 4 Middleware Cards -->
   <g>
     <rect x="340" y="422" width="110" height="46" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
-    <text x="395" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">Skills</text>
-    <text x="395" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">SKILL.md · BM25</text>
+    <text x="395" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">ToolSearch</text>
+    <text x="395" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">BM25 · Deferred</text>
 
     <rect x="457" y="422" width="110" height="46" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="512" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">Subagents</text>
@@ -378,7 +378,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
 
     <rect x="691" y="422" width="111" height="46" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="746.5" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">Guardrails</text>
-    <text x="746.5" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">ToolSearch · Loop</text>
+    <text x="746.5" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">Loop · Offload</text>
   </g>
 
   <!-- Connectors: Core -> Right (x=836..888) -->
@@ -432,11 +432,11 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <text x="924" y="340" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-codemode</text>
     <text x="924" y="354" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">GraalJS ES2024 · Promise.all</text>
 
-    <!-- Module 2: ji-agent -->
+    <!-- Module 2: ji-workspace / ji-session-jsonl / ji-skills (ji-agent umbrella) -->
     <rect x="902" y="366" width="216" height="36" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <circle cx="914" cy="378.5" r="3.2" fill="{t["accent_emerald"]}"/>
-    <text x="924" y="382" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-agent</text>
-    <text x="924" y="396" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">Workspace · SkillSources</text>
+    <text x="924" y="382" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-agent (umbrella)</text>
+    <text x="924" y="396" font-family="{MONO}" font-size="8.8" fill="{t["text_muted"]}">workspace · session-jsonl · skills</text>
 
     <!-- Module 3: ji-mcp -->
     <rect x="902" y="408" width="216" height="36" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
@@ -458,7 +458,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <text x="100" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_primary"]}">ji.ai  -&gt;  ji.core  -&gt;  &#123; ji.session, ji.middleware &#125;</text>
 
   <line x1="476" y1="527" x2="476" y2="545" stroke="{t["frame_stroke"]}" stroke-width="1"/>
-  <text x="496" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">7 Modules · Zero Split Packages</text>
+  <text x="496" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">9+1 Modules · Zero Split Packages</text>
 
   <line x1="744" y1="527" x2="744" y2="545" stroke="{t["frame_stroke"]}" stroke-width="1"/>
   <text x="764" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">Zero 3rd-Party API Leakage</text>

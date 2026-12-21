@@ -12,7 +12,6 @@ import org.springframework.boot.diagnostics.FailureAnalysis;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
-import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
@@ -23,8 +22,9 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentTool;
-import io.github.bubbletea007.ji.middleware.Skill;
-import io.github.bubbletea007.ji.middleware.Skills;
+import io.github.bubbletea007.ji.skills.Skill;
+import io.github.bubbletea007.ji.skills.Skills;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -33,6 +33,8 @@ class JiSkillsAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(
                     JiModelsAutoConfiguration.class,
                     JiWorkspaceAutoConfiguration.class,
+                    JiSessionJsonlAutoConfiguration.class,
+                    JiSkillsAutoConfiguration.class,
                     JiMcpAutoConfiguration.class,
                     JiAutoConfiguration.class));
 

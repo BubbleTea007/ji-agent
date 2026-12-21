@@ -187,10 +187,10 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
             String exposedName,
             int maxOutputChars,
             AgentTool.Annotations annotations) {
-        AgentTool.Exposure exposure =
-                hasDeclarablePropertyNames(definition.inputSchema().toMap())
-                        ? AgentTool.Exposure.DIRECT
-                        : AgentTool.Exposure.DEFERRED;
+        AgentTool.Exposure exposure = DECLARABLE_PROP_NAME.matcher(exposedName).matches()
+                        && hasDeclarablePropertyNames(definition.inputSchema().toMap())
+                ? AgentTool.Exposure.DIRECT
+                : AgentTool.Exposure.DEFERRED;
         var metadata = new AgentTool.Metadata(annotations, exposure, List.of());
         return AgentTool.ofMap(
                         exposedName, definition.description(), definition.inputSchema(), false, (input, context) -> {

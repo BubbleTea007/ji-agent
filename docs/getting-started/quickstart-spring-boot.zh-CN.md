@@ -68,7 +68,7 @@ ji:
 启动后，`ji-spring-boot-starter` 会自动为你装配：
 * 名为 `default-model` 的 `ChatModel` 与全局 `ModelRegistry`
 * 自动扫描所有非 `@Lazy` 单例 Bean 上的 `@Tool` 方法（原生兼容 `@Transactional` / AOP 动态代理）
-* 线程安全的单例 `Agent` Bean 以及支持按请求定制的 `@Scope("prototype") Agent.Builder` Bean
+* 线程安全的不可变单例 `Agent` Bean（如需按请求微调配置，直接调用 `agent.toBuilder()` 派生；若配置了 `SessionStore` Bean 或 `ji.session.dir`，同步装配 `SessionManager`）
 
 ---
 

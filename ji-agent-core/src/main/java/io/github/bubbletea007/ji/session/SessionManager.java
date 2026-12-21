@@ -308,18 +308,27 @@ public final class SessionManager implements AutoCloseable {
         return resolveLog(sessionId).totalUsage();
     }
 
-    /** Updates the session's title directly in {@link SessionHeader} (O(1) on subsequent reads). */
+    /** Updates the session's title directly in {@link SessionHeader} (O(1) for both active and inactive sessions). */
     public void rename(AgentSession session, String name) {
         ensureOpen();
         Objects.requireNonNull(session, "session");
         String cleaned = name == null ? null : name.replaceAll("[\\r\\n]+", " ").trim();
         String finalName = (cleaned != null && cleaned.isEmpty()) ? null : cleaned;
-        withLog(session.id(), log -> {
-            log.updateTitle(finalName);
-            return null;
-        });
-        ActiveSession hit = active.get(session.id());
-        if (hit != null) hit.touch();
+        String id = session.id();
+        ReentrantLock lock = lockFor(id);
+        lock.lock();
+        try {
+            ActiveSession hit = active.get(id);
+            if (hit != null) {
+                hit.log().updateTitle(finalName);
+                hit.touch();
+            } else {
+                SessionHeader base = store.loadHeader(id).orElseGet(() -> SessionHeader.create(id, cwd, null));
+                store.updateHeader(id, base.withTitle(finalName));
+            }
+        } finally {
+            lock.unlock();
+        }
         eventListener.accept(new SessionEvent.Renamed(session, finalName));
     }
 

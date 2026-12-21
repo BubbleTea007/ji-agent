@@ -9,8 +9,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -108,6 +110,8 @@ final class GraalJsRuntime implements AutoCloseable {
         Semaphore concurrencyGate = new Semaphore(limits.maxConcurrentToolCalls());
         AtomicInteger totalToolCalls = new AtomicInteger();
         AtomicInteger inFlightTools = new AtomicInteger();
+        Set<Thread> toolThreads = ConcurrentHashMap.newKeySet();
+        AtomicReference<JiException> terminalToolError = new AtomicReference<>();
         AtomicBoolean doneFlag = new AtomicBoolean(false);
         AtomicReference<DonePayload> donePayload = new AtomicReference<>();
 
@@ -173,6 +177,8 @@ final class GraalJsRuntime implements AutoCloseable {
                                 limits,
                                 totalToolCalls,
                                 inFlightTools,
+                                toolThreads,
+                                terminalToolError,
                                 concurrencyGate,
                                 invocations,
                                 queue,
@@ -193,6 +199,8 @@ final class GraalJsRuntime implements AutoCloseable {
                 runFn.executeVoid(code);
 
                 while (!doneFlag.get()) {
+                    JiException term = terminalToolError.get();
+                    if (term != null) throw term;
                     if (runCancel.isCancelled()) {
                         return cancelledResult(parentCancel, outputs, invocations, startedNanos);
                     }
@@ -218,6 +226,8 @@ final class GraalJsRuntime implements AutoCloseable {
                         return cancelledResult(parentCancel, outputs, invocations, startedNanos);
                     }
                     if (event instanceof HostEvent.Cancelled) {
+                        JiException cancelledTerm = terminalToolError.get();
+                        if (cancelledTerm != null) throw cancelledTerm;
                         return cancelledResult(parentCancel, outputs, invocations, startedNanos);
                     }
                     if (event instanceof HostEvent.ToolSettled settled) {
@@ -268,14 +278,28 @@ final class GraalJsRuntime implements AutoCloseable {
                                 CodeSandbox.ErrorInfo.Kind.RUNTIME, "RuntimeError", e.getMessage(), ""),
                         startedNanos);
             } finally {
-                // Detach context close hook before cancelling remaining in-flight tool virtual threads.
+                // Detach context close hook before cancelling and joining remaining in-flight tool virtual threads.
                 cancelSub.close();
                 runCancel.cancel();
                 try {
                     context.close(true);
                 } catch (Throwable ignored) {
                 }
+                long joinDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                for (Thread worker : List.copyOf(toolThreads)) {
+                    long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(joinDeadline - System.nanoTime()));
+                    if (System.nanoTime() >= joinDeadline) break;
+                    try {
+                        worker.join(remMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
             }
+
+            JiException term = terminalToolError.get();
+            if (term != null) throw term;
 
             DonePayload finished = donePayload.get();
             if (finished == null) {
@@ -314,6 +338,8 @@ final class GraalJsRuntime implements AutoCloseable {
             CodeSandbox.Limits limits,
             AtomicInteger totalToolCalls,
             AtomicInteger inFlightTools,
+            Set<Thread> toolThreads,
+            AtomicReference<JiException> terminalToolError,
             Semaphore concurrencyGate,
             List<CodeSandbox.ToolInvocation> invocations,
             BlockingQueue<HostEvent> queue,
@@ -348,6 +374,8 @@ final class GraalJsRuntime implements AutoCloseable {
 
         inFlightTools.incrementAndGet();
         Thread.ofVirtual().name("ji-codemode-tool-" + callId).start(() -> {
+            Thread self = Thread.currentThread();
+            toolThreads.add(self);
             long toolStart = System.nanoTime();
             boolean acquired = false;
             try {
@@ -361,6 +389,11 @@ final class GraalJsRuntime implements AutoCloseable {
                 invocations.add(new CodeSandbox.ToolInvocation(toolName, parsedArgs, false, elapsedMs(toolStart)));
                 queue.offer(new HostEvent.ToolSettled(callId, true, JsonCodec.write(value)));
             } catch (Throwable t) {
+                if (t instanceof JiException je && isTerminalToolError(je)) {
+                    terminalToolError.compareAndSet(null, je);
+                    runCancel.cancel();
+                    return;
+                }
                 boolean cancelled = runCancel.isCancelled()
                         || (t instanceof JiException je && je.code() == JiException.Code.ABORTED);
                 if (!cancelled) {
@@ -373,9 +406,17 @@ final class GraalJsRuntime implements AutoCloseable {
                 }
             } finally {
                 if (acquired) concurrencyGate.release();
+                toolThreads.remove(self);
                 inFlightTools.decrementAndGet();
             }
         });
+    }
+
+    private static boolean isTerminalToolError(JiException e) {
+        return switch (e.code()) {
+            case INVALID_CONFIG, GUARDRAIL, BUDGET_EXCEEDED -> true;
+            default -> false;
+        };
     }
 
     private static CodeSandbox.Execution cancelledResult(

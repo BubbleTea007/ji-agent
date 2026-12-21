@@ -5,9 +5,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 
 import io.github.bubbletea007.ji.acp.AcpServer;
-import io.github.bubbletea007.ji.agent.SkillSources;
-import io.github.bubbletea007.ji.agent.StandardTools;
-import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.Models;
@@ -18,8 +15,11 @@ import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.Approval;
 import io.github.bubbletea007.ji.middleware.Compactor;
 import io.github.bubbletea007.ji.middleware.Interceptors;
-import io.github.bubbletea007.ji.middleware.Skills;
 import io.github.bubbletea007.ji.middleware.Subagents;
+import io.github.bubbletea007.ji.skills.SkillSources;
+import io.github.bubbletea007.ji.skills.Skills;
+import io.github.bubbletea007.ji.workspace.StandardTools;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 /**
  * Full-stack frontier Java 21 Coding Agent showcasing {@link Workspace}, {@link Skills}
@@ -88,7 +88,7 @@ public final class FullStackCodingAgentExample {
     }
 
     static Agent buildCoordinator(ChatModel model, Path workspaceRoot, CodeSandbox sharedSandbox) {
-        Workspace subagentWorkspace = Workspace.of(workspaceRoot).readOnly().withLoadSkills(false);
+        Workspace subagentWorkspace = Workspace.of(workspaceRoot).readOnly();
         Workspace coordinatorWorkspace = subagentWorkspace.withTools(Workspace.ToolsMode.NONE);
         Skills skills = Skills.builder()
                 .source(SkillSources.workspace(workspaceRoot))

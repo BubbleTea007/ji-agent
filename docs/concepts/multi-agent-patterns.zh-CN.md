@@ -83,7 +83,7 @@ try (AgentSession session = triageAgent.newSession()) {
 
 ## 4. 模式三：异步虚拟线程并发子代理（`Subagents`）
 
-`Subagents`（位于 `ji.middleware`）向协调者暴露四个结构化并发工具：`spawn_agent`、`await_agent`、`poll_agents` 与 `cancel_agent`：
+`Subagents`（位于 `ji.middleware`）向协调者暴露三个结构化并发工具：`spawn_agent`、`await_agent`（支持阻塞等待或 `timeout_seconds=0` 非阻塞轮询快照）与 `cancel_agent`：
 
 ```java
 import java.time.Duration;

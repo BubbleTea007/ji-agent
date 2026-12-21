@@ -6,7 +6,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -23,6 +22,16 @@ import io.github.bubbletea007.ji.core.AgentSession.ResumeInput;
 
 /** Package-private durable checkpoint inspection and recovery orchestration for {@link AgentSession}. */
 final class SessionRecovery {
+    record PendingClaim(
+            String expectedLeafId,
+            SessionCheckpoint checkpoint,
+            List<Message.ToolResult> results,
+            String staleMessage) {
+        void apply(AgentSession.History history) {
+            appendCheckpoint(history, expectedLeafId, checkpoint, results, staleMessage);
+        }
+    }
+
     private SessionRecovery() {}
 
     static Optional<PendingExecution> pendingExecution(AgentSession.History history) {
@@ -103,16 +112,16 @@ final class SessionRecovery {
             allResults.addAll(denialSkippedResults(remainingUnpaired, merged));
             SessionCheckpoint completed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view)
                     .withDecisions(merged);
-            appendCheckpoint(
-                    history, view.leafId(), completed, allResults, "Checkpoint completion rejected: stale leaf");
-            return terminalStream(session, completed);
+            PendingClaim claim = new PendingClaim(
+                    view.leafId(), completed, allResults, "Checkpoint completion rejected: stale leaf");
+            return terminalStream(session, completed, claim);
         }
 
         SessionCheckpoint claimed = withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view)
                 .withDecisions(merged);
-        String claimedLeafId =
-                appendCheckpoint(history, view.leafId(), claimed, newResults, "Checkpoint claim rejected: stale leaf");
-        return continuationStream(session, claimed, claimedLeafId);
+        PendingClaim claim =
+                new PendingClaim(view.leafId(), claimed, newResults, "Checkpoint claim rejected: stale leaf");
+        return continuationStream(session, claimed, claim);
     }
 
     static AgentStream resumeOrRecover(AgentSession session) {
@@ -164,9 +173,9 @@ final class SessionRecovery {
                         Map.of(),
                         Map.of())
                 : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.CLAIMED, view);
-        String claimedLeafId =
-                appendCheckpoint(history, view.leafId(), active, List.of(), "Checkpoint claim rejected: stale leaf");
-        return continuationStream(session, active, claimedLeafId);
+        PendingClaim claim =
+                new PendingClaim(view.leafId(), active, List.of(), "Checkpoint claim rejected: stale leaf");
+        return continuationStream(session, active, claim);
     }
 
     private static AgentStream directContinueStream(AgentSession session) {
@@ -281,18 +290,21 @@ final class SessionRecovery {
                         Map.of(),
                         Map.of())
                 : withRecoveredProgress(checkpoint, SessionCheckpoint.Phase.COMPLETED, view);
-        appendCheckpoint(
-                history, view.leafId(), completed, terminalResults, "Checkpoint completion rejected: stale leaf");
-        return terminalStream(session, completed);
+        PendingClaim claim = new PendingClaim(
+                view.leafId(), completed, terminalResults, "Checkpoint completion rejected: stale leaf");
+        return terminalStream(session, completed, claim);
     }
 
-    private static AgentStream terminalStream(AgentSession session, SessionCheckpoint completed) {
+    private static AgentStream terminalStream(AgentSession session, SessionCheckpoint completed, PendingClaim claim) {
         AtomicBoolean consumed = new AtomicBoolean();
         return new AgentStream(() -> false, session.agent().executor(), config -> {
             if (!consumed.compareAndSet(false, true)) {
                 throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
             }
-            return terminalResponse(session.history(), completed);
+            return session.withExclusiveAccess(() -> {
+                claim.apply(session.history());
+                return terminalResponse(session.history(), completed);
+            });
         });
     }
 
@@ -319,7 +331,7 @@ final class SessionRecovery {
     }
 
     private static AgentStream continuationStream(
-            AgentSession session, SessionCheckpoint checkpoint, String claimedLeafId) {
+            AgentSession session, SessionCheckpoint checkpoint, PendingClaim claim) {
         AtomicBoolean consumed = new AtomicBoolean();
         return new AgentStream(
                         () -> !session.activeToolNames().isEmpty(),
@@ -328,13 +340,7 @@ final class SessionRecovery {
                             if (!consumed.compareAndSet(false, true)) {
                                 throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
                             }
-                            if (!Objects.equals(
-                                    session.history().checkpointView().leafId(), claimedLeafId)) {
-                                throw new JiException(
-                                        JiException.Code.SESSION,
-                                        "Checkpoint claim is stale; reopen or resume the session");
-                            }
-                            return session.runWithConfig(config, List.of(), false);
+                            return session.runWithConfig(config, List.of(), false, claim);
                         })
                 .resumeFrom(checkpoint);
     }

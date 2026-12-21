@@ -41,15 +41,16 @@ final class StructuredOutput {
         List<AgentTool<?>> tools = new ArrayList<>(base.extraTools());
         if (mode == OutputMode.FINAL_TOOL) {
             tools.add(AgentTool.ofMap(
-                    TOOL_NAME,
-                    "Submit final structured output matching the schema.",
-                    format.schema(),
-                    format.strict(),
-                    (in, ctx) -> {
-                        T parsed = outputType.parseMap(in);
-                        captured.set(parsed);
-                        return ToolResult.terminating(JsonCodec.write(parsed), parsed);
-                    }));
+                            TOOL_NAME,
+                            "Submit final structured output matching the schema.",
+                            format.schema(),
+                            format.strict(),
+                            (in, ctx) -> {
+                                T parsed = outputType.parseMap(in);
+                                captured.set(parsed);
+                                return ToolResult.terminating(JsonCodec.write(parsed), parsed);
+                            })
+                    .readOnly());
         } else {
             options = (options == null ? ChatOptions.defaults() : options)
                     .toBuilder().responseFormat(format).build();

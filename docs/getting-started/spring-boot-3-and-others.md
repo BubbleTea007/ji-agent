@@ -2,7 +2,7 @@
 
 **English** | [简体中文](spring-boot-3-and-others.zh-CN.md) | [Docs Home](../README.md)
 
-While `ji-spring-boot-starter` targets **Spring Boot 4.2+**, **`ji-agent-core` and all other modules (`ji-agent`, `ji-codemode`, `ji-mcp`, `ji-acp`, `ji-eval`) run on any Java 21+ framework** — including **Spring Boot 3.x**, **Quarkus**, **Micronaut**, **Vert.x**, or plain Java.
+While `ji-spring-boot-starter` targets **Spring Boot 4.2+**, **`ji-agent-core` and all other modules (`ji-workspace`, `ji-session-jsonl`, `ji-skills`, `ji-agent`, `ji-codemode`, `ji-mcp`, `ji-acp`, `ji-eval`) run on any Java 21+ framework** — including **Spring Boot 3.x**, **Quarkus**, **Micronaut**, **Vert.x**, or plain Java.
 
 ---
 
@@ -18,7 +18,7 @@ A common concern when adding modern libraries to a Spring Boot 3.x codebase is J
 
 ## 1. Add `ji-agent-core` to Spring Boot 3.x
 
-Do **not** add `ji-spring-boot-starter` in a Spring Boot 3.x project. Add `ji-agent-core` (and any optional module such as `ji-mcp` or `ji-agent`) directly:
+Do **not** add `ji-spring-boot-starter` in a Spring Boot 3.x project. Add `ji-agent-core` (and any optional module such as `ji-workspace`, `ji-session-jsonl`, `ji-skills`, `ji-mcp`, or the `ji-agent` umbrella) directly:
 
 ```xml
 <dependency>

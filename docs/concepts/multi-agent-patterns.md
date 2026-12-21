@@ -83,7 +83,7 @@ try (AgentSession session = triageAgent.newSession()) {
 
 ## 4. Pattern 3: Async Background Fork-Join (`Subagents`)
 
-`Subagents` (`ji.middleware`) equips a coordinator with four tools — `spawn_agent`, `await_agent`, `poll_agents`, and `cancel_agent` — backed by structured Virtual-Thread lifecycles:
+`Subagents` (`ji.middleware`) equips a coordinator with three tools — `spawn_agent`, `await_agent` (blocking wait or non-blocking status snapshot with `timeout_seconds=0`), and `cancel_agent` — backed by structured Virtual-Thread lifecycles:
 
 ```java
 import java.time.Duration;

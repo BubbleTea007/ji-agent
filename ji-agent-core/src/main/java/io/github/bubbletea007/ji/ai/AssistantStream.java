@@ -19,6 +19,7 @@ final class AssistantStream {
     private String stopStatus;
     private boolean sawTerminalSignal;
     private String error;
+    private StringBuilder refusalText;
     private boolean hasToolCall;
     private int nextSyntheticToolIndex;
 
@@ -52,6 +53,16 @@ final class AssistantStream {
 
     void error(String message) {
         if (message != null && !message.isBlank()) this.error = message;
+    }
+
+    void refusal(String delta) {
+        if (delta == null || delta.isEmpty()) return;
+        if (refusalText == null) refusalText = new StringBuilder();
+        refusalText.append(delta);
+        if (stopStatus == null || stopStatus.isBlank()) {
+            stopStatus = "refusal";
+        }
+        sawTerminalSignal = true;
     }
 
     void text(String delta) {
@@ -173,7 +184,8 @@ final class AssistantStream {
     }
 
     Message.Assistant finish(String provider) {
-        if (!sawTerminalSignal && error == null) {
+        String effectiveError = error != null ? error : (refusalText != null ? refusalText.toString() : null);
+        if (!sawTerminalSignal && effectiveError == null) {
             throw JiException.retryable(
                     JiException.Code.PROVIDER,
                     "Upstream SSE stream from " + provider + " ended prematurely without completion signal",
@@ -184,9 +196,12 @@ final class AssistantStream {
         boolean allowTruncated = reason == StopReason.LENGTH;
         new ArrayList<>(tools.keySet()).forEach(i -> closeTool(i, null, allowTruncated));
         flushPending();
-        reason = stopReason(stopStatus);
-        String errMsg = error != null
-                ? error
+        reason = refusalText != null
+                        && (stopStatus == null || "stop".equals(stopStatus) || "completed".equals(stopStatus))
+                ? StopReason.REFUSAL
+                : stopReason(stopStatus);
+        String errMsg = effectiveError != null
+                ? effectiveError
                 : ((reason == StopReason.ERROR || reason == StopReason.REFUSAL)
                         ? provider + " stopped: " + stopStatus
                         : null);

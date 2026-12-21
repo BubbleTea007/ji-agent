@@ -48,7 +48,7 @@ final class CassetteIo {
     }
 
     static String fingerprint(Object canonicalPayload) {
-        String json = JsonCodec.write(canonicalPayload);
+        String json = JsonCodec.writeCanonical(canonicalPayload);
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(json.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest, 0, 12);

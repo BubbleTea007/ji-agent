@@ -12,7 +12,7 @@ Exposing 5 tools directly to an LLM works great; exposing 150 tools and 30 runbo
 |---|---|---|---|
 | **1–25 domain tools** in a Java/Spring service | **`@Tool`** or **`AgentTool.of(...)`** | `ji-agent-core` | Direct JSON Schema declarations sorted canonically so prompt prefixes never thrash KV-cache |
 | **30–500+ tools** (large enterprise API catalog or multiple MCP servers) | **`ToolSearch`** (`AgentPlugin`) | `ji-agent-core` | Marks tools `Exposure.DEFERRED` and exposes only `search_tools` (zero-dep BM25) + `invoke_tool` |
-| **Domain SOPs, runbooks & reference docs** (`SKILL.md` standard) | **`Skills`** (`AgentPlugin`) | `ji-agent-core` (+ `SkillSources` in `ji-agent` / `ji.skills` in Spring) | 3-tier disclosure: compact XML catalog (or BM25 `search_skills`) → on-demand `activate_skill` → confined `read_skill_resource` |
+| **Domain SOPs, runbooks & reference docs** (`SKILL.md` standard) | **`Skills`** (`AgentPlugin`) | `ji-skills` (or `ji-agent` umbrella / `ji.skills` in Spring) | 3-tier disclosure: compact XML catalog (or BM25 `search_skills`) → on-demand `activate_skill` → confined `read_skill_resource` |
 | **Multi-step loops, joins, or filtering** across many tool calls in one turn | **`CodeMode`** (`AgentPlugin`) | `ji-codemode` | LLM writes one ES2024 script using `Promise.all`; raw intermediate payloads stay inside GraalJS instead of entering prompt history |
 | **Zero-reflection / GraalVM AOT strict mode** | **`AgentTool.of(name, desc, schema, decoder, fn)`** or **`AgentTool.ofMap(...)`** | `ji-agent-core` | Explicit `Schema` builder with zero `java.lang.reflect` usage |
 
@@ -81,8 +81,8 @@ Agent agent = Agent.builder(model)
 
 ```java
 import java.nio.file.Path;
-import io.github.bubbletea007.ji.agent.SkillSources;
-import io.github.bubbletea007.ji.middleware.Skills;
+import io.github.bubbletea007.ji.skills.SkillSources;
+import io.github.bubbletea007.ji.skills.Skills;
 
 Skills skills = Skills.builder()
         .source(SkillSources.workspace(Path.of(".")))     // Scans .agents/skills/*/SKILL.md

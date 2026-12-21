@@ -11,10 +11,10 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Package-private zero-dependency BM25 index with camelCase/snake_case and CJK bigram tokenization,
- * shared by {@link ToolSearch} and {@link Skills}.
+ * Zero-dependency BM25 index with camelCase/snake_case, acronym, and CJK bigram tokenization,
+ * shared by {@link ToolSearch} and optional catalog plugins such as {@code ji-skills}.
  */
-final class Bm25Index<T> {
+public final class Bm25Index<T> {
     private static final double BM25_K1 = 1.5;
     private static final double BM25_B = 0.75;
 
@@ -30,7 +30,7 @@ final class Bm25Index<T> {
         this.avgLen = avgLen;
     }
 
-    static <T> Bm25Index<T> of(List<T> items, Function<T, String> titleFn, Function<T, String> bodyFn) {
+    public static <T> Bm25Index<T> of(List<T> items, Function<T, String> titleFn, Function<T, String> bodyFn) {
         List<Doc<T>> docs = new ArrayList<>(items.size());
         Map<String, Integer> df = new HashMap<>();
         long totalLen = 0;
@@ -53,7 +53,7 @@ final class Bm25Index<T> {
         return new Bm25Index<>(docs, idf, avgLen);
     }
 
-    List<T> search(String query, int limit) {
+    public List<T> search(String query, int limit) {
         if (query == null || query.isBlank() || docs.isEmpty() || limit <= 0) return List.of();
         Set<String> queryTerms = new HashSet<>(tokenize(query));
         if (queryTerms.isEmpty()) return List.of();
@@ -78,27 +78,30 @@ final class Bm25Index<T> {
         return out;
     }
 
-    static List<String> tokenize(String text) {
+    public static List<String> tokenize(String text) {
         if (text == null || text.isBlank()) return List.of();
         List<String> out = new ArrayList<>();
         StringBuilder latin = new StringBuilder();
         StringBuilder cjk = new StringBuilder();
+        boolean prevLower = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (isCjk(c)) {
                 flushLatin(latin, out);
+                prevLower = false;
                 cjk.append(c);
             } else if (Character.isLetterOrDigit(c)) {
                 flushCjk(cjk, out);
-                if (latin.length() > 0
-                        && Character.isUpperCase(c)
-                        && Character.isLowerCase(latin.charAt(latin.length() - 1))) {
+                boolean upper = Character.isUpperCase(c);
+                if (latin.length() > 0 && upper && prevLower) {
                     flushLatin(latin, out);
                 }
                 latin.append(Character.toLowerCase(c));
+                prevLower = Character.isLowerCase(c);
             } else {
                 flushLatin(latin, out);
                 flushCjk(cjk, out);
+                prevLower = false;
             }
         }
         flushLatin(latin, out);

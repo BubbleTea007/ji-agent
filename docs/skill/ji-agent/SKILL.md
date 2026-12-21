@@ -27,9 +27,9 @@ Import `ji-bom` and add only the modules required by the application:
 </dependencyManagement>
 ```
 
-* **`ji-agent-core`** (required): `Models`, `ChatModel`, `Agent`, `AgentSession`, `RunContext`, `Approval`, `SessionManager`, `SessionStore`, `Interceptors`, `Compactor`, `ToolSearch`, `Skills`, `Subagents`. Sole runtime dependency: Jackson 3 (`tools.jackson.core:jackson-databind`).
+* **`ji-agent-core`** (required): `Models`, `ChatModel`, `Agent`, `AgentSession`, `RunContext`, `Approval`, `SessionManager`, `SessionStore`, `Interceptors`, `Compactor`, `ToolSearch`, `Subagents`. Sole runtime dependency: Jackson 3 (`tools.jackson.core:jackson-databind`).
 * **`ji-spring-boot-starter`**: **Spring Boot 4.2+ only**. On **Spring Boot 3.x**, Quarkus, or Micronaut, depend on `ji-agent-core` directly (Jackson 3 `tools.jackson.*` coexists cleanly alongside Jackson 2 `com.fasterxml.jackson.*`) and declare `@Bean ChatModel` + `@Bean Agent` manually.
-* **Optional add-ons**: `ji-agent` (`Workspace`, `SkillSources`, `JsonlSessionStore`), `ji-codemode` (`CodeMode`, `CodeSandbox`), `ji-mcp` (`McpPlugin`), `ji-acp` (`AcpServer`), `ji-eval` (`MockChatModel`, `Vcr`, `SessionReplay`, `Eval`, `Grader`).
+* **Optional star add-ons** (zero cross-dependencies; or pull the first three together via the zero-source **`ji-agent`** umbrella): `ji-workspace` (`Workspace`, `StandardTools`, `CommandRunner`, `SandboxPolicy`), `ji-session-jsonl` (`JsonlSessionStore`), `ji-skills` (`Skills`, `Skill`, `SkillSources`, backed by `snakeyaml-engine`), `ji-codemode` (`CodeMode`, `CodeSandbox`), `ji-mcp` (`McpPlugin`), `ji-acp` (`AcpServer`), `ji-eval` (`MockChatModel`, `Vcr`, `SessionReplay`, `Eval`, `Grader`).
 * **`-parameters` flag**: Any non-Spring-Boot build declaring `@Tool` methods with parameters MUST enable `<parameters>true</parameters>` on `maven-compiler-plugin` (or `-parameters` in Gradle), otherwise `AgentTools` fails fast with `JiException(INVALID_CONFIG)`. Programmatic `AgentTool.of(name, desc, MyRecord.class, (in, ctx) -> ...)` does not require `-parameters`.
 
 ## 2. Core Patterns & Anti-Hallucination Rules
@@ -123,6 +123,6 @@ AgentResponse r2 = resumed.resume(new AgentSession.ResumeInput(
 ## 3. Common Mistakes to Avoid
 
 1. Do **not** import Jackson 2 (`com.fasterxml.jackson.databind.*`) expecting `ji-agent` types to use it; `ji-agent` hides Jackson 3 (`tools.jackson.*`) completely behind its own domain APIs (`JsonCodec`, `SessionEntry.toJson()`).
-2. Do **not** instantiate `Agent` or `ChatModel` per HTTP request — both are immutable, thread-safe singletons. Use `agent.stream(...).context(...)` or `@Scope("prototype") Agent.Builder` for per-request overrides.
+2. Do **not** instantiate `Agent` or `ChatModel` per HTTP request — both are immutable, thread-safe singletons. Use `agent.stream(...).context(...)` for per-request context or `agent.toBuilder()` for lightweight per-request overrides.
 3. Do **not** write `new ResumeInput(...)` unqualified — it is `new AgentSession.ResumeInput(...)`.
 4. Do **not** treat `Workspace.withConfine(true)` as a sandbox for `bash` — `confine` restricts file tools only; untrusted `bash` requires a container/MicroVM `CommandRunner` + `SandboxPolicy`.

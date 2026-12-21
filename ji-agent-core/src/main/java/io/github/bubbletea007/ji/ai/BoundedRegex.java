@@ -27,15 +27,6 @@ public final class BoundedRegex {
 
     private BoundedRegex() {}
 
-    /** Raised when regex evaluation exceeds its configured wall-clock deadline. */
-    public static final class RegexTimeoutException extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        public RegexTimeoutException(String message) {
-            super(message);
-        }
-    }
-
     public static Pattern compile(String regex) {
         return compile(regex, 0, DEFAULT_MAX_PATTERN_LENGTH);
     }
@@ -102,7 +93,7 @@ public final class BoundedRegex {
             if ((++ops[0] & CHECK_MASK) == 0) {
                 if (cancel != null) cancel.throwIfCancelled();
                 if (System.nanoTime() - deadlineNanos > 0) {
-                    throw new RegexTimeoutException("Regular expression evaluation timed out");
+                    throw new JiException(JiException.Code.TIMEOUT, "Regular expression evaluation timed out");
                 }
             }
         }

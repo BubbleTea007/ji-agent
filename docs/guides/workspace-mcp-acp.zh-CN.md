@@ -2,13 +2,13 @@
 
 [English](workspace-mcp-acp.md) | **简体中文** | [返回文档中心](../README.zh-CN.md)
 
-本指南介绍三个互相独立的可选扩展模块：本地工作区文件与命令工具（`ji-agent`）、外部 MCP 协议连接（`ji-mcp`）以及直连 JetBrains / Zed 开发工具的 ACP 服务端（`ji-acp`）。
+本指南介绍三个互相独立的可选扩展模块：本地工作区文件与命令工具（`ji-workspace`，亦包含在 `ji-agent` 全家桶中）、外部 MCP 协议连接（`ji-mcp`）以及直连 JetBrains / Zed 开发工具的 ACP 服务端（`ji-acp`）。
 
 ---
 
-## 1. 受限工作区 `Workspace` 与容器级 `CommandRunner`（`ji-agent`）
+## 1. 受限工作区 `Workspace` 与容器级 `CommandRunner`（`ji-workspace`）
 
-`Workspace` 实现了 `AgentPlugin`，一行代码挂载受限文件工具、自动加载根目录 `AGENTS.md` / `.agents/skills` 并共享会话存储：
+`Workspace` 实现了 `AgentPlugin`，一行代码挂载受限文件工具、可插拔 `CommandRunner` / `SandboxPolicy` 并自动加载根目录 `AGENTS.md` / `CLAUDE.md`（如需本地 JSONL 会话持久化或 `SKILL.md` 技能发现，可按需搭配 `ji-session-jsonl` / `ji-skills`，或直接引入 `ji-agent` 全家桶）：
 
 * **安全默认 `Workspace.of(root)` 为只读模式（`READ_ONLY` + `confine = true`）**：仅暴露 `read`（支持文本切片与图片读取）、`ls`、`find`、`grep`（自动遵守 `.gitignore` 且经 `BoundedRegex` 防正则回溯攻击），严格拦截 `..` 路径穿越与软链接逃逸。
 * **`Workspace.allTools(root)`**：额外开启路径受限的 `write`、`edit`（自动输出 Unified Diff）与 `bash`。
@@ -16,8 +16,8 @@
 ```java
 import java.nio.file.Path;
 import java.util.List;
-import io.github.bubbletea007.ji.agent.SandboxPolicy;
-import io.github.bubbletea007.ji.agent.Workspace;
+import io.github.bubbletea007.ji.workspace.SandboxPolicy;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 // 1. 只读代码库问答与多租户子目录派生：
 Workspace baseWs = Workspace.of(Path.of("/data/workspaces"))

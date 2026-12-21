@@ -8,12 +8,15 @@ This page explains how `ji-agent` is packaged, which Maven artifacts your applic
 
 ## 1. Which Maven Modules Do I Need?
 
-`ji-agent` splits optional capabilities into independent add-on modules so a microservice never pulls in GraalJS, MCP SDK, or filesystem tools unless it explicitly opts in.
+`ji-agent` uses a **9-module pure star topology** around `ji-agent-core` (plus the zero-source `ji-agent` umbrella) so a microservice never pulls in GraalJS, MCP SDK, YAML parsing, or filesystem tools unless it explicitly opts in.
 
 | Your Scenario | Maven Artifact(s) | Extra Third-Party Runtime Deps |
 |---|---|---|
-| Backend / microservice agent calling Java/HTTP/DB `@Tool`s, structured outputs, sessions, `Skills`, `ToolSearch`, `Compactor`, `Subagents` | `ji-agent-core` | Jackson 3 (`tools.jackson.core:jackson-databind`) only |
-| Local coding / ops agent needing confined file tools (`read`/`write`/`edit`/`grep`), `bash`, `.agents/skills` disk scanner, or local `JsonlSessionStore` | `ji-agent` | None beyond `ji-agent-core` |
+| Backend / microservice agent calling Java/HTTP/DB `@Tool`s, structured outputs, sessions, `ToolSearch`, `Compactor`, `Subagents` | `ji-agent-core` | Jackson 3 (`tools.jackson.core:jackson-databind`) only |
+| Local coding / ops agent needing confined file tools (`read`/`write`/`edit`/`grep`), `bash`, `CommandRunner`/`SandboxPolicy`, `AGENTS.md` | `ji-workspace` | None beyond `ji-agent-core` |
+| Crash-healing local JSONL file persistence (`JsonlSessionStore`) | `ji-session-jsonl` | None beyond `ji-agent-core` |
+| `agentskills.io` `SKILL.md` progressive disclosure (`Skills`, `SkillSources`, BM25 `search_skills`) | `ji-skills` | `org.snakeyaml:snakeyaml-engine` 3.0+ (Apache-2.0) |
+| All-in-one convenience bundle (`core` + `workspace` + `session-jsonl` + `skills`) | `ji-agent` | Zero-source umbrella (transitive `snakeyaml-engine` via `ji-skills`) |
 | Complex multi-tool batching & filtering via sandboxed ES2024 `Promise.all` scripts | `ji-codemode` | GraalJS Community 25.6+ (MIT / UPL-1.0) |
 | Connecting external Model Context Protocol (MCP) tool servers | `ji-mcp` | Official `io.modelcontextprotocol.sdk:mcp` 2.2+ |
 | Exposing your `Agent` to JetBrains IDEs or Zed editor over ACP v1 | `ji-acp` | None beyond `ji-agent-core` |

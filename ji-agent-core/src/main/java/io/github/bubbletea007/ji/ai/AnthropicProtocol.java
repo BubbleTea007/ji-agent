@@ -51,7 +51,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
         ThinkingLevel level = opts.thinkingLevel();
         if (level != null && level.isEnabled() && info.reasoning()) {
             body.put("thinking", Map.of("type", "adaptive"));
-            outputConfig.put("effort", level == ThinkingLevel.MINIMAL ? "low" : level.json());
+            outputConfig.put("effort", mapThinkingEffort(level));
         } else {
             if (level == ThinkingLevel.OFF && info.reasoning()) {
                 body.put("thinking", Map.of("type", "disabled"));
@@ -148,7 +148,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
             case "message_stop" -> stream.markDone();
             case "error" -> {
                 JsonNode err = ev.path("error");
-                throw HttpChatModel.streamError(
+                throw ProtocolSupport.streamError(
                         err.path("type").asString(""), null, err.path("message").asString("Anthropic stream error"));
             }
             default -> {}
@@ -162,11 +162,11 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                 case Message.System ignored -> {}
                 case Message.User u -> {
                     var blocks = mapBlocks(u.content(), false);
-                    if (!blocks.isEmpty()) HttpChatModel.appendGroupedRole(out, "user", "content", blocks);
+                    if (!blocks.isEmpty()) ProtocolSupport.appendGroupedRole(out, "user", "content", blocks);
                 }
                 case Message.Assistant a -> {
                     var blocks = mapBlocks(a.content(), Objects.equals(provider, a.provider()));
-                    if (!blocks.isEmpty()) HttpChatModel.appendGroupedRole(out, "assistant", "content", blocks);
+                    if (!blocks.isEmpty()) ProtocolSupport.appendGroupedRole(out, "assistant", "content", blocks);
                 }
                 case Message.ToolResult ignored -> {
                     List<Map<String, Object>> blocks = new ArrayList<>();
@@ -184,7 +184,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                         i++;
                     }
                     i--;
-                    HttpChatModel.appendGroupedRole(out, "user", "content", blocks);
+                    ProtocolSupport.appendGroupedRole(out, "user", "content", blocks);
                 }
             }
         }
@@ -207,7 +207,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                                     "media_type",
                                     img.mimeType(),
                                     "data",
-                                    HttpChatModel.toRawBase64(img.data()));
+                                    ProtocolSupport.toRawBase64(img.data()));
                     out.add(Map.of("type", "image", "source", source));
                 }
                 case Content.Document doc -> {
@@ -220,7 +220,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                                     "media_type",
                                     mime,
                                     "data",
-                                    HttpChatModel.toRawBase64(doc.data()));
+                                    ProtocolSupport.toRawBase64(doc.data()));
                     out.add(obj(
                             "type",
                             "document",
@@ -244,6 +244,15 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
             }
         }
         return out;
+    }
+
+    private static String mapThinkingEffort(ThinkingLevel level) {
+        return switch (level) {
+            case OFF, MINIMAL, LOW -> "low";
+            case MEDIUM -> "medium";
+            case HIGH -> "high";
+            case XHIGH, MAX -> "max";
+        };
     }
 
     private static String normId(String id) {

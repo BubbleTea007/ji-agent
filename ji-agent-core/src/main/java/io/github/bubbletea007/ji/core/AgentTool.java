@@ -325,6 +325,12 @@ public interface AgentTool<I> {
         return withMetadata(new Metadata(updated, cur.exposure(), cur.promptGuidelines()));
     }
 
+    default AgentTool<I> withAnnotations(Annotations annotations) {
+        Metadata cur = metadata();
+        return withMetadata(new Metadata(
+                Objects.requireNonNull(annotations, "annotations"), cur.exposure(), cur.promptGuidelines()));
+    }
+
     default AgentTool<I> withExposure(Exposure exposure) {
         Metadata cur = metadata();
         return withMetadata(new Metadata(cur.annotations(), exposure, cur.promptGuidelines()));

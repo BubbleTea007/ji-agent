@@ -22,7 +22,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -37,30 +36,6 @@ final class HttpChatModel implements ChatModel {
     static final int DEFAULT_MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024;
     private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
     private static final int MAX_PROXIED_CLIENTS = 16;
-    private static final Set<String> RETRYABLE_TYPES = Set.of(
-            "overloaded_error",
-            "rate_limit_error",
-            "api_error",
-            "server_error",
-            "upstream_error",
-            "resource_exhausted",
-            "unavailable",
-            "internal");
-    private static final Set<String> RETRYABLE_CODES = Set.of(
-            "rate_limit_exceeded",
-            "slow_down",
-            "server_error",
-            "upstream_error",
-            "service_unavailable",
-            "temporarily_unavailable",
-            "429",
-            "503");
-    private static final List<String> RETRYABLE_PHRASES = List.of(
-            "temporarily unavailable",
-            "upstream sse",
-            "request rate increased too quickly",
-            "overloaded",
-            "too many requests");
     private static final HttpClient SHARED = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_2)
             .connectTimeout(Duration.ofSeconds(30))
@@ -371,47 +346,6 @@ final class HttpChatModel implements ChatModel {
         if ("true".equalsIgnoreCase(hint)) return true;
         if ("false".equalsIgnoreCase(hint)) return false;
         return st == 408 || st == 409 || st == 429 || st >= 500;
-    }
-
-    static JiException streamError(String type, String code, String message) {
-        boolean retryable = isRetryableStreamError(type, code, message);
-        return new JiException(JiException.Code.PROVIDER, message, null, retryable, null);
-    }
-
-    @SuppressWarnings("unchecked")
-    static void appendGroupedRole(
-            List<Map<String, Object>> out, String role, String field, List<Map<String, Object>> items) {
-        if (!out.isEmpty() && role.equals(out.getLast().get("role"))) {
-            ((List<Map<String, Object>>) out.getLast().get(field)).addAll(items);
-        } else {
-            out.add(Map.of("role", role, field, new java.util.ArrayList<>(items)));
-        }
-    }
-
-    static String toDataUri(String data, String mimeType, String fallbackMime) {
-        if (data.regionMatches(true, 0, "data:", 0, 5)) return data;
-        String mime = (mimeType == null || mimeType.isBlank()) ? fallbackMime : mimeType;
-        return "data:" + mime + ";base64," + data;
-    }
-
-    static String toRawBase64(String data) {
-        if (data.regionMatches(true, 0, "data:", 0, 5)) {
-            int comma = data.indexOf(',');
-            if (comma >= 0) return data.substring(comma + 1);
-        }
-        return data;
-    }
-
-    /** Classifies transient inline SSE/gateway error frames eligible for pre-first-delta retry. */
-    static boolean isRetryableStreamError(String type, String code, String message) {
-        String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
-        String c = code == null ? "" : code.toLowerCase(Locale.ROOT);
-        if (RETRYABLE_TYPES.contains(t) || RETRYABLE_CODES.contains(c)) return true;
-        String m = message == null ? "" : message.toLowerCase(Locale.ROOT);
-        for (String phrase : RETRYABLE_PHRASES) {
-            if (m.contains(phrase)) return true;
-        }
-        return false;
     }
 
     private static Duration parseRetryAfter(HttpHeaders h) {

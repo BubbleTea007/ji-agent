@@ -19,6 +19,7 @@ import io.github.bubbletea007.ji.core.AgentPlugin;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.RunContext;
 import io.github.bubbletea007.ji.core.ToolResult;
+import io.github.bubbletea007.ji.middleware.Interceptors;
 
 /**
  * KV-cache-stable programmatic tool calling {@link AgentPlugin}.
@@ -170,7 +171,7 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
                         }
                         return formatErrorResult(result);
                     }
-                    return formatSuccessResult(result);
+                    return formatSuccessResult(result, sandbox.maxOutputChars());
                 });
     }
 
@@ -219,7 +220,7 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
                 documents.isEmpty() ? null : documents);
     }
 
-    private static ToolResult formatSuccessResult(CodeSandbox.Result result) {
+    private static ToolResult formatSuccessResult(CodeSandbox.Result result, int maxOutputChars) {
         List<Content> blocks = new ArrayList<>();
         StringBuilder textBuf = new StringBuilder();
         for (Content item : result.outputs()) {
@@ -233,6 +234,9 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
         }
         if (result.returnValue() != null) {
             String retText = result.returnValue() instanceof String s ? s : JsonCodec.write(result.returnValue());
+            if (maxOutputChars > 0 && retText.length() > maxOutputChars) {
+                retText = Interceptors.truncateMiddle(retText, maxOutputChars);
+            }
             if (!textBuf.isEmpty()) textBuf.append('\n');
             textBuf.append(retText);
         }

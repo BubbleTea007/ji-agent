@@ -2,18 +2,21 @@
 
 [English](architecture-and-modules.md) | **简体中文** | [返回文档中心](../README.zh-CN.md)
 
-本文帮你用 5 分钟搞清楚：`ji-agent` 的 7 个模块分别解决什么问题、你该引哪几个包，以及一次请求在内核中是如何流转的。
+本文帮你用 5 分钟搞清楚：`ji-agent` 的 9 个纯星型实现模块（加零源码全家桶 `ji-agent`）分别解决什么问题、你该引哪几个包，以及一次请求在内核中是如何流转的。
 
 ---
 
 ## 1. 模块选型表：我的项目只需要引哪几个包？
 
-`ji-agent` 将所有重依赖能力物理隔离在独立可选模块中，服务端微服务永远不会被动引入不需要的脚本引擎、MCP SDK 或本地文件工具。
+`ji-agent` 采用围绕 `ji-agent-core` 的**纯星型拓扑**，所有可选扩展模块互相零依赖，服务端微服务永远不会被动引入不需要的脚本引擎、MCP SDK、YAML 解析器或本地文件工具。
 
 | 你的业务场景 | 需要引入的 Maven 模块 | 额外引入的三方运行时依赖 |
 |---|---|---|
-| **常规后端微服务 Agent**：调用 Java/DB/HTTP `@Tool`、结构化输出、多轮会话、`Skills`、`ToolSearch`、`Compactor`、`Subagents` | `ji-agent-core` | **仅 1 个**：Jackson 3 (`tools.jackson.core:jackson-databind`) |
-| **本地研发 / 运维 Agent**：需要受限文件工具（`read`/`write`/`edit`/`grep`）、`bash`、扫描磁盘 `.agents/skills` 或本地文件 `JsonlSessionStore` | `ji-agent` | 无新增三方依赖（传递 `ji-agent-core`） |
+| **常规后端微服务 Agent**：调用 Java/DB/HTTP `@Tool`、结构化输出、多轮会话、`ToolSearch`、`Compactor`、`Subagents` | `ji-agent-core` | **仅 1 个**：Jackson 3 (`tools.jackson.core:jackson-databind`) |
+| **本地工作区文件与命令工具**：受限文件工具（`read`/`write`/`edit`/`grep`）、`bash`、`CommandRunner` + `SandboxPolicy`、`AGENTS.md` | `ji-workspace` | 无新增三方依赖 |
+| **本地文件会话存储**：带崩溃尾行自愈与跨进程锁的 `JsonlSessionStore` | `ji-session-jsonl` | 无新增三方依赖 |
+| **Agent Skills (`SKILL.md`)**：三层渐进式披露（`Skills`、`SkillSources`、BM25 `search_skills`） | `ji-skills` | `org.snakeyaml:snakeyaml-engine` 3.0+ (Apache-2.0) |
+| **一站式全家桶**：同时需要 `core` + `workspace` + `session-jsonl` + `skills` | `ji-agent` | 零源码聚合包（传递 `ji-skills` 的 `snakeyaml-engine`） |
 | **复杂批量工具编排**：让模型写沙箱 ES2024 脚本（`Promise.all` 并发过滤，中间数据不进上下文） | `ji-codemode` | GraalJS Community 25.6+ (MIT / UPL-1.0) |
 | **连接外部 MCP Server**（Stdio 或 Streamable HTTP） | `ji-mcp` | 官方 `io.modelcontextprotocol.sdk:mcp` 2.2+ |
 | **把你的 Java Agent 接入 JetBrains IDE / Zed 编辑器** | `ji-acp` | 无新增三方依赖 |

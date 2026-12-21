@@ -1185,4 +1185,74 @@ class AgentCoreTest {
             session.close();
         }
     }
+
+    record ExtractedItem(String title) {}
+
+    @Test
+    void handoffLocksOuterRunPolicyAndExecutorAgainstSpecialistDowngrade() {
+        AtomicInteger rootExecutorRuns = new AtomicInteger();
+        Executor rootExecutor = task -> {
+            rootExecutorRuns.incrementAndGet();
+            Thread.ofVirtual().start(task);
+        };
+        FauxChatModel specialistModel = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(
+                                io.github.bubbletea007.ji.ai.Content.toolCall("t1", "read_a", Map.of()),
+                                io.github.bubbletea007.ji.ai.Content.toolCall("t2", "read_a", Map.of())),
+                        "faux",
+                        "spec",
+                        new Usage(10, 5, 0, 0, 0, 15),
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueue(new Message.Assistant(
+                        List.of(io.github.bubbletea007.ji.ai.Content.toolCall("t3", "read_a", Map.of())),
+                        "faux",
+                        "spec",
+                        new Usage(10, 5, 0, 0, 0, 15),
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("never reached");
+        Agent specialist = Agent.builder(specialistModel)
+                .tool(AgentTool.of("read_a", "Read A", () -> ToolResult.text("ok"))
+                        .readOnly())
+                .maxTurns(100)
+                .maxTotalTokens(0)
+                .build();
+
+        FauxChatModel rootModel =
+                new FauxChatModel().enqueueToolCall("h1", "to_specialist", Map.of("reason", "delegate"));
+        Agent root = Agent.builder(rootModel)
+                .tool(Handoff.to("to_specialist", "Delegate", specialist))
+                .maxTurns(2)
+                .executor(rootExecutor)
+                .build();
+
+        assertThatThrownBy(() -> root.run("go"))
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.BUDGET_EXCEEDED))
+                .hasMessageContaining("maxTurns (2)");
+        assertThat(rootExecutorRuns.get()).isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void structuredOutputToolExemptsInternalToolFromApprovalAndToolPolicy() {
+        AtomicInteger approvalsPrompted = new AtomicInteger();
+        FauxChatModel model =
+                new FauxChatModel().enqueueToolCall("s1", "ji_structured_output", Map.of("title", "Clean"));
+        Agent agent = Agent.builder(model)
+                .tool(AgentTool.of("noop", "No-op", () -> ToolResult.text("ok")))
+                .interceptor(Approval.builder((req, cancel) -> {
+                            approvalsPrompted.incrementAndGet();
+                            return Approval.Decision.denied("should never prompt for structured output");
+                        })
+                        .forAllTools()
+                        .build())
+                .interceptor(Interceptors.toolPolicy((call, done) -> false, "blocked"))
+                .build();
+
+        AgentResponse.Structured<ExtractedItem> res = agent.stream("extract").complete(ExtractedItem.class);
+        assertThat(res.value()).isEqualTo(new ExtractedItem("Clean"));
+        assertThat(approvalsPrompted.get()).isZero();
+    }
 }

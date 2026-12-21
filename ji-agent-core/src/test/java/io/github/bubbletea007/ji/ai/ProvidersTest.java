@@ -156,7 +156,7 @@ class ProvidersTest {
             if (ev instanceof AssistantEvent.ToolCallEnd(var tc)) streamTimeline.add("end:" + tc.name());
             else if (ev instanceof AssistantEvent.ToolCallDelta d) streamTimeline.add("delta:" + d.name());
         });
-        var ccProto = OpenAiProtocols.chatCompletions(ModelInfo.of("deepseek", "deepseek-v4-pro"));
+        var ccProto = new OpenAiChatProtocol(ModelInfo.of("deepseek", "deepseek-v4-pro"));
         ccProto.onSseEvent(
                 ccStream,
                 null,
@@ -346,7 +346,7 @@ class ProvidersTest {
         Map<String, Object> b = new LinkedHashMap<>();
         b.put("a", 2);
         b.put("z", 1);
-        assertThat(JsonCodec.write(a)).isEqualTo("{\"a\":2,\"z\":1}").isEqualTo(JsonCodec.write(b));
+        assertThat(JsonCodec.writeCanonical(a)).isEqualTo("{\"a\":2,\"z\":1}").isEqualTo(JsonCodec.writeCanonical(b));
         assertThat(new Usage(20, 10, 80, 0, 0, 110).cacheHitRate()).isEqualTo(0.8);
         assertThat(Usage.ZERO.cacheHitRate()).isEqualTo(0.0);
 
@@ -574,7 +574,7 @@ class ProvidersTest {
             assertThat(tc.name()).isEqualTo("lookup");
             assertThat(tc.arguments()).containsEntry("city", "HZ");
         });
-        assertThat(turn1.usage()).isEqualTo(new Usage(80, 12, 20, 0, 8, 120));
+        assertThat(turn1.usage()).isEqualTo(new Usage(80, 20, 20, 0, 8, 120));
 
         // Turn 2 replays assistant thoughtSignature on functionCall, sends functionResponse + image, and uses
         // responseJsonSchema.
@@ -888,7 +888,42 @@ class ProvidersTest {
         String adversarial = "a".repeat(40) + "!";
         assertThatThrownBy(() -> BoundedRegex.find(
                         BoundedRegex.compile(backrefEvil), adversarial, java.time.Duration.ofMillis(10), null))
-                .isInstanceOf(BoundedRegex.RegexTimeoutException.class);
+                .isInstanceOfSatisfying(
+                        JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TIMEOUT));
+
+        // Exhaustive ThinkingLevel mapping, OpenAI refusal/content_filter, and HTTPS-only official host check
+        ModelInfo oaiInfo = new ModelInfo("openai", "gpt-6.2-sol", 200_000, true);
+        Map<String, Object> oaiMaxBody = new OpenAiResponsesProtocol(oaiInfo)
+                .buildBody(new ChatModel.Request(
+                        oaiInfo,
+                        Prompt.of("hi"),
+                        ChatOptions.builder().thinkingLevel(ThinkingLevel.MAX).build()));
+        assertThat(oaiMaxBody).containsEntry("reasoning", Map.of("effort", "xhigh"));
+
+        AssistantStream respIncomplete = new AssistantStream("gpt-6.2-sol", null);
+        new OpenAiResponsesProtocol(oaiInfo)
+                .onSseEvent(
+                        respIncomplete,
+                        "response.incomplete",
+                        "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}");
+        Message.Assistant refused = respIncomplete.finish("openai");
+        assertThat(refused.stopReason()).isEqualTo(StopReason.REFUSAL);
+        assertThat(refused.errorMessage()).contains("content_filter");
+
+        AssistantStream chatRefusal = new AssistantStream("gpt-6.2-sol", null);
+        new OpenAiChatProtocol(oaiInfo)
+                .onSseEvent(chatRefusal, null, "{\"choices\":[{\"delta\":{\"refusal\":\"Cannot comply\"}}]}");
+        Message.Assistant chatRefused = chatRefusal.finish("openai");
+        assertThat(chatRefused.stopReason()).isEqualTo(StopReason.REFUSAL);
+        assertThat(chatRefused.errorMessage()).isEqualTo("Cannot comply");
+
+        ModelInfo antInfo = new ModelInfo("anthropic", "claude-sonnet-5-5", 200_000, true);
+        Map<String, Object> antXHighBody = new AnthropicProtocol(antInfo)
+                .buildBody(new ChatModel.Request(
+                        antInfo,
+                        Prompt.of("hi"),
+                        ChatOptions.builder().thinkingLevel(ThinkingLevel.XHIGH).build()));
+        assertThat(antXHighBody).extracting("output_config").isEqualTo(Map.of("effort", "max"));
     }
 
     private record StalledServer(HttpServer server, ExecutorService executor) implements AutoCloseable {

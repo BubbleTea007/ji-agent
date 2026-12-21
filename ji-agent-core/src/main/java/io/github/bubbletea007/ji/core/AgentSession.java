@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
@@ -210,13 +211,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
         record Running(Run run) implements Lifecycle {}
 
-        record Mutating() implements Lifecycle {}
+        record Mutating(Thread thread, CompletableFuture<Void> done) implements Lifecycle {}
 
         record Closed() implements Lifecycle {}
     }
 
     private static final Lifecycle IDLE = new Lifecycle.Idle();
-    private static final Lifecycle MUTATING = new Lifecycle.Mutating();
     private static final Lifecycle CLOSED = new Lifecycle.Closed();
 
     private final Agent initialAgent;
@@ -438,7 +438,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
      */
     public <T> T withExclusiveAccess(Supplier<T> action) {
         Objects.requireNonNull(action, "action");
-        if (!lifecycle.compareAndSet(IDLE, MUTATING)) {
+        Lifecycle.Mutating mutating = new Lifecycle.Mutating(Thread.currentThread(), new CompletableFuture<>());
+        if (!lifecycle.compareAndSet(IDLE, mutating)) {
             Lifecycle current = lifecycle.get();
             if (current == CLOSED) throw new IllegalStateException("AgentSession is closed");
             throw new IllegalStateException("AgentSession is already running or mutating");
@@ -446,7 +447,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         try {
             return action.get();
         } finally {
-            lifecycle.compareAndSet(MUTATING, IDLE);
+            lifecycle.compareAndSet(mutating, IDLE);
+            mutating.done().complete(null);
         }
     }
 
@@ -506,21 +508,24 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     /**
-     * Resumes queued messages (when idle with queued steering/follow-up) or recovers an
-     * {@code INTERRUPTED} run, returning a one-shot {@link AgentStream}. Rejects {@code SUSPENDED}
-     * sessions (use {@link #resume(ResumeInput)}) and idle sessions with no queued work.
+     * Returns a lazy one-shot {@link AgentStream} that resumes queued messages (when idle with
+     * queued steering/follow-up) or recovers an {@code INTERRUPTED} run upon {@code complete()}.
+     * Performs pure read-only validation without mutating the session store until execution starts.
      */
     public AgentStream resume() {
-        return withExclusiveAccess(() -> SessionRecovery.resumeOrRecover(this));
+        ensureIdle();
+        return SessionRecovery.resumeOrRecover(this);
     }
 
     /**
-     * Submits caller-supplied external tool results and approval decisions for a {@code SUSPENDED}
-     * checkpoint and returns a one-shot continuation {@link AgentStream}.
+     * Returns a lazy one-shot {@link AgentStream} that submits caller-supplied external tool
+     * results and approval decisions for a {@code SUSPENDED} checkpoint upon {@code complete()}.
+     * Performs pure read-only validation without mutating the session store until execution starts.
      */
     public AgentStream resume(ResumeInput input) {
         Objects.requireNonNull(input, "input");
-        return withExclusiveAccess(() -> SessionRecovery.resumeSuspended(this, input));
+        ensureIdle();
+        return SessionRecovery.resumeSuspended(this, input);
     }
 
     @Override
@@ -533,6 +538,14 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
     }
 
     AgentResponse runWithConfig(Run.Config config, List<Message> input, boolean skipInitialSteeringPoll) {
+        return runWithConfig(config, input, skipInitialSteeringPoll, null);
+    }
+
+    AgentResponse runWithConfig(
+            Run.Config config,
+            List<Message> input,
+            boolean skipInitialSteeringPoll,
+            SessionRecovery.PendingClaim pendingClaim) {
         ensureOpen();
         Run run = new Run(this, config);
         Lifecycle running = new Lifecycle.Running(run);
@@ -543,6 +556,9 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         }
         lastError.set(null);
         try {
+            if (pendingClaim != null) {
+                pendingClaim.apply(history);
+            }
             List<Message> effectiveInput = input;
             boolean skipSteering = skipInitialSteeringPoll;
             if (config.resumeFrom() == null) {
@@ -598,10 +614,25 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     void switchAgent(Agent target, String agentKey, UnaryOperator<List<Message>> inputFilter) {
         Objects.requireNonNull(target, "target");
-        currentAgent.set(target);
-        historyViewFilter.set(inputFilter);
         String persistedKey = (target == initialAgent) ? null : agentKey;
-        setState(SessionState.fromAgent(target).withActiveAgent(persistedKey));
+        SessionState next = SessionState.fromAgent(target).withActiveAgent(persistedKey);
+        SessionState[] transition = history.withLock(() -> {
+            stateLock.lock();
+            try {
+                ensureOpen();
+                SessionState previous = state.get();
+                if (!previous.equals(next)) {
+                    history.persistState(next);
+                }
+                currentAgent.set(target);
+                historyViewFilter.set(inputFilter);
+                state.set(next);
+                return previous.equals(next) ? null : new SessionState[] {previous, next};
+            } finally {
+                stateLock.unlock();
+            }
+        });
+        if (transition != null) notifyStateListeners(transition[0], transition[1]);
     }
 
     List<Message> drainSteering() {
@@ -622,6 +653,12 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (lifecycle.get() == CLOSED) throw new IllegalStateException("AgentSession is closed");
     }
 
+    private void ensureIdle() {
+        Lifecycle current = lifecycle.get();
+        if (current == CLOSED) throw new IllegalStateException("AgentSession is closed");
+        if (current != IDLE) throw new IllegalStateException("AgentSession is already running or mutating");
+    }
+
     /** Atomically evicts an idle session without emitting a user-visible {@code Closed} event. */
     public boolean evictIfIdle() {
         if (!lifecycle.compareAndSet(IDLE, CLOSED)) return false;
@@ -638,6 +675,8 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (previous instanceof Lifecycle.Running(var run)) {
             run.abort();
             if (Thread.currentThread() != run.thread()) run.awaitDone();
+        } else if (previous instanceof Lifecycle.Mutating(var ownerThread, var done)) {
+            if (Thread.currentThread() != ownerThread) done.join();
         }
         listeners.clear();
         stateListeners.clear();

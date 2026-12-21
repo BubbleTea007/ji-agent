@@ -25,9 +25,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
-import io.github.bubbletea007.ji.agent.CommandRunner;
-import io.github.bubbletea007.ji.agent.SandboxPolicy;
-import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
@@ -49,6 +46,9 @@ import io.github.bubbletea007.ji.middleware.Compactor;
 import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
+import io.github.bubbletea007.ji.workspace.CommandRunner;
+import io.github.bubbletea007.ji.workspace.SandboxPolicy;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -57,6 +57,8 @@ class JiAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(
                     JiModelsAutoConfiguration.class,
                     JiWorkspaceAutoConfiguration.class,
+                    JiSessionJsonlAutoConfiguration.class,
+                    JiSkillsAutoConfiguration.class,
                     JiMcpAutoConfiguration.class,
                     JiAutoConfiguration.class));
 
@@ -258,8 +260,6 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasSingleBean(Workspace.class);
                     assertThat(ctx).hasSingleBean(SessionStore.class);
                     assertThat(ctx).hasSingleBean(SessionManager.class);
-                    assertThat(ctx.getBean(SessionStore.class))
-                            .isSameAs(ctx.getBean(Workspace.class).sessionStore());
 
                     Agent agent = ctx.getBean(Agent.class);
                     assertThat(agent.tools())
@@ -273,15 +273,18 @@ class JiAutoConfigurationTest {
                     assertThat(workspace.resolve(".ji/sessions/boot-1.jsonl")).exists();
                 });
 
-        // Configured batteries properties without ji-agent now fail fast with an actionable message
-        runner.withClassLoader(
-                        new FilteredClassLoader("io.github.bubbletea007.ji.agent.", "io.github.bubbletea007.ji.mcp."))
+        // Configured workspace properties without ji-workspace fail fast with an actionable message
+        runner.withClassLoader(new FilteredClassLoader(
+                        "io.github.bubbletea007.ji.workspace.",
+                        "io.github.bubbletea007.ji.session.jsonl.",
+                        "io.github.bubbletea007.ji.skills.",
+                        "io.github.bubbletea007.ji.mcp."))
                 .withBean(ChatModel.class, () -> stubModel(textReply("core-only")))
                 .withPropertyValues("ji.workspace.path=" + workspace, "ji.workspace.tools=all")
                 .run(ctx -> {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
-                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-workspace");
                 });
 
         // Blank ji.models.<name>.model fails fast at startup with clear diagnostic
@@ -388,8 +391,11 @@ class JiAutoConfigurationTest {
 
     @Test
     void pureStarterStartsWithoutBatteriesAndFailsFastWhenBatteriesPropertiesNeedJiAgent() {
-        FilteredClassLoader withoutBatteries =
-                new FilteredClassLoader("io.github.bubbletea007.ji.agent.", "io.github.bubbletea007.ji.mcp.");
+        FilteredClassLoader withoutBatteries = new FilteredClassLoader(
+                "io.github.bubbletea007.ji.workspace.",
+                "io.github.bubbletea007.ji.session.jsonl.",
+                "io.github.bubbletea007.ji.skills.",
+                "io.github.bubbletea007.ji.mcp.");
 
         runner.withClassLoader(withoutBatteries)
                 .withBean(ChatModel.class, () -> stubModel(textReply("core")))
@@ -407,7 +413,8 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.session.dir");
-                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-agent");
+                    assertThat(ctx.getStartupFailure())
+                            .hasStackTraceContaining("io.github.bubbletea007:ji-session-jsonl");
                 });
 
         runner.withClassLoader(withoutBatteries)
@@ -557,6 +564,8 @@ class JiAutoConfigurationTest {
                 .withConfiguration(AutoConfigurations.of(
                         JiAutoConfiguration.class,
                         JiMcpAutoConfiguration.class,
+                        JiSkillsAutoConfiguration.class,
+                        JiSessionJsonlAutoConfiguration.class,
                         JiWorkspaceAutoConfiguration.class,
                         JiModelsAutoConfiguration.class));
         reversed.withPropertyValues(
@@ -658,11 +667,9 @@ class JiAutoConfigurationTest {
                 .withBean(io.micrometer.observation.ObservationRegistry.class, () -> obsRegistry)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
-                    Agent.Builder b1 = ctx.getBean(Agent.Builder.class);
-                    Agent.Builder b2 = ctx.getBean(Agent.Builder.class);
-                    assertThat(b1).isNotSameAs(b2);
-
+                    assertThat(ctx).doesNotHaveBean(Agent.Builder.class);
                     Agent agent = ctx.getBean(Agent.class);
+                    assertThat(agent.toBuilder().build()).isNotSameAs(agent);
                     assertThat(agent.run("status?").text()).isEqualTo("Order A-1 shipped");
                     assertThat(observedNames).contains("ji.agent.run", "ji.agent.model", "ji.agent.tool");
                 });
@@ -717,6 +724,59 @@ class JiAutoConfigurationTest {
                     assertThat(ctx.getBean("fast", ChatModel.class)).isSameAs(customOverride);
                     assertThat(ctx.getBean("slow", ChatModel.class)).isNotNull();
                     assertThat(customizedModels).containsExactly("slow");
+                });
+    }
+
+    @Test
+    void virtualExecutorAutoWrapsTaskDecoratorAndObservationPropertyDisablesInterceptor() {
+        ThreadLocal<String> mdc = new ThreadLocal<>();
+        List<String> seenContexts = new java.util.concurrent.CopyOnWriteArrayList<>();
+        org.springframework.core.task.TaskDecorator decorator = runnable -> {
+            String captured = mdc.get();
+            return () -> {
+                mdc.set(captured);
+                try {
+                    runnable.run();
+                } finally {
+                    mdc.remove();
+                }
+            };
+        };
+        AgentTool<Void> probe = AgentTool.of("probe", "Probe MDC", () -> {
+                    seenContexts.add(String.valueOf(mdc.get()));
+                    return io.github.bubbletea007.ji.core.ToolResult.text("ok");
+                })
+                .readOnly();
+
+        runner.withBean(
+                        ChatModel.class,
+                        () -> stubModel(
+                                new Message.Assistant(
+                                        List.of(
+                                                Content.toolCall("p1", "probe", Map.of()),
+                                                Content.toolCall("p2", "probe", Map.of())),
+                                        "stub",
+                                        "stub-1",
+                                        Usage.ZERO,
+                                        StopReason.TOOL_USE,
+                                        null),
+                                textReply("done")))
+                .withBean(AgentTool.class, () -> probe)
+                .withBean(org.springframework.core.task.TaskDecorator.class, () -> decorator)
+                .withBean(
+                        io.micrometer.observation.ObservationRegistry.class,
+                        io.micrometer.observation.ObservationRegistry::create)
+                .withPropertyValues("ji.agent.observation.enabled=false")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx).doesNotHaveBean("jiObservationInterceptor");
+                    mdc.set("trace-42");
+                    try {
+                        assertThat(ctx.getBean(Agent.class).run("go").text()).isEqualTo("done");
+                    } finally {
+                        mdc.remove();
+                    }
+                    assertThat(seenContexts).containsExactly("trace-42", "trace-42");
                 });
     }
 

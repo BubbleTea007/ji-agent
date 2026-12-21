@@ -80,7 +80,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         JsonNode ev = JsonCodec.parse(data);
         if (ev.hasNonNull("error")) {
             JsonNode err = ev.path("error");
-            throw HttpChatModel.streamError(
+            throw ProtocolSupport.streamError(
                     err.path("status").asString(""),
                     err.path("code").asString(""),
                     err.path("message").asString("Gemini stream error"));
@@ -206,12 +206,12 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                 case Message.System ignored -> {}
                 case Message.User u -> {
                     List<Map<String, Object>> parts = mapUserBlocks(u.content());
-                    if (!parts.isEmpty()) HttpChatModel.appendGroupedRole(out, "user", "parts", parts);
+                    if (!parts.isEmpty()) ProtocolSupport.appendGroupedRole(out, "user", "parts", parts);
                 }
                 case Message.Assistant a -> {
                     List<Map<String, Object>> parts =
                             mapAssistantBlocks(a.content(), Objects.equals(provider, a.provider()));
-                    if (!parts.isEmpty()) HttpChatModel.appendGroupedRole(out, "model", "parts", parts);
+                    if (!parts.isEmpty()) ProtocolSupport.appendGroupedRole(out, "model", "parts", parts);
                 }
                 case Message.ToolResult ignored -> {
                     List<Map<String, Object>> parts = new ArrayList<>();
@@ -235,7 +235,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                         i++;
                     }
                     i--;
-                    HttpChatModel.appendGroupedRole(out, "user", "parts", parts);
+                    ProtocolSupport.appendGroupedRole(out, "user", "parts", parts);
                 }
             }
         }
@@ -304,7 +304,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                     "fileData",
                     obj("mimeType", img.mimeType().isBlank() ? null : img.mimeType(), "fileUri", img.data()));
         }
-        return Map.of("inlineData", Map.of("mimeType", img.mimeType(), "data", HttpChatModel.toRawBase64(img.data())));
+        return Map.of(
+                "inlineData", Map.of("mimeType", img.mimeType(), "data", ProtocolSupport.toRawBase64(img.data())));
     }
 
     private static Map<String, Object> documentPart(Content.Document doc) {
@@ -312,7 +313,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         if (doc.isUrl()) {
             return Map.of("fileData", obj("mimeType", mime, "fileUri", doc.data()));
         }
-        return Map.of("inlineData", Map.of("mimeType", mime, "data", HttpChatModel.toRawBase64(doc.data())));
+        return Map.of("inlineData", Map.of("mimeType", mime, "data", ProtocolSupport.toRawBase64(doc.data())));
     }
 
     @SuppressWarnings("unchecked")
@@ -327,7 +328,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
         long cached = u.path("cachedContentTokenCount").asLong(0);
         long candidates = u.path("candidatesTokenCount").asLong(0);
         long thoughts = u.path("thoughtsTokenCount").asLong(0);
-        long total = u.path("totalTokenCount").asLong(prompt + candidates + thoughts);
-        return new Usage(Math.max(0, prompt - cached), candidates, cached, 0, thoughts, total);
+        long output = candidates + thoughts;
+        long total = u.path("totalTokenCount").asLong(prompt + output);
+        return new Usage(Math.max(0, prompt - cached), output, cached, 0, thoughts, total);
     }
 }

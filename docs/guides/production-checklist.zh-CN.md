@@ -19,7 +19,7 @@
 
 ## 2. 可观测性接入（Micrometer 与 OpenTelemetry）
 
-* **Spring Boot 4 自动埋点**：当类路径存在 `ObservationRegistry`（如引入 `spring-boot-starter-actuator`）时，`ji-spring-boot-starter` 会零配置自动注册 **`ji.agent.run`**、**`ji.agent.model`** 与 **`ji.agent.tool`** 三层观测指标与 Trace Span。
+* **Spring Boot 4 自动埋点**：当类路径存在 `ObservationRegistry`（如引入 `spring-boot-starter-actuator`）时，`ji-spring-boot-starter` 会以 `@Order(Ordered.HIGHEST_PRECEDENCE)` 自动注册 **`ji.agent.run`**、**`ji.agent.model`** 与 **`ji.agent.tool`** 三层观测指标与 Trace Span（可通过 `ji.agent.observation.enabled: false` 关闭）。
 * **通用 OpenTelemetry / 自定义监控桥接**：在任意框架中注册一个 `AgentInterceptor`，即可直接采集内核零依赖统计的 TTFT 首字延迟、分项 Token 账单与 KV-Cache 命中率：
 
 ```java
@@ -62,8 +62,8 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 ## 3. Spring 线程池与日志 MDC 上下文传播
 
 * `Agent` 默认使用轻量级 **Java 21 虚拟线程**执行 `completeAsync()` 与并发工具调用。
-* Spring Boot 4 中 `ji.agent.executor-mode` 默认为 `auto`：当开启 `spring.threads.virtual.enabled=true` 时自动接管 Spring 的 `applicationTaskExecutor`；未开启虚拟线程时回退使用内核虚拟线程（防止误用固定容量的小平台线程池导致嵌套工具死锁）。
-* 如果你的应用配置了 Spring `TaskDecorator`（用于跨线程复制 SLF4J MDC 日志 TraceId）且未开启全局虚拟线程，请显式配置 `ji.agent.executor-mode: spring` 并确保该 Executor 基于虚拟线程或无界队列。
+* Spring Boot 4 中 `ji.agent.executor-mode` 默认为 `auto`：当开启 `spring.threads.virtual.enabled=true` 时自动接管 Spring 的 `applicationTaskExecutor`；未开启虚拟线程时回退使用虚拟线程执行器（防止误用固定容量的小平台线程池导致嵌套工具死锁）。
+* 即便走虚拟线程执行器（`auto` 回退或 `virtual` 模式），`JiAutoConfiguration` 也会自动将容器中的 Spring `TaskDecorator` Bean（用于跨线程复制 SLF4J MDC / TraceId / `SecurityContext`）包装到每个虚拟线程任务上；仅当你希望严格使用自定义 Spring `Executor` Bean 时再显式配置 `ji.agent.executor-mode: spring`。
 
 ---
 

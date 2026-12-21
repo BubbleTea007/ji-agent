@@ -161,10 +161,7 @@ class SubagentsTest {
         assertThat(coordinator.tools())
                 .extracting(AgentTool::name)
                 .containsExactlyInAnyOrder(
-                        Subagents.SPAWN_TOOL_NAME,
-                        Subagents.AWAIT_TOOL_NAME,
-                        Subagents.POLL_TOOL_NAME,
-                        Subagents.CANCEL_TOOL_NAME);
+                        Subagents.SPAWN_TOOL_NAME, Subagents.AWAIT_TOOL_NAME, Subagents.CANCEL_TOOL_NAME);
 
         AgentResponse response = coordinator.run("Delegate and synthesize.");
         assertThat(response.text()).contains("Follow-up A2");
@@ -248,7 +245,7 @@ class SubagentsTest {
                         awaitLatch(slowStarted);
                         yield toolTurn(
                                 Usage.ZERO,
-                                Content.toolCall("c4", Subagents.POLL_TOOL_NAME, Map.of()),
+                                Content.toolCall("c4", Subagents.AWAIT_TOOL_NAME, Map.of("timeout_seconds", 0)),
                                 Content.toolCall(
                                         "c5",
                                         Subagents.CANCEL_TOOL_NAME,

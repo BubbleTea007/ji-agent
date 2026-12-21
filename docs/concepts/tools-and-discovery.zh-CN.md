@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **1～25 个常规业务接口** | **`@Tool`** 或 **`AgentTool.of(...)`** | `ji-agent-core` | JSON Schema 键名强制字典序规范化输出，确保前缀缓存稳定命中 |
 | **30～500+ 个海量工具**（内部 API 网关或多个 MCP 服务） | **`ToolSearch`** (`AgentPlugin`) | `ji-agent-core` | 自动将海量工具转为 `DEFERRED` 隐藏，仅向模型暴露固定的 `search_tools`（零依赖支持中文分词的 BM25）与 `invoke_tool` |
-| **业务 SOP 手册、规范文档与附属模板**（遵循 `SKILL.md` 标准） | **`Skills`** (`AgentPlugin`) | `ji-agent-core`（磁盘/Classpath 扫描在 `ji-agent` / Spring Starter） | 三层按需披露：L1 紧凑目录（或 BM25 `search_skills`）→ L2 `activate_skill` 按需加载正文 → L3 受限读取附属文件，永不中途篡改 System Prompt |
+| **业务 SOP 手册、规范文档与附属模板**（遵循 `SKILL.md` 标准） | **`Skills`** (`AgentPlugin`) | `ji-skills`（或 `ji-agent` 全家桶 / Spring Starter） | 三层按需披露：L1 紧凑目录（或 BM25 `search_skills`）→ L2 `activate_skill` 按需加载正文 → L3 受限读取附属文件，永不中途篡改 System Prompt |
 | **单轮需要循环调十几个接口、并发聚合并过滤中间数据** | **`CodeMode`** (`AgentPlugin`) | `ji-codemode` | 模型生成一段 ES2024 脚本通过 `Promise.all` 并发调用并过滤，海量原始返回留在 GraalJS 沙箱内，仅把最终几行结果回传大模型 |
 | **零反射 / 严格动态 Schema 场景** | **`AgentTool.of(..., Schema, ...)`** 或 **`AgentTool.ofMap(...)`** | `ji-agent-core` | 手动构建 `Schema`，完全不使用 `java.lang.reflect` |
 
@@ -80,8 +80,8 @@ Agent agent = Agent.builder(model)
 
 ```java
 import java.nio.file.Path;
-import io.github.bubbletea007.ji.agent.SkillSources;
-import io.github.bubbletea007.ji.middleware.Skills;
+import io.github.bubbletea007.ji.skills.SkillSources;
+import io.github.bubbletea007.ji.skills.Skills;
 
 Skills skills = Skills.builder()
         .source(SkillSources.workspace(Path.of(".")))     // 扫描工作区 .agents/skills/*/SKILL.md

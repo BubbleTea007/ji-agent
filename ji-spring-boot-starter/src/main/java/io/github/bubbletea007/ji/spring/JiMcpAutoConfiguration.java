@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.spring;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -19,13 +20,14 @@ public class JiMcpAutoConfiguration {
     @Bean(destroyMethod = "close")
     @Conditional(JiAutoConfiguration.OnMcpServersCondition.class)
     @ConditionalOnMissingBean
-    McpPlugin jiMcpPlugin(JiProperties properties) {
+    McpPlugin jiMcpPlugin(JiProperties properties, ObjectProvider<McpPluginBuilderCustomizer> customizers) {
         JiProperties.McpProps mcp = properties.mcp();
         McpPlugin.Builder builder = McpPlugin.builder();
         mcp.servers().forEach((name, s) -> builder.server(toServerConfig(name, s)));
         if (mcp.prefixToolNames() != null) builder.prefixToolNames(mcp.prefixToolNames());
         if (mcp.maxOutputChars() >= 0) builder.maxOutputChars(mcp.maxOutputChars());
         if (mcp.trustAnnotations()) builder.trustAnnotations(true);
+        customizers.orderedStream().forEach(c -> c.customize(builder));
         return builder.connect();
     }
 

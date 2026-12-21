@@ -14,6 +14,7 @@ import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.Description;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.core.AgentResponse;
@@ -101,8 +102,11 @@ public interface Grader {
                 return BoundedRegex.find(pattern, res.text(), BoundedRegex.DEFAULT_TIMEOUT, null)
                         ? Result.pass("matches", "Output matched /" + regex + "/")
                         : Result.fail("matches", "Output did not match /" + regex + "/");
-            } catch (BoundedRegex.RegexTimeoutException e) {
-                return Result.fail("matches", "Regex evaluation timed out for /" + regex + "/");
+            } catch (JiException e) {
+                if (e.code() == JiException.Code.TIMEOUT) {
+                    return Result.fail("matches", "Regex evaluation timed out for /" + regex + "/");
+                }
+                throw e;
             }
         };
     }

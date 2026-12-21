@@ -19,7 +19,7 @@ Use this checklist before shipping a `ji-agent` workload to production.
 
 ## 2. OpenTelemetry & Micrometer Observability
 
-* **Spring Boot 4 (`ji-spring-boot-starter`)**: When `ObservationRegistry` (`spring-boot-starter-actuator` / Micrometer) is on the classpath, `JiAutoConfiguration` automatically registers zero-extra-dependency observations for **`ji.agent.run`**, **`ji.agent.model`**, and **`ji.agent.tool`**.
+* **Spring Boot 4 (`ji-spring-boot-starter`)**: When `ObservationRegistry` (`spring-boot-starter-actuator` / Micrometer) is on the classpath, `JiAutoConfiguration` automatically registers an `@Order(Ordered.HIGHEST_PRECEDENCE)` observation interceptor for **`ji.agent.run`**, **`ji.agent.model`**, and **`ji.agent.tool`** (disable via `ji.agent.observation.enabled: false`).
 * **Custom OpenTelemetry / Metrics Bridge (Any Framework)**: Wrap `Run`, `Model`, and `Tool` in a single `AgentInterceptor` and export `AgentResponse.Metrics` + `usageBreakdown`:
 
 ```java
@@ -62,8 +62,8 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 ## 3. Executor & Context Propagation in Spring
 
 * By default, `Agent` dispatches `completeAsync()` and parallel tool batches onto lightweight **Java 21 Virtual Threads**.
-* In Spring Boot 4, `ji.agent.executor-mode` defaults to `auto`: it adopts Boot's `applicationTaskExecutor` automatically when `spring.threads.virtual.enabled=true`, and falls back to core virtual threads otherwise (preventing accidental deadlock on small fixed platform thread pools).
-* If you rely on a Spring `TaskDecorator` (for SLF4J MDC or `SecurityContext`) without enabling `spring.threads.virtual.enabled=true`, set `ji.agent.executor-mode: spring` explicitly and ensure the executor is unbounded or virtual-thread backed.
+* In Spring Boot 4, `ji.agent.executor-mode` defaults to `auto`: it adopts Boot's `applicationTaskExecutor` when `spring.threads.virtual.enabled=true`, and falls back to a virtual-thread executor otherwise (preventing accidental deadlock on small fixed platform thread pools).
+* Even when using the virtual-thread executor (`auto` fallback or `virtual`), `JiAutoConfiguration` automatically wraps any Spring `TaskDecorator` bean (for SLF4J MDC, tracing, or `SecurityContext`) around every virtual-thread task. Set `ji.agent.executor-mode: spring` only if you want `Agent` to run strictly on your own Spring `Executor` bean.
 
 ---
 

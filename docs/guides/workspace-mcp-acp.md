@@ -2,13 +2,13 @@
 
 **English** | [简体中文](workspace-mcp-acp.zh-CN.md) | [Docs Home](../README.md)
 
-This guide covers three optional modules for connecting `ji-agent` to local filesystems (`ji-agent`), external MCP tool servers (`ji-mcp`), and developer IDEs (`ji-acp`).
+This guide covers three optional modules for connecting `ji-agent` to local filesystems (`ji-workspace`, also bundled in `ji-agent`), external MCP tool servers (`ji-mcp`), and developer IDEs (`ji-acp`).
 
 ---
 
-## 1. Confined `Workspace` & Pluggable `CommandRunner` (`ji-agent`)
+## 1. Confined `Workspace` & Pluggable `CommandRunner` (`ji-workspace`)
 
-`Workspace` (`AgentPlugin`) equips an `Agent` with path-confined file tools, automatic `AGENTS.md` / `.agents/skills` discovery, and a shared `JsonlSessionStore`:
+`Workspace` (`AgentPlugin`) equips an `Agent` with path-confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, and automatic `AGENTS.md` / `CLAUDE.md` discovery (pair with `ji-session-jsonl` for `JsonlSessionStore` and `ji-skills` for `Skills`, or depend on the `ji-agent` umbrella):
 
 * **Default (`Workspace.of(root)`) is `READ_ONLY` + `confine = true`**: exposes only `read`, `ls`, `find`, and `grep` (honoring `.gitignore` and ReDoS-safe `BoundedRegex`), strictly blocking `..` traversal and symlink escapes.
 * **`Workspace.allTools(root)`**: additionally exposes path-confined `write`, `edit` (with unified diff feedback), and `bash`.
@@ -16,8 +16,8 @@ This guide covers three optional modules for connecting `ji-agent` to local file
 ```java
 import java.nio.file.Path;
 import java.util.List;
-import io.github.bubbletea007.ji.agent.SandboxPolicy;
-import io.github.bubbletea007.ji.agent.Workspace;
+import io.github.bubbletea007.ji.workspace.SandboxPolicy;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 // Safe default for read-only codebase Q&A and tenant isolation:
 Workspace baseWs = Workspace.of(Path.of("/data/workspaces"))

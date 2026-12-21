@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.session;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -36,6 +37,14 @@ public sealed interface SessionEntry
 
     static SessionEntry fromJson(String json) {
         return SessionCodec.readEntry(json);
+    }
+
+    /**
+     * Projects the linear conversation message list from {@code entries}, honoring the latest
+     * {@link Compaction} boundary without duplicating compaction semantics in downstream modules.
+     */
+    static List<io.github.bubbletea007.ji.ai.Message> projectMessages(List<SessionEntry> entries) {
+        return new SessionTape(entries).projectMessages();
     }
 
     private static String requireId(String id) {

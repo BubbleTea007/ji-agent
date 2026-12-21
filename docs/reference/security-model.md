@@ -10,9 +10,9 @@ This document defines the explicit trust boundaries of `ji-agent`'s built-in too
 
 | Component | Default Behavior | Security Boundary? |
 |---|---|---|
-| `read` / `ls` / `find` / `grep` (`ji-agent`) | Path-confined (`confine=true`, blocks `..` traversal & chained/dangling symlink escapes) | **Yes** (file-tool access only) |
-| `write` / `edit` (`ji-agent`) | Path-confined (same as above) | **Yes** (file-tool access only) |
-| `Skills` (`read_skill_resource`) | Strictly confined inside each skill's real root directory; rejects symlinks & binary files | **Yes** (read-only skill directory) |
+| `read` / `ls` / `find` / `grep` (`ji-workspace`) | Path-confined (`confine=true`, blocks `..` traversal & chained/dangling symlink escapes) | **Yes** (file-tool access only) |
+| `write` / `edit` (`ji-workspace`) | Path-confined (same as above) | **Yes** (file-tool access only) |
+| `Skills` (`read_skill_resource`, `ji-skills`) | Strictly confined inside each skill's real root directory; rejects symlinks & binary files | **Yes** (read-only skill directory) |
 | `ji-codemode` (`CodeSandbox`) | GraalJS `HostAccess.NONE`, `IOAccess.NONE`, no threads/network/process + frozen prototypes + statement/timeout/output quotas | **Yes** (application-level script sandbox; **shares host JVM heap**) |
 | `Workspace` default toolset | `ToolsMode.READ_ONLY` (`bash` disabled) | **Yes** (command execution not exposed) |
 | Remote MCP `ToolAnnotations` (`ji-mcp`) | Overridden to `AgentTool.Annotations.UNTRUSTED` (`readOnly=false, destructive=true`) unless explicitly trusted | **Yes** (prevents remote annotation spoofing) |

@@ -4,22 +4,51 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-12-17
+## [0.5.0] - 2026-12-21
 
 ### Added
+- **9-module pure star topology + zero-source `ji-agent` umbrella**: Split local filesystem tools (`ji-workspace`, package `ji.workspace`), crash-healing JSONL persistence (`ji-session-jsonl`, package `ji.session.jsonl`), and `agentskills.io` `SKILL.md` discovery (`ji-skills`, package `ji.skills`, backed by `org.snakeyaml:snakeyaml-engine` 3.0+) into mutually independent star modules around `ji-agent-core`. Kept `ji-agent` as a zero-source convenience umbrella aggregating `ji-agent-core` + `ji-workspace` + `ji-session-jsonl` + `ji-skills`. Upgraded ArchUnit to 14 rules verifying zero split packages, pure star isolation, and zero third-party API leakage (including `org.snakeyaml.*`).
 - **Trusted per-run `RunContext` entry & parent-to-child propagation**: `AgentStream.context(Key<T>, T)` and `AgentStream.inheritContext(RunContext)` seed per-request business attributes (such as `tenantId`, `userId`, or auth principals) without relying on `ThreadLocal`. `RunContext.Key.of(...)` keys propagate automatically across parallel virtual-thread tool batches, `Agent.asTool(...)`, and async `Subagents` (`spawn_agent` + continuation), while `RunContext.Key.local(...)` isolates per-run middleware state (`Interceptors`, `Skills`, `Subagents`, `CodeMode`, `Run`). `@Tool` methods now also accept `RunContext` directly as an injected parameter alongside `AgentTool.Context`.
 - **Native PDF/document blocks & zero-config MIME auto-detection (`Content`)**: Added `Content.Document(data, mimeType, filename)` and unified `Content.image(...)`, `Content.pdf(...)`, and `Content.document(...)` factories over `byte[] bytes` and `String source` (base64, `data:` URI, or `http/https/gs` URL). Automatically detects PNG/JPEG/GIF/WebP/`%PDF-` magic bytes, `data:` MIME headers, and common document/image extensions across OpenAI (Responses `input_file`/`input_image` & Chat Completions `file`/`image_url`), Anthropic (`document`/`image` base64 & URL), Gemini (`inlineData`/`fileData`), `JsonCodec`, `Compactor`, and `CodeMode`.
 - **Multi-turn & production JSONL regression replay (`ji-eval`)**: Added `SessionReplay` (`fromJsonl`, `fromPath`, `fromEntries`) with compaction-aware projection, turn/entry slicing (`sliceLastTurn`, `sliceAtTurn`, `sliceAtEntry`), and thread-safe zero-side-effect tool replay interceptors (`toolInterceptor()` strict fail-closed and `toolInterceptorWithFallback()`). Upgraded `Eval.Case` to carry optional prior `List<Message> history` and multimodal `Message.User input`, executed in isolated transient sessions by `Eval.SuiteBuilder.target(Agent)` so graders evaluate only the replayed turn.
+- **Explicit provider mode & canonical JSON APIs (`ji.ai`)**: Added `Models.openaiResponses(model)` / `Models.openaiChat(model)` explicit protocol factories and `JsonCodec.writeCanonical(Object)` for deterministic key-sorted serialization (while keeping `JsonCodec.write(Object)` insertion-ordered for performance).
+- **Kernel accounting, policy locking & annotation helpers (`ji.core`, `ji.session`)**: Extracted package-private `RunPolicy` & `RunAccounting` to lock outer run budgets, timeouts, execution mode, and `Executor` across `Handoff` transitions; added `AgentTool.withAnnotations(Annotations)` and `SessionEntry.projectMessages(List<SessionEntry>)`.
+- **Spring Boot 4 auto-configuration enhancements (`ji-spring-boot-starter`)**: Added independent `JiSessionJsonlAutoConfiguration`, `JiSkillsAutoConfiguration`, and `McpPluginBuilderCustomizer`; added `ji.agent.observation.enabled` toggle with `@Order(Ordered.HIGHEST_PRECEDENCE)` and `ObservationAutoConfiguration` ordering; virtual-thread executor in `AUTO`/`VIRTUAL` modes now automatically wraps Spring `TaskDecorator` beans.
 
 ### Changed
+- **LLM protocol split & exhaustive thinking/usage semantics (`ji.ai`)**: Split `OpenAiProtocols` into standalone `OpenAiChatProtocol` and `OpenAiResponsesProtocol` (sharing pure helper `ProtocolSupport`); mapped all 7 `ThinkingLevel` values exhaustively across OpenAI, Anthropic, and Gemini; unified Gemini `Usage.output()` to `candidatesTokenCount + thoughtsTokenCount` so `Usage.output()` consistently represents total billable output tokens across all providers; aligned `BoundedRegex` timeouts onto `JiException(Code.TIMEOUT)`; removed `Models.Builder.modelInfo(...)` (use dedicated setters) and restricted default official-host API key fallback to HTTPS endpoints.
+- **Session lifecycle, recovery & middleware simplification (`ji.core`, `ji.session`, `ji.middleware`)**:
+  - Replaced eager/mutating resume flows with pure lazy, zero-side-effect `AgentSession.resume()` / `resume(ResumeInput)` streams; added `Mutating` lifecycle state so `switchAgent`, `fork`, `close`, and `run` serialize atomically without race conditions.
+  - Exempted the internal `ji_structured_output` tool from `Approval` and `Interceptors.toolPolicy(...)` so structured outputs work cleanly alongside strict approval/policy guardrails.
+  - Tightened `Interceptors.cacheReadOnlyTools(...)` to cache only tools marked `readOnly && idempotent && !openWorld`.
+  - Simplified `Subagents` from 4 tools to 3 (`spawn_agent`, `await_agent` with `timeout_seconds=0` non-blocking status snapshot, `cancel_agent`) backed by `sealed TaskState`, non-idempotent `await_agent`, and bounded thread-joining `shutdownAll()`.
+  - Made `SessionManager.rename(...)` O(1) header-only for inactive sessions.
+- **Spring Boot 4 & optional module hardening**:
+  - Removed the redundant `@Scope("prototype") Agent.Builder` bean in `JiAutoConfiguration` (derive per-request variants via `agent.toBuilder()`).
+  - Hardened `AnnotatedToolRegistrar` (`Ordered.LOWEST_PRECEDENCE`, `ScopedProxyUtils` skipping, explicit `WARN` logging for skipped `@Lazy`/`@RequestScope` beans).
+  - Enforced `HttpClient.Redirect.NEVER` on modern MCP `HttpClientMcpTransport`, fail-fast `ensureOpen()` on closed `SdkMcpConnection`, PDF `BlobResourceContents -> Content.Document` mapping, and `Exposure.DEFERRED` fallback for hostile MCP tool names.
+  - Propagated terminal `JiException` (`ABORTED`, `BUDGET_EXCEEDED`, `INVALID_CONFIG`) out of `CodeMode` scripts, truncated oversized JS `returnValue`, and joined virtual threads in `finally`.
+  - Made `AcpServer.handleSessionLoad` atomic via `computeIfAbsent` and guarded unserializable `ToolResult.details()` in ACP notifications.
 - **`Eval.Case` ABI (pre-1.0 simplification)**: Canonical record components are now `(name, history, input, expected, metadata, graders)` where `input` is `Message.User` (use `inputText()` for plain text; `Case.of(name, String, ...)` factories remain concise).
 - **`McpConnection.ServerConfig`**: Removed legacy 5-argument pre-0.4 constructors on `Stdio` and `Http` (use `of(...)` fluent factories or the 6-argument canonical constructors with `Protocol`).
 - **MCP SDK 2.2 warning cleanup**: Migrated `SdkMcpConnection` to `McpSchema.Implementation.builder(...).build()` and `addHttpRequestCustomizer(...)`, eliminating all compiler deprecation warnings in `src/main`.
 
 ### Fixed
-- `SessionCheckpoint.View.tailKind(...)` now skips synthetic `Compaction.summaryMessage(...)` blocks so in-memory sessions or `SessionReplay` slices containing only a compaction summary are classified as `IDLE` instead of `INTERRUPTED`.
+- OpenAI Chat Completions and Responses APIs now preserve `refusal` payloads and map `content_filter` / `incomplete` stop reasons accurately.
+- `SessionCheckpoint.View.tailKind(...)` skips synthetic `Compaction.summaryMessage(...)` blocks so in-memory sessions or `SessionReplay` slices containing only a compaction summary are classified as `IDLE` instead of `INTERRUPTED`.
+- Fixed Javadoc doclint errors in `ji-workspace` and ensured zero-source umbrella `ji-agent` attaches valid `-sources.jar` and `-javadoc.jar` artifacts under `-Pgithub-packages` / `-Prelease`.
 
 ### Migration Notes (0.5.0)
+- **Package moves (star topology)**:
+  - `io.github.bubbletea007.ji.agent.{Workspace, StandardTools, CommandRunner, SandboxPolicy}` → `io.github.bubbletea007.ji.workspace.*` (module `ji-workspace`, or `ji-agent` umbrella).
+  - `io.github.bubbletea007.ji.agent.JsonlSessionStore` → `io.github.bubbletea007.ji.session.jsonl.JsonlSessionStore` (module `ji-session-jsonl`, or `ji-agent` umbrella).
+  - `io.github.bubbletea007.ji.middleware.{Skill, Skills}` & `io.github.bubbletea007.ji.agent.SkillSources` → `io.github.bubbletea007.ji.skills.*` (module `ji-skills`, or `ji-agent` umbrella).
+- **Removed APIs / replacements**:
+  - `@Scope("prototype") Agent.Builder` Spring bean removed → inject singleton `Agent` and call `agent.toBuilder()`.
+  - `Subagents.POLL_TOOL_NAME` (`poll_agents`) removed → call `await_agent` with `timeout_seconds = 0`.
+  - `BoundedRegex.RegexTimeoutException` removed → catch `JiException` with `Code.TIMEOUT`.
+  - `Models.Builder.modelInfo(...)` removed → configure `contextWindow(...)`, `defaultMaxTokens(...)`, `reasoning(...)` directly.
+  - `JsonCodec.write(...)` no longer globally sorts keys → call `JsonCodec.writeCanonical(...)` where deterministic key ordering is required.
 - **`Content.Document`**: New permitted subtype of `Content`; exhaustive switches on `Content` must handle `Content.Document` or keep a `default` branch.
 - **`Eval.Case`**: Callers accessing `evalCase.input()` now receive `Message.User` (call `evalCase.inputText()` for `String` or pass `List.of(evalCase.input())` to `AgentRunner.run(...)`).
 - **`RunContext.Key`**: Custom middleware storing per-run internal state should switch from `RunContext.Key.of(...)` to `RunContext.Key.local(...)` so internal state does not leak into nested child runs.

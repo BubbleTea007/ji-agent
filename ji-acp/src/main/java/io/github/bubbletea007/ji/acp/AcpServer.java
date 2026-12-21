@@ -348,24 +348,23 @@ public final class AcpServer {
             List<String> additionalDirs = AcpCodec.decodeStringList(params.get("additionalDirectories"));
             List<AcpClient.McpServerSpec> mcpServers = AcpCodec.decodeMcpServers(params.get("mcpServers"));
 
-            AgentSession session;
-            ManagedSession existing = sessions.get(sessionId);
-            if (existing != null) {
-                session = existing.session();
-            } else if (server.sessionManager != null) {
-                session = server.sessionManager
-                        .openExisting(sessionId)
-                        .orElseThrow(() -> new AcpRpc.RpcException(
-                                AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId));
-                registerSession(session);
-            } else {
-                session = server.sessionFactory.open(
-                        new AcpSessionFactory.Context(sessionId, cwd, additionalDirs, mcpServers, client));
-                if (session == null) {
-                    throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
+            ManagedSession managed = sessions.computeIfAbsent(sessionId, id -> {
+                AgentSession opened;
+                if (server.sessionManager != null) {
+                    opened = server.sessionManager
+                            .openExisting(id)
+                            .orElseThrow(() ->
+                                    new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + id));
+                } else {
+                    opened = server.sessionFactory.open(
+                            new AcpSessionFactory.Context(id, cwd, additionalDirs, mcpServers, client));
+                    if (opened == null) {
+                        throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + id);
+                    }
                 }
-                registerSession(session);
-            }
+                return wrapManaged(opened);
+            });
+            AgentSession session = managed.session();
 
             // Per ACP v1 spec, replay persisted history via session/update BEFORE returning LoadSessionResponse.
             AcpCodec.replayHistory(session.messages(), session.agent(), update -> sendUpdate(sessionId, update));
@@ -537,6 +536,11 @@ public final class AcpServer {
         }
 
         private void registerSession(AgentSession session) {
+            ManagedSession prev = sessions.put(session.id(), wrapManaged(session));
+            if (prev != null) prev.stateSub().close();
+        }
+
+        private ManagedSession wrapManaged(AgentSession session) {
             String id = session.id();
             AgentSession.Subscription stateSub = session.onStateChange((prev, curr) -> {
                 if (!Objects.equals(prev.model(), curr.model()) || prev.thinkingLevel() != curr.thinkingLevel()) {
@@ -545,14 +549,8 @@ public final class AcpServer {
                     if (!opts.isEmpty()) sendUpdate(id, AcpCodec.configOptionUpdate(opts));
                 }
             });
-            ManagedSession prev = sessions.put(
-                    id,
-                    new ManagedSession(
-                            session,
-                            stateSub,
-                            new AtomicBoolean(),
-                            new java.util.concurrent.atomic.AtomicReference<>()));
-            if (prev != null) prev.stateSub().close();
+            return new ManagedSession(
+                    session, stateSub, new AtomicBoolean(), new java.util.concurrent.atomic.AtomicReference<>());
         }
 
         private void closeManaged(String sessionId, ManagedSession managed) {

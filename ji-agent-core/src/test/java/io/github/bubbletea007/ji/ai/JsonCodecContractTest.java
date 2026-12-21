@@ -11,7 +11,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class JsonCodecContractTest {
 
     @Test
-    void writeProducesDeterministicSortedKeysForNestedJsonTrees() {
+    void writePreservesInsertionOrderAndWriteCanonicalSortsNestedJsonTrees() {
         Map<String, Object> nested = new LinkedHashMap<>();
         nested.put("z", 2);
         nested.put("y", List.of(1, 2));
@@ -19,8 +19,9 @@ class JsonCodecContractTest {
         root.put("b", 3);
         root.put("a", nested);
 
-        assertThat(JsonCodec.write(root)).isEqualTo("{\"a\":{\"y\":[1,2],\"z\":2},\"b\":3}");
-        assertThat(JsonCodec.write(root)).isEqualTo(JsonCodec.write(root));
+        assertThat(JsonCodec.write(root)).isEqualTo("{\"b\":3,\"a\":{\"z\":2,\"y\":[1,2]}}");
+        assertThat(JsonCodec.writeCanonical(root)).isEqualTo("{\"a\":{\"y\":[1,2],\"z\":2},\"b\":3}");
+        assertThat(JsonCodec.writeCanonical(root)).isEqualTo(JsonCodec.writeCanonical(root));
     }
 
     @Test

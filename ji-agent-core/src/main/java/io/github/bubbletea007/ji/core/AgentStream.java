@@ -34,6 +34,7 @@ public final class AgentStream {
     private final List<AgentInterceptor> extraInterceptors = new ArrayList<>();
     private final Map<RunContext.Key<?>, Object> initialContext = new LinkedHashMap<>();
     private ChatOptions optionOverrides;
+    private RunPolicy policyOverride;
     private CancellationToken cancellation;
     private String parentToolCallId;
     private UsageSink usageSink;
@@ -94,6 +95,12 @@ public final class AgentStream {
 
     public AgentStream options(ChatOptions opts) {
         optionOverrides = opts == null ? null : (optionOverrides == null ? opts : optionOverrides.merge(opts));
+        return this;
+    }
+
+    /** Overrides the agent's {@link RunPolicy} for this single run (locked across handoffs). */
+    public AgentStream policy(RunPolicy policy) {
+        policyOverride = policy;
         return this;
     }
 
@@ -211,6 +218,7 @@ public final class AgentStream {
     Run.Config buildConfig() {
         return new Run.Config(
                 optionOverrides,
+                policyOverride,
                 List.copyOf(extraTools),
                 List.copyOf(extraInterceptors),
                 List.copyOf(eventListeners),

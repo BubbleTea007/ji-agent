@@ -97,7 +97,7 @@ class MultimodalContentTest {
                 List.of());
         ChatModel.Request req = new ChatModel.Request(info, prompt, ChatOptions.defaults());
 
-        Map<String, Object> chatBody = OpenAiProtocols.chatCompletions(info).buildBody(req);
+        Map<String, Object> chatBody = new OpenAiChatProtocol(info).buildBody(req);
         List<Map<String, Object>> chatMsgs = (List<Map<String, Object>>) chatBody.get("messages");
         List<Map<String, Object>> chatParts =
                 (List<Map<String, Object>>) chatMsgs.getFirst().get("content");
@@ -114,7 +114,7 @@ class MultimodalContentTest {
                 .extracting("file")
                 .isEqualTo(Map.of("file_url", "https://cdn.example.com/spec.pdf"));
 
-        Map<String, Object> respBody = OpenAiProtocols.responses(info).buildBody(req);
+        Map<String, Object> respBody = new OpenAiResponsesProtocol(info).buildBody(req);
         List<Map<String, Object>> input = (List<Map<String, Object>>) respBody.get("input");
         List<Map<String, Object>> respParts =
                 (List<Map<String, Object>>) input.getFirst().get("content");

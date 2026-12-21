@@ -10,6 +10,7 @@ import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
@@ -182,7 +183,10 @@ class SuspendResumeMatrixTest {
         assertThat(pending.turn()).isEqualTo(1);
         assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(20));
 
-        session.resume();
+        CancellationToken aborted = new CancellationToken();
+        aborted.cancel();
+        assertThatThrownBy(() -> session.resume().cancellation(aborted).complete())
+                .isInstanceOf(JiException.class);
 
         SessionCheckpoint recovered = latestCheckpoint();
         assertThat(recovered.phase()).isEqualTo(SessionCheckpoint.Phase.CLAIMED);
@@ -388,7 +392,10 @@ class SuspendResumeMatrixTest {
         compaction(2);
         usageRecord("tool:read", 3);
 
-        session.resume();
+        CancellationToken aborted = new CancellationToken();
+        aborted.cancel();
+        assertThatThrownBy(() -> session.resume().cancellation(aborted).complete())
+                .isInstanceOf(JiException.class);
         SessionCheckpoint first = latestCheckpoint();
         assertThat(first.turn()).isEqualTo(2);
         assertThat(first.runUsageByKey())
@@ -396,7 +403,8 @@ class SuspendResumeMatrixTest {
                 .containsEntry(new UsageKey("compaction", "test", "m"), usage(2))
                 .containsEntry(new UsageKey("tool:read", "test", "m"), usage(3));
 
-        session.resume();
+        assertThatThrownBy(() -> session.resume().cancellation(aborted).complete())
+                .isInstanceOf(JiException.class);
         SessionCheckpoint second = latestCheckpoint();
         assertThat(second.turn()).isEqualTo(2);
         assertThat(second.runUsageByKey()).isEqualTo(first.runUsageByKey());

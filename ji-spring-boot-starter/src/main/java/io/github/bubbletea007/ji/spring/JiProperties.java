@@ -18,7 +18,6 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
 import io.github.bubbletea007.ji.core.Handoff;
 import io.github.bubbletea007.ji.middleware.Compactor;
-import io.github.bubbletea007.ji.middleware.Skills;
 
 /**
  * Immutable Java 21 record configuration properties for ji-agent.
@@ -26,9 +25,9 @@ import io.github.bubbletea007.ji.middleware.Skills;
  * @param models Named ChatModel definitions bound under ji.models.&lt;name&gt;.*.
  * @param agent Global Agent runtime defaults and guardrails.
  * @param session Persistent session directory, working-directory, capacity, and compaction settings.
- * @param workspace Optional Workspace plugin configuration (active when ji-agent is on the classpath).
+ * @param workspace Optional Workspace plugin configuration (active when ji-workspace is on the classpath).
  * @param mcp Optional declarative MCP client servers (active when ji-mcp is on the classpath).
- * @param skills Optional Agent Skills discovery and progressive disclosure settings.
+ * @param skills Optional Agent Skills discovery and progressive disclosure settings (active when ji-skills is on the classpath).
  */
 @ConfigurationProperties(prefix = "ji")
 public record JiProperties(
@@ -62,6 +61,17 @@ public record JiProperties(
         STATELESS
     }
 
+    public enum SkillsDisclosureMode {
+        TOOLS,
+        PROMPT_ONLY
+    }
+
+    public enum SkillsCollisionPolicy {
+        FIRST_WINS,
+        LAST_WINS,
+        FAIL_FAST
+    }
+
     /** Source of the executor used by Agent for async runs and parallel tool batches. */
     public enum ExecutorMode {
         /** Use Boot's applicationTaskExecutor only when virtual threads are active; otherwise core virtual threads. */
@@ -87,7 +97,8 @@ public record JiProperties(
                         0,
                         null,
                         null,
-                        true)
+                        true,
+                        null)
                 : agent;
         session = session == null ? new SessionProps(null, null, false, 0, null) : session;
         workspace = workspace == null
@@ -98,8 +109,8 @@ public record JiProperties(
                 ? new SkillsProps(
                         true,
                         List.of(),
-                        Skills.DisclosureMode.TOOLS,
-                        Skills.CollisionPolicy.FIRST_WINS,
+                        SkillsDisclosureMode.TOOLS,
+                        SkillsCollisionPolicy.FIRST_WINS,
                         false,
                         false,
                         null,
@@ -317,16 +328,16 @@ public record JiProperties(
     public record SkillsProps(
             @DefaultValue("true") boolean enabled,
             List<String> locations,
-            @DefaultValue("TOOLS") Skills.DisclosureMode disclosure,
-            @DefaultValue("FIRST_WINS") Skills.CollisionPolicy collisionPolicy,
+            @DefaultValue("TOOLS") SkillsDisclosureMode disclosure,
+            @DefaultValue("FIRST_WINS") SkillsCollisionPolicy collisionPolicy,
             @DefaultValue("false") boolean slashCommands,
             @DefaultValue("false") boolean strict,
             DataSize maxResourceBytes,
             @DefaultValue("0") int searchThreshold) {
         public SkillsProps {
             locations = locations == null ? List.of() : List.copyOf(locations);
-            disclosure = disclosure == null ? Skills.DisclosureMode.TOOLS : disclosure;
-            collisionPolicy = collisionPolicy == null ? Skills.CollisionPolicy.FIRST_WINS : collisionPolicy;
+            disclosure = disclosure == null ? SkillsDisclosureMode.TOOLS : disclosure;
+            collisionPolicy = collisionPolicy == null ? SkillsCollisionPolicy.FIRST_WINS : collisionPolicy;
             if (maxResourceBytes != null && maxResourceBytes.toBytes() < 1024) {
                 throw new JiConfigurationException(
                         "ji.skills.max-resource-bytes must be >= 1KB (was " + maxResourceBytes + ").",
@@ -364,6 +375,13 @@ public record JiProperties(
     }
 
     /**
+     * Micrometer Observation instrumentation settings ({@code ji.agent.observation.*}).
+     *
+     * @param enabled Enables auto-configuration of the Micrometer Observation interceptor (default true).
+     */
+    public record ObservationProps(@DefaultValue("true") boolean enabled) {}
+
+    /**
      * Agent blueprint defaults.
      *
      * @param model Target ChatModel bean name or canonical provider/modelId key.
@@ -378,6 +396,7 @@ public record JiProperties(
      * @param maxTokens Optional per-turn max output tokens.
      * @param temperature Optional sampling temperature.
      * @param scanToolBeans Auto-discovers singleton Spring beans declaring Tool methods.
+     * @param observation Micrometer Observation instrumentation settings.
      */
     public record AgentProps(
             String model,
@@ -391,11 +410,13 @@ public record JiProperties(
             @DefaultValue("0") long maxTotalTokens,
             Integer maxTokens,
             Double temperature,
-            @DefaultValue("true") boolean scanToolBeans) {
+            @DefaultValue("true") boolean scanToolBeans,
+            @DefaultValue ObservationProps observation) {
         public AgentProps {
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             toolExecutionMode = toolExecutionMode == null ? ToolExecutionMode.PARALLEL : toolExecutionMode;
             executorMode = executorMode == null ? ExecutorMode.AUTO : executorMode;
+            observation = observation == null ? new ObservationProps(true) : observation;
             if (maxTurns < 0) {
                 throw new JiConfigurationException(
                         "ji.agent.max-turns must be >= 0 (was " + maxTurns + ").",

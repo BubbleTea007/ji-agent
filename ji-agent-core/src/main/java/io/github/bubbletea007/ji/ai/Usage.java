@@ -2,7 +2,13 @@ package io.github.bubbletea007.ji.ai;
 
 import java.util.List;
 
-/** Token usage for one or more model turns. */
+/**
+ * Token usage for one or more model turns.
+ *
+ * <p>Cross-provider invariant: {@code input} counts non-cached prompt tokens (excluding
+ * {@code cacheRead} and {@code cacheWrite}), while {@code output} counts total generated output
+ * tokens (including {@code reasoning} tokens).
+ */
 public record Usage(long input, long output, long cacheRead, long cacheWrite, long reasoning, long totalTokens) {
 
     public static final Usage ZERO = new Usage(0, 0, 0, 0, 0, 0);

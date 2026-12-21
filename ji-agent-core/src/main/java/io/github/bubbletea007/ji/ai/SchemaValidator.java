@@ -160,8 +160,12 @@ final class SchemaValidator {
                         if (!BoundedRegex.find(pat, str)) err.add(p + ": does not match pattern");
                     } catch (IllegalArgumentException ignored) {
                         err.add(p + ": invalid regex pattern");
-                    } catch (BoundedRegex.RegexTimeoutException ignored) {
-                        err.add(p + ": regex pattern evaluation timed out");
+                    } catch (JiException e) {
+                        if (e.code() == JiException.Code.TIMEOUT) {
+                            err.add(p + ": regex pattern evaluation timed out");
+                        } else {
+                            throw e;
+                        }
                     }
                 }
             }

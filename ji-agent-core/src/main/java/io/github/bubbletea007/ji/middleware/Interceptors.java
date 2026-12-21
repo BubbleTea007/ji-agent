@@ -230,7 +230,7 @@ public final class Interceptors {
         RunContext.Key<ConcurrentHashMap<String, AtomicInteger>> key = RunContext.Key.local("ji.loopGuard");
         return AgentInterceptor.guardTool(call -> {
             var counts = call.context().computeIfAbsent(key, ConcurrentHashMap::new);
-            String sig = call.toolCall().name() + "|" + JsonCodec.write(call.arguments());
+            String sig = call.toolCall().name() + "|" + JsonCodec.writeCanonical(call.arguments());
             int seen =
                     counts.computeIfAbsent(sig, ignored -> new AtomicInteger()).incrementAndGet();
             if (seen > maxRepeats) {
@@ -245,16 +245,17 @@ public final class Interceptors {
     }
 
     /**
-     * Caches successful plain ({@link ToolResult.Effect.None}) results of {@code readOnly} tools
-     * per session with bounded LRU eviction and TTL expiration, automatically invalidating that
-     * session's cache whenever any mutating (non-{@code readOnly}) tool runs.
+     * Caches successful plain ({@link ToolResult.Effect.None}) results of pure read-only tools
+     * ({@code readOnly && idempotent && !openWorld}) per session with bounded LRU eviction and TTL
+     * expiration, automatically invalidating that session's cache whenever any non-cacheable tool
+     * runs.
      */
     public static AgentInterceptor cacheReadOnlyTools(Duration ttl, int maxEntries) {
-        return cacheReadOnlyTools(
-                ttl,
-                maxEntries,
-                call -> call.tool() != null
-                        && call.tool().metadata().annotations().readOnly());
+        return cacheReadOnlyTools(ttl, maxEntries, call -> {
+            if (call.tool() == null) return false;
+            var a = call.tool().metadata().annotations();
+            return a.readOnly() && a.idempotent() && !a.openWorld();
+        });
     }
 
     /**
@@ -302,7 +303,7 @@ public final class Interceptors {
                 }
                 return next.proceed(call);
             }
-            CacheKey cacheKey = new CacheKey(scope, call.toolCall().name(), JsonCodec.write(call.arguments()));
+            CacheKey cacheKey = new CacheKey(scope, call.toolCall().name(), JsonCodec.writeCanonical(call.arguments()));
             long now = System.nanoTime();
             long genBefore;
             lock.lock();
@@ -341,6 +342,9 @@ public final class Interceptors {
                 : rejectionMessage;
         RunContext.Key<Set<String>> key = RunContext.Key.local("ji.toolPolicy");
         return AgentInterceptor.aroundTool((call, next) -> {
+            if ("ji_structured_output".equals(call.toolCall().name())) {
+                return next.proceed(call);
+            }
             Set<String> completed = call.context().computeIfAbsent(key, ConcurrentHashMap::newKeySet);
             if (!allow.test(call, Set.copyOf(completed))) {
                 return ToolResult.error(fallback);

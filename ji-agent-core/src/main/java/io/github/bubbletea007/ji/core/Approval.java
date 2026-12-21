@@ -96,6 +96,9 @@ public final class Approval implements AgentInterceptor {
 
     @Override
     public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
+        if (StructuredOutput.TOOL_NAME.equals(call.toolCall().name())) {
+            return next.proceed(call);
+        }
         if (call.resumedDecision().isPresent()) {
             return next.proceed(call);
         }

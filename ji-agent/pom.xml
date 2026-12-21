@@ -13,12 +13,29 @@
 
   <artifactId>ji-agent</artifactId>
   <name>ji-agent</name>
-  <description>Workspace tools, AGENTS.md/SKILL.md discovery, and JSONL session persistence built on ji-agent-core</description>
+  <description>All-in-one umbrella bundle aggregating ji-agent-core, ji-workspace, ji-session-jsonl, and ji-skills</description>
+
+  <properties>
+    <!-- Zero-source umbrella artifact: attach a valid placeholder javadoc JAR for Maven Central validation. -->
+    <maven.javadoc.skip>true</maven.javadoc.skip>
+  </properties>
 
   <dependencies>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-agent-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-workspace</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-session-jsonl</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.bubbletea007</groupId>
+      <artifactId>ji-skills</artifactId>
     </dependency>
 
     <dependency>
@@ -48,4 +65,53 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>github-packages</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-jar-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>attach-umbrella-javadoc</id>
+                <phase>package</phase>
+                <goals>
+                  <goal>jar</goal>
+                </goals>
+                <configuration>
+                  <classifier>javadoc</classifier>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-jar-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>attach-umbrella-javadoc</id>
+                <phase>package</phase>
+                <goals>
+                  <goal>jar</goal>
+                </goals>
+                <configuration>
+                  <classifier>javadoc</classifier>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

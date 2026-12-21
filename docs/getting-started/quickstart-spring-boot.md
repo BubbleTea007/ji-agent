@@ -69,7 +69,7 @@ ji:
 `ji-spring-boot-starter` automatically registers:
 * A `ChatModel` bean named `default-model` and a `ModelRegistry`
 * All singleton Spring beans containing `@Tool` methods (compatible with `@Transactional` / AOP CGLIB & JDK proxies)
-* A thread-safe singleton `Agent` bean **and** a `@Scope("prototype") Agent.Builder` bean (plus `SessionManager` if a `SessionStore` bean or `ji.session.dir` is configured)
+* A thread-safe immutable singleton `Agent` bean — derive per-request variants via `agent.toBuilder()` (plus `SessionManager` if a `SessionStore` bean or `ji.session.dir` is configured)
 
 ---
 

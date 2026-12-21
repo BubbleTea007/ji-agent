@@ -440,6 +440,49 @@ class CodeModeTest {
         }
     }
 
+    @Test
+    void propagatesTerminalGuardrailErrorAndTruncatesOversizedReturnValue() {
+        AgentTool<Void> guardTool = AgentTool.of("guard_tool", "Throws guardrail", () -> {
+            throw new JiException(JiException.Code.GUARDRAIL, "policy blocked");
+        });
+        AgentTool<Void> okTool = AgentTool.of("ok_tool", "Returns ok", () -> ToolResult.text("ok"));
+
+        try (CodeMode codeMode = CodeMode.builder()
+                .tools(guardTool, okTool)
+                .sandbox(b -> b.maxOutputChars(256))
+                .build()) {
+            // 1. Oversized returnValue is bounded by maxOutputChars
+            List<ChatModel.Request> captured1 = new ArrayList<>();
+            ChatModel m1 = scriptedModel(
+                    captured1,
+                    assistantMsg(
+                            StopReason.TOOL_USE,
+                            Content.toolCall("c1", CodeMode.TOOL_NAME, Map.of("code", "return 'x'.repeat(2000);"))),
+                    assistantMsg(StopReason.STOP, Content.text("done")));
+            AgentResponse r1 = Agent.builder(m1).plugin(codeMode).build().run("big return");
+            Message.ToolResult tr1 = r1.newMessages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(tr1.isError()).isFalse();
+            assertThat(tr1.text().length()).isLessThanOrEqualTo(320);
+            assertThat(tr1.text()).contains("[truncated");
+
+            // 2. Terminal GUARDRAIL JiException from nested tool propagates out of CodeMode instead of JS catch
+            List<ChatModel.Request> captured2 = new ArrayList<>();
+            ChatModel m2 = scriptedModel(
+                    captured2,
+                    assistantMsg(
+                            StopReason.TOOL_USE,
+                            Content.toolCall("c2", CodeMode.TOOL_NAME, Map.of("code", "await tools.guard_tool();"))));
+            assertThatThrownBy(() -> Agent.builder(m2).plugin(codeMode).build().run("blocked"))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.GUARDRAIL))
+                    .hasMessageContaining("policy blocked");
+        }
+    }
+
     private static Message.Assistant assistantMsg(StopReason reason, Content... blocks) {
         return new Message.Assistant(List.of(blocks), "stub", "stub-model", Usage.ZERO, reason, null);
     }

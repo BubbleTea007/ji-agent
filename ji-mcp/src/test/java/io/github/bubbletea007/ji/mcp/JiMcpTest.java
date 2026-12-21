@@ -880,6 +880,26 @@ class JiMcpTest {
                                 JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TOOL))
                         .hasMessageContaining("cyclic pagination cursor");
             }
+
+            // Closed SdkMcpConnection fails fast on subsequent listTools/callTool calls.
+            McpConnection closedConn = McpConnection.connect(
+                    McpConnection.ServerConfig.Http.of("closed", base + "/ok").stateless());
+            closedConn.close();
+            assertThatThrownBy(closedConn::listTools)
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TOOL))
+                    .hasMessageContaining("closed");
+            assertThatThrownBy(() -> closedConn.callTool("inspect", Map.of(), CancellationToken.none()))
+                    .isInstanceOfSatisfying(
+                            JiException.class, e -> assertThat(e.code()).isEqualTo(JiException.Code.TOOL))
+                    .hasMessageContaining("closed");
+
+            // Hostile MCP exposed tool names (containing spaces or colons) auto-defer cleanly.
+            McpPlugin hostileNamePlugin = McpPlugin.of(false, fakeSingleTool("srv", "bad tool:name"));
+            assertThat(hostileNamePlugin.discoverTools())
+                    .singleElement()
+                    .extracting(t -> t.metadata().exposure())
+                    .isEqualTo(AgentTool.Exposure.DEFERRED);
         } finally {
             server.stop(0);
         }

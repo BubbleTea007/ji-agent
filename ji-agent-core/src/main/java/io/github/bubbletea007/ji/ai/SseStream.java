@@ -43,7 +43,7 @@ final class SseStream {
                 if (node.hasNonNull("error")) {
                     JsonNode errNode = node.path("error");
                     String err = errNode.path("message").asString(raw);
-                    boolean retryable = HttpChatModel.isRetryableStreamError(
+                    boolean retryable = ProtocolSupport.isRetryableStreamError(
                             errNode.path("type").asString(""),
                             errNode.path("code").asString(""),
                             err);

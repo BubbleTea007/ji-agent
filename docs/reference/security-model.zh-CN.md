@@ -10,9 +10,9 @@
 
 | 组件 | 默认行为 | 是否构成安全边界 |
 |---|---|---|
-| `read` / `ls` / `find` / `grep`（`ji-agent`） | 路径受限（`confine=true`，拒绝 `..` 穿越与链式/悬空符号链接逃逸） | **是**（仅限文件工具访问） |
-| `write` / `edit`（`ji-agent`） | 路径受限（同上） | **是**（仅限文件工具访问） |
-| `Skills`（`read_skill_resource`） | 严格限定在单个技能真实根目录内，拒绝符号链接逃逸与二进制文件 | **是**（仅限技能目录只读） |
+| `read` / `ls` / `find` / `grep`（`ji-workspace`） | 路径受限（`confine=true`，拒绝 `..` 穿越与链式/悬空符号链接逃逸） | **是**（仅限文件工具访问） |
+| `write` / `edit`（`ji-workspace`） | 路径受限（同上） | **是**（仅限文件工具访问） |
+| `Skills`（`read_skill_resource`，`ji-skills`） | 严格限定在单个技能真实根目录内，拒绝符号链接逃逸与二进制文件 | **是**（仅限技能目录只读） |
 | `ji-codemode`（`CodeSandbox`） | GraalJS `HostAccess.NONE` / `IOAccess.NONE` / 禁网络/线程/进程 + 原型锁定 + 语句/超时/输出配额 | **是**（应用层脚本沙箱，**共享宿主 JVM 堆内存**） |
 | `Workspace` 默认工具集 | `ToolsMode.READ_ONLY`，默认不暴露 `bash` | **是**（默认不开放命令执行） |
 | 外部 MCP 工具注解（`ji-mcp`） | 默认强制覆盖为 `AgentTool.Annotations.UNTRUSTED`（`readOnly=false, destructive=true`） | **是**（防止远端伪造只读注解绕过审批） |

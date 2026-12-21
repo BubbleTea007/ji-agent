@@ -11,8 +11,8 @@ import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 
-import io.github.bubbletea007.ji.agent.SkillSources;
-import io.github.bubbletea007.ji.middleware.Skills;
+import io.github.bubbletea007.ji.skills.SkillSources;
+import io.github.bubbletea007.ji.skills.Skills;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertTrue;

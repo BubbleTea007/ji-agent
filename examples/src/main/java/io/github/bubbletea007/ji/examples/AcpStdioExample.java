@@ -4,12 +4,12 @@ import java.io.IOException;
 import java.nio.file.Path;
 
 import io.github.bubbletea007.ji.acp.AcpServer;
-import io.github.bubbletea007.ji.agent.Workspace;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.Models;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.Approval;
+import io.github.bubbletea007.ji.workspace.Workspace;
 
 /**
  * Runnable ACP v1 stdio server exposing a per-workspace {@code ji-agent} to ACP-compatible IDEs

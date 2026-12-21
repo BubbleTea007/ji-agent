@@ -7,6 +7,7 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
@@ -47,14 +48,21 @@ class SessionCheckpointFallbackTest {
         assertThat(pending.turn()).isEqualTo(3);
         assertThat(pending.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
 
-        session.resume();
+        // Lazy resume() performs pure validation without mutating history until complete() runs
+        AgentStream lazy = session.resume();
+        assertThat(history.appended).isNull();
+
+        CancellationToken aborted = new CancellationToken();
+        aborted.cancel();
+        assertThatThrownBy(() -> lazy.cancellation(aborted).complete()).isInstanceOf(JiException.class);
 
         assertThat(history.appended).isNotNull();
         assertThat(history.appended.phase()).isEqualTo(SessionCheckpoint.Phase.CLAIMED);
         assertThat(history.appended.turn()).isEqualTo(3);
         assertThat(history.appended.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));
 
-        session.resume();
+        assertThatThrownBy(() -> session.resume().cancellation(aborted).complete())
+                .isInstanceOf(JiException.class);
 
         assertThat(history.appended.turn()).isEqualTo(3);
         assertThat(history.appended.runUsageByKey()).containsEntry(new UsageKey("model", "test", "m"), usage(11));

@@ -4,7 +4,7 @@
 
 `ji-agent` 默认提供两套开箱即用的存储实现：
 * **`SessionStore.inMemory()`**（`ji-agent-core`）：线程安全内存存储，适合单元测试与原型验证；
-* **`JsonlSessionStore`**（`ji-agent`）：带崩溃尾行自愈的本地 JSONL 文件存储，适合 CLI、IDE 插件与单机应用。
+* **`JsonlSessionStore`**（`ji-session-jsonl` 或 `ji-agent` 全家桶）：带崩溃尾行自愈的本地 JSONL 文件存储，适合 CLI、IDE 插件与单机应用。
 
 在**多实例无状态微服务（Kubernetes 多 Pod）**生产环境中，你应当把会话持久化到 **PostgreSQL / MySQL** 或 **Redis**。得益于 `SessionHeader` 与 `SessionEntry` 内置了零反射、向前兼容的 `.toJson()` 与 `.fromJson(...)` 方法，只需约 60 行标准 JDBC 代码即可写完一套支持跨 Pod 断点审批的数据库存储！
 

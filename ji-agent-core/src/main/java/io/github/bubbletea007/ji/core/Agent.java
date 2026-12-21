@@ -54,11 +54,7 @@ public final class Agent implements AgentRunner {
     private final List<AgentInterceptor> interceptors;
     private final AgentEvent.Listener events;
     private final ChatOptions options;
-    private final ToolExecutionMode toolExecutionMode;
-    private final int maxTurns;
-    private final int maxHandoffs;
-    private final Duration runTimeout;
-    private final long maxTotalTokens;
+    private final RunPolicy policy;
     private final Executor executor;
     private final Consumer<Throwable> errorHandler;
 
@@ -69,17 +65,11 @@ public final class Agent implements AgentRunner {
             List<AgentInterceptor> interceptors,
             AgentEvent.Listener events,
             ChatOptions options,
-            ToolExecutionMode toolExecutionMode,
-            int maxTurns,
-            int maxHandoffs,
-            Duration runTimeout,
-            long maxTotalTokens,
+            RunPolicy policy,
             Executor executor,
             Consumer<Throwable> errorHandler) {
         this.model = Objects.requireNonNull(model, "model");
-        if (maxTurns < 0) throw new IllegalArgumentException("maxTurns >= 0");
-        if (maxHandoffs < 0) throw new IllegalArgumentException("maxHandoffs >= 0");
-        if (maxTotalTokens < 0) throw new IllegalArgumentException("maxTotalTokens >= 0");
+        this.policy = policy == null ? RunPolicy.DEFAULT : policy;
         this.systemPrompt = systemPrompt == null ? "" : systemPrompt;
         if (tools == null || tools.isEmpty()) {
             this.tools = List.of();
@@ -93,11 +83,6 @@ public final class Agent implements AgentRunner {
         this.errorHandler = errorHandler == null ? NOOP_ERROR_HANDLER : errorHandler;
         this.events = AgentEvent.Listener.safe(events, this.errorHandler);
         this.options = options == null ? ChatOptions.defaults() : options;
-        this.toolExecutionMode = toolExecutionMode == null ? ToolExecutionMode.PARALLEL : toolExecutionMode;
-        this.maxTurns = maxTurns;
-        this.maxHandoffs = maxHandoffs;
-        this.runTimeout = runTimeout;
-        this.maxTotalTokens = maxTotalTokens;
         this.executor = executor == null ? DEFAULT_EXECUTOR : executor;
     }
 
@@ -125,24 +110,29 @@ public final class Agent implements AgentRunner {
         return options;
     }
 
+    /** Returns the immutable run-level execution limits and scheduling policy for this agent. */
+    public RunPolicy policy() {
+        return policy;
+    }
+
     public ToolExecutionMode toolExecutionMode() {
-        return toolExecutionMode;
+        return policy.toolExecutionMode();
     }
 
     public int maxTurns() {
-        return maxTurns;
+        return policy.maxTurns();
     }
 
     public int maxHandoffs() {
-        return maxHandoffs;
+        return policy.maxHandoffs();
     }
 
     public Duration runTimeout() {
-        return runTimeout;
+        return policy.runTimeout();
     }
 
     public long maxTotalTokens() {
-        return maxTotalTokens;
+        return policy.maxTotalTokens();
     }
 
     /** Returns the executor used for async runs, parallel tool batches, and parallel input guards. */
@@ -247,11 +237,7 @@ public final class Agent implements AgentRunner {
                 .tools(tools)
                 .interceptors(interceptors)
                 .options(options)
-                .toolExecutionMode(toolExecutionMode)
-                .maxTurns(maxTurns)
-                .maxHandoffs(maxHandoffs)
-                .runTimeout(runTimeout)
-                .maxTotalTokens(maxTotalTokens)
+                .policy(policy)
                 .executor(executor);
         if (errorHandler != NOOP_ERROR_HANDLER) b.onError(errorHandler);
         if (events != AgentEvent.Listener.NONE) b.onEvent(events);
@@ -260,7 +246,7 @@ public final class Agent implements AgentRunner {
 
     @Override
     public String toString() {
-        return "Agent[model=" + model.info().id() + ", tools=" + tools.size() + ", maxTurns=" + maxTurns + "]";
+        return "Agent[model=" + model.info().id() + ", tools=" + tools.size() + ", maxTurns=" + policy.maxTurns() + "]";
     }
 
     public static final class Builder {
@@ -270,11 +256,7 @@ public final class Agent implements AgentRunner {
         private final List<AgentInterceptor> interceptors = new ArrayList<>();
         private final List<Consumer<AgentEvent>> eventListeners = new ArrayList<>();
         private ChatOptions options = ChatOptions.defaults();
-        private ToolExecutionMode toolExecutionMode = ToolExecutionMode.PARALLEL;
-        private int maxTurns = DEFAULT_MAX_TURNS;
-        private int maxHandoffs = Handoff.DEFAULT_MAX_HANDOFFS;
-        private Duration runTimeout;
-        private long maxTotalTokens;
+        private RunPolicy policy = RunPolicy.DEFAULT;
         private Executor executor;
         private Consumer<Throwable> errorHandler;
 
@@ -368,31 +350,33 @@ public final class Agent implements AgentRunner {
             return this;
         }
 
+        public Builder policy(RunPolicy value) {
+            policy = value == null ? RunPolicy.DEFAULT : value;
+            return this;
+        }
+
         public Builder toolExecutionMode(ToolExecutionMode m) {
-            toolExecutionMode = Objects.requireNonNull(m, "mode");
+            policy = policy.withToolExecutionMode(m);
             return this;
         }
 
         public Builder maxTurns(int v) {
-            if (v < 0) throw new IllegalArgumentException("maxTurns >= 0");
-            maxTurns = v;
+            policy = policy.withMaxTurns(v);
             return this;
         }
 
         public Builder maxHandoffs(int v) {
-            if (v < 0) throw new IllegalArgumentException("maxHandoffs >= 0");
-            maxHandoffs = v;
+            policy = policy.withMaxHandoffs(v);
             return this;
         }
 
         public Builder runTimeout(Duration v) {
-            runTimeout = v;
+            policy = policy.withRunTimeout(v);
             return this;
         }
 
         public Builder maxTotalTokens(long v) {
-            if (v < 0) throw new IllegalArgumentException("maxTotalTokens >= 0");
-            maxTotalTokens = v;
+            policy = policy.withMaxTotalTokens(v);
             return this;
         }
 
@@ -439,11 +423,7 @@ public final class Agent implements AgentRunner {
                     interceptors,
                     composed,
                     options,
-                    toolExecutionMode,
-                    maxTurns,
-                    maxHandoffs,
-                    runTimeout,
-                    maxTotalTokens,
+                    policy,
                     executor,
                     errHandler);
         }

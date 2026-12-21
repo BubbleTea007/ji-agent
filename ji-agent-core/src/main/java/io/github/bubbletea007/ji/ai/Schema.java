@@ -70,6 +70,11 @@ public final class Schema {
         return JsonCodec.immutableMap(input);
     }
 
+    /** Returns a copy of this schema with a {@code description} annotation. */
+    public Schema description(String desc) {
+        return withKeyword("description", blankNull(desc));
+    }
+
     /** Returns a copy of this schema with a regex {@code pattern} constraint. */
     public Schema pattern(String regex) {
         Objects.requireNonNull(regex, "regex");

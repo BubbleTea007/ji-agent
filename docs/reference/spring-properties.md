@@ -44,8 +44,10 @@ ji:
     max-tokens: 4096
     temperature: 0.2
     scan-tool-beans: true                  # Auto-scan singleton @Tool beans (default true)
+    observation:
+      enabled: true                        # Auto-register Micrometer Observation interceptor (default true)
   session:
-    dir: ./sessions                        # Requires ji-agent; omit when providing a custom @Bean SessionStore
+    dir: ./sessions                        # Requires ji-session-jsonl (or ji-agent); omit when providing a custom @Bean SessionStore
     cwd: ./workspace                       # Defaults to ji.workspace.path
     fsync: false                           # fsync every JSONL append (default false)
     max-active-sessions: 500               # Max in-memory sessions before idle eviction (default 0 = unlimited)
@@ -56,7 +58,7 @@ ji:
       keep-recent-tokens: 20000
       # context-window: 128000
   skills:
-    enabled: true                          # Default true
+    enabled: true                          # Requires ji-skills (or ji-agent) when locations or workspace skills exist (default true)
     locations:                             # Supports classpath*:, classpath:, file:, and nested Fat-JARs
       - classpath*:skills/
     disclosure: tools                      # tools (default) | prompt-only
@@ -66,7 +68,7 @@ ji:
     max-resource-bytes: 256KB              # Minimum 1KB (default 256KB)
     search-threshold: 0                    # >0 switches L1 catalog to BM25 search_skills
   workspace:
-    path: ./workspace                      # Requires ji-agent on classpath (fails fast if missing)
+    path: ./workspace                      # Requires ji-workspace (or ji-agent) on classpath (fails fast if missing)
     tools: read-only                       # none (default) | read-only | all
     confine: true                          # Default true
     load-resources: true                   # Loads AGENTS.md / CLAUDE.md and .agents/skills (default true)
@@ -95,13 +97,13 @@ ji:
 | Auto-Configured Bean | Condition / Override Behavior |
 |---|---|
 | `ChatModel` (one per `ji.models.<name>`) & `ModelRegistry` | Backs off if you declare your own `@Bean ChatModel`; customized via `ModelsBuilderCustomizer` and `@Order`ed `HttpInterceptor` beans |
-| `@Scope("prototype") Agent.Builder` & singleton `Agent` | Collects all `AgentTool<?>`, `@Tool` beans, `AgentInterceptor`, `AgentPlugin`, `AgentEvent.Listener`, and `AgentBuilderCustomizer` beans |
+| Singleton `Agent` | Immutable & thread-safe; collects all `AgentTool<?>`, `@Tool` beans, `AgentInterceptor`, `AgentPlugin`, `AgentEvent.Listener`, and `AgentBuilderCustomizer` beans (use `agent.toBuilder()` for per-request overrides) |
 | `SessionManager` | Registered when a unique `Agent` and `SessionStore` exist (`JsonlSessionStore` from `ji.session.dir` or your custom `@Bean SessionStore`); customized via `SessionManagerBuilderCustomizer` |
-| `Workspace` & `JsonlSessionStore` | Active when `ji.workspace.path` / `ji.session.dir` is set (`ji-agent` required; consumes custom `CommandRunner` & `SandboxPolicy` beans) |
-| `McpPlugin` | Active when `ji.mcp.servers.*` is non-empty (`ji-mcp` required) |
-| Micrometer `AgentInterceptor` | Active when `io.micrometer.observation.ObservationRegistry` is on the classpath |
+| `Workspace` / `JsonlSessionStore` / `Skills` | Independent optional auto-configurations (`ji-workspace`, `ji-session-jsonl`, `ji-skills`, or bundled via `ji-agent`); `Workspace` consumes custom `CommandRunner` & `SandboxPolicy` beans |
+| `McpPlugin` | Active when `ji.mcp.servers.*` is non-empty (`ji-mcp` required); customized via `McpPluginBuilderCustomizer` |
+| Micrometer `AgentInterceptor` | Active at `@Order(Ordered.HIGHEST_PRECEDENCE)` when `ObservationRegistry` is present and `ji.agent.observation.enabled=true` |
 
-> **Fail-Fast Diagnostics**: If you configure `ji.workspace.path`, `ji.session.dir`, or `ji.mcp.servers.*` without adding `ji-agent` or `ji-mcp` to `pom.xml`, startup fails immediately via `JiFailureAnalyzer` with the exact Maven `<dependency>` snippet to paste.
+> **Fail-Fast Diagnostics**: If you configure `ji.workspace.path`, `ji.session.dir`, `ji.skills.locations`, or `ji.mcp.servers.*` without adding the corresponding optional module (`ji-workspace`, `ji-session-jsonl`, `ji-skills`, `ji-mcp`, or the `ji-agent` umbrella) to `pom.xml`, startup fails immediately via `JiFailureAnalyzer` with the exact Maven `<dependency>` snippet to paste.
 
 ---
 

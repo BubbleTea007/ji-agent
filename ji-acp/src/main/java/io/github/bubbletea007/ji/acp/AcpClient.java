@@ -255,7 +255,7 @@ public final class AcpClient {
         if (!args.isEmpty()
                 && (request.annotations().destructive() || request.annotations().openWorld())) {
             return new PermissionScope(
-                    toolName + "|args:" + JsonCodec.write(args),
+                    toolName + "|args:" + JsonCodec.writeCanonical(args),
                     "Always allow with these arguments",
                     "Always reject with these arguments");
         }

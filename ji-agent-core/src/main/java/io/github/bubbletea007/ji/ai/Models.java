@@ -61,6 +61,16 @@ public final class Models {
         return new Builder(Wire.OPENAI).model(model);
     }
 
+    /** Creates an OpenAI Responses API ({@code /responses}) model builder. */
+    public static Builder openaiResponses(String model) {
+        return new Builder(Wire.OPENAI).model(model).apiMode(ApiMode.RESPONSES);
+    }
+
+    /** Creates an OpenAI Chat Completions ({@code /chat/completions}) model builder. */
+    public static Builder openaiChat(String model) {
+        return new Builder(Wire.OPENAI).model(model).apiMode(ApiMode.CHAT_COMPLETIONS);
+    }
+
     /**
      * Creates an OpenAI-compatible Chat Completions model builder with an explicit logical
      * {@code provider} identifier (used as the {@link ModelRegistry} and session persistence
@@ -98,7 +108,6 @@ public final class Models {
         private String provider;
         private String model;
         private String baseUrl;
-        private String apiKey;
         private Supplier<String> apiKeySupplier;
         private final Map<String, String> headers = new LinkedHashMap<>();
         private final Map<String, Object> extraBody = new LinkedHashMap<>();
@@ -112,7 +121,6 @@ public final class Models {
         private boolean reasoning;
         private ApiMode apiMode;
         private final List<HttpInterceptor> interceptors = new ArrayList<>();
-        private ModelInfo modelInfo;
 
         private Builder(Wire wire) {
             this.wire = wire;
@@ -139,8 +147,7 @@ public final class Models {
         }
 
         public Builder apiKey(String value) {
-            apiKey = value;
-            return this;
+            return apiKeySupplier(value == null ? null : () -> value);
         }
 
         public Builder apiKeySupplier(Supplier<String> value) {
@@ -228,11 +235,6 @@ public final class Models {
             return this;
         }
 
-        public Builder modelInfo(ModelInfo value) {
-            modelInfo = value;
-            return this;
-        }
-
         public Builder contextWindow(int value) {
             contextWindow = value;
             return this;
@@ -244,7 +246,7 @@ public final class Models {
         }
 
         public ChatModel build() {
-            if (modelInfo == null && (model == null || model.isBlank())) {
+            if (model == null || model.isBlank()) {
                 throw new JiException(JiException.Code.INVALID_CONFIG, wire.defaultProvider + " model id is required");
             }
             if (apiMode != null && wire != Wire.OPENAI) {
@@ -266,10 +268,9 @@ public final class Models {
                 }
             }
             String p = (provider == null || provider.isBlank()) ? wire.defaultProvider : provider;
-            ModelInfo info = modelInfo != null ? modelInfo : new ModelInfo(p, model, contextWindow, reasoning);
+            ModelInfo info = new ModelInfo(p, model, contextWindow, reasoning);
             String url = (baseUrl == null || baseUrl.isBlank()) ? wire.defaultBaseUrl : baseUrl;
-            final String fixedKey = apiKey;
-            Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> fixedKey;
+            Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> null;
             ChatOptions effectiveDefaults = defaultOptions != null ? defaultOptions : ChatOptions.defaults();
             if (defaultMaxTokens != null && effectiveDefaults.maxTokens() == null) {
                 effectiveDefaults = effectiveDefaults.toBuilder()
@@ -292,15 +293,15 @@ public final class Models {
                     effectiveDefaults,
                     keySup,
                     interceptors);
-            boolean official = isHost(cfg.baseUrl(), wire.officialHost);
+            boolean official = isOfficialHttpsHost(cfg.baseUrl(), wire.officialHost);
 
             return switch (wire) {
                 case OPENAI -> {
                     ApiMode mode =
                             apiMode != null ? apiMode : (official ? ApiMode.RESPONSES : ApiMode.CHAT_COMPLETIONS);
                     HttpChatModel.Protocol protocol = mode == ApiMode.RESPONSES
-                            ? OpenAiProtocols.responses(info)
-                            : OpenAiProtocols.chatCompletions(info);
+                            ? new OpenAiResponsesProtocol(info)
+                            : new OpenAiChatProtocol(info);
                     yield new HttpChatModel(
                             cfg,
                             new HttpChatModel.Auth(
@@ -326,9 +327,10 @@ public final class Models {
             };
         }
 
-        private static boolean isHost(String url, String expectedHost) {
+        private static boolean isOfficialHttpsHost(String url, String expectedHost) {
             try {
-                return expectedHost.equalsIgnoreCase(URI.create(url).getHost());
+                URI uri = URI.create(url);
+                return "https".equalsIgnoreCase(uri.getScheme()) && expectedHost.equalsIgnoreCase(uri.getHost());
             } catch (Exception e) {
                 return false;
             }
