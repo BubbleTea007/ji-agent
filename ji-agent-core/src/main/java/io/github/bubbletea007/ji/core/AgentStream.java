@@ -37,7 +37,7 @@ public final class AgentStream {
     private RunPolicy policyOverride;
     private CancellationToken cancellation;
     private String parentToolCallId;
-    private UsageSink usageSink;
+    private UsageReporter usageReporter;
     private String sourcePrefix = "";
     private SessionCheckpoint resumeFrom;
 
@@ -143,9 +143,15 @@ public final class AgentStream {
         return this;
     }
 
-    AgentStream usage(UsageSink sink, String prefix) {
-        usageSink = sink;
-        sourcePrefix = prefix == null ? "" : prefix;
+    /**
+     * Reports every usage record produced by this run to {@code reporter} as it is recorded.
+     * {@code sourcePrefix} is the single-layer segment relative to the receiving run (for example
+     * {@code tool:delegate}); the core applies {@code model -> prefix} and
+     * {@code other -> prefix + "/" + source} before forwarding.
+     */
+    public AgentStream usage(UsageReporter reporter, String sourcePrefix) {
+        this.usageReporter = reporter;
+        this.sourcePrefix = sourcePrefix == null ? "" : sourcePrefix;
         return this;
     }
 
@@ -225,7 +231,7 @@ public final class AgentStream {
                 Map.copyOf(initialContext),
                 cancellation,
                 parentToolCallId,
-                usageSink,
+                usageReporter,
                 sourcePrefix,
                 resumeFrom);
     }

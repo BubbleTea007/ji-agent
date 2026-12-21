@@ -35,6 +35,7 @@ import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.RunContext;
 import io.github.bubbletea007.ji.core.ToolResult;
+import io.github.bubbletea007.ji.core.UsageReporter;
 
 /**
  * Structured-concurrency asynchronous background subagent orchestration {@link AgentPlugin}.
@@ -227,8 +228,8 @@ public final class Subagents implements AgentPlugin {
                                 "Unknown subagent '" + agentName + "'. Available: " + String.join(", ", valid));
                     }
                     return existingId.isEmpty()
-                            ? scope.spawnTask(spec, taskPrompt, ctx.runContext())
-                            : scope.continueTask(existingId, spec, taskPrompt, ctx.runContext());
+                            ? scope.spawnTask(spec, taskPrompt, ctx.runContext(), ctx.usageReporter())
+                            : scope.continueTask(existingId, spec, taskPrompt, ctx.runContext(), ctx.usageReporter());
                 });
     }
 
@@ -318,7 +319,7 @@ public final class Subagents implements AgentPlugin {
             this.eventListener = eventListener;
         }
 
-        ToolResult spawnTask(Spec spec, String prompt, RunContext parentContext) {
+        ToolResult spawnTask(Spec spec, String prompt, RunContext parentContext, UsageReporter parentUsage) {
             checkOpen();
             if (totalSpawns.incrementAndGet() > maxTotalSpawns) {
                 totalSpawns.decrementAndGet();
@@ -328,12 +329,13 @@ public final class Subagents implements AgentPlugin {
             SubagentTask task = new SubagentTask(taskId, spec, spec.agent().newSession(taskId));
             tasks.put(taskId, task);
             taskOrder.add(taskId);
-            launch(task, prompt, parentContext);
+            launch(task, prompt, parentContext, parentUsage);
             return ToolResult.text(JsonCodec.write(
                     JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
         }
 
-        ToolResult continueTask(String taskId, Spec spec, String prompt, RunContext parentContext) {
+        ToolResult continueTask(
+                String taskId, Spec spec, String prompt, RunContext parentContext, UsageReporter parentUsage) {
             checkOpen();
             SubagentTask task = tasks.get(taskId);
             if (task == null) return ToolResult.error("Unknown subagent task_id: " + taskId);
@@ -353,16 +355,16 @@ public final class Subagents implements AgentPlugin {
                 return ToolResult.error("Subagent '" + taskId + "' cannot be continued in status " + task.status()
                         + " (await or spawn a new task instead).");
             }
-            dispatch(task, prompt, parentContext, taskCancel, completion);
+            dispatch(task, prompt, parentContext, taskCancel, completion, parentUsage);
             return ToolResult.text(JsonCodec.write(
                     JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
         }
 
-        private void launch(SubagentTask task, String prompt, RunContext parentContext) {
+        private void launch(SubagentTask task, String prompt, RunContext parentContext, UsageReporter parentUsage) {
             CancellationToken taskCancel = newTaskToken();
             CompletableFuture<TaskSnapshot> completion = new CompletableFuture<>();
             task.forceStartInitial(taskCancel, completion, System.nanoTime());
-            dispatch(task, prompt, parentContext, taskCancel, completion);
+            dispatch(task, prompt, parentContext, taskCancel, completion, parentUsage);
         }
 
         private void dispatch(
@@ -370,10 +372,17 @@ public final class Subagents implements AgentPlugin {
                 String prompt,
                 RunContext parentContext,
                 CancellationToken taskCancel,
-                CompletableFuture<TaskSnapshot> completion) {
+                CompletableFuture<TaskSnapshot> completion,
+                UsageReporter parentUsage) {
             long startedNanos = System.nanoTime();
-            var childStream =
-                    task.session.stream(prompt).inheritContext(parentContext).cancellation(taskCancel);
+            UsageReporter taskReporter = (source, provider, modelId, usage) -> {
+                task.recordReportedUsage(usage);
+                if (parentUsage != null) parentUsage.record(source, provider, modelId, usage);
+            };
+            var childStream = task.session.stream(prompt)
+                    .inheritContext(parentContext)
+                    .usage(taskReporter, "tool:spawn_agent/" + task.spec.name())
+                    .cancellation(taskCancel);
             emitEvent(new TaskEvent(task.taskId, task.spec.name(), Status.RUNNING, 0L, ""));
 
             Runnable work = () -> {
@@ -392,7 +401,7 @@ public final class Subagents implements AgentPlugin {
                     String err = res.isError() ? res.errorMessage().orElse("Subagent failed") : "";
                     TaskSnapshot snap = new TaskSnapshot(
                             task.taskId, task.spec.name(), st, out, err, res.turns(), elapsed, res.usage());
-                    task.finishTurn(snap, res.usage());
+                    task.finishTurn(snap);
                     emitEvent(new TaskEvent(
                             task.taskId, task.spec.name(), st, elapsed, res.isError() ? err : previewOf(snap)));
                 } catch (Throwable t) {
@@ -405,7 +414,7 @@ public final class Subagents implements AgentPlugin {
                             : t.getClass().getSimpleName();
                     TaskSnapshot snap =
                             new TaskSnapshot(task.taskId, task.spec.name(), st, "", msg, 0, elapsed, Usage.ZERO);
-                    task.finishTurn(snap, Usage.ZERO);
+                    task.finishTurn(snap);
                     emitEvent(new TaskEvent(task.taskId, task.spec.name(), st, elapsed, msg));
                 } finally {
                     if (acquired) concurrencyPermits.release();
@@ -426,7 +435,7 @@ public final class Subagents implements AgentPlugin {
                         0,
                         0L,
                         Usage.ZERO);
-                task.finishTurn(snap, Usage.ZERO);
+                task.finishTurn(snap);
             }
         }
 
@@ -459,11 +468,9 @@ public final class Subagents implements AgentPlugin {
                 }
             }
 
-            Usage deltaUsage = Usage.ZERO;
             List<Map<String, Object>> results = new ArrayList<>(targets.size());
             for (SubagentTask task : targets) {
                 TaskSnapshot snap = task.snapshot();
-                if (snap.status() != Status.RUNNING) deltaUsage = deltaUsage.plus(task.claimUnreportedUsage());
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("task_id", snap.taskId());
                 item.put("agent", snap.agentName());
@@ -475,8 +482,7 @@ public final class Subagents implements AgentPlugin {
                 results.add(item);
             }
             Map<String, Object> envelope = JsonCodec.obj("timed_out", timedOut, "tasks", results);
-            ToolResult base = ToolResult.text(JsonCodec.write(envelope)).withDetails(snapshots());
-            return deltaUsage.totalTokens() > 0 ? base.withUsage(deltaUsage) : base;
+            return ToolResult.text(JsonCodec.write(envelope)).withDetails(snapshots());
         }
 
         ToolResult cancelTask(String taskId) {
@@ -588,7 +594,6 @@ public final class Subagents implements AgentPlugin {
 
         private final Object lock = new Object();
         private TaskState state;
-        private Usage unreportedUsage = Usage.ZERO;
         private Usage cumulativeUsage = Usage.ZERO;
         private int cumulativeTurns;
 
@@ -618,15 +623,11 @@ public final class Subagents implements AgentPlugin {
             }
         }
 
-        void finishTurn(TaskSnapshot turnSnap, Usage turnUsage) {
+        void finishTurn(TaskSnapshot turnSnap) {
             CompletableFuture<TaskSnapshot> toComplete = null;
             TaskSnapshot merged;
             synchronized (lock) {
                 cumulativeTurns += turnSnap.turns();
-                if (turnUsage != null && turnUsage.totalTokens() > 0) {
-                    cumulativeUsage = cumulativeUsage.plus(turnUsage);
-                    unreportedUsage = unreportedUsage.plus(turnUsage);
-                }
                 merged = new TaskSnapshot(
                         taskId,
                         spec.name(),
@@ -644,6 +645,13 @@ public final class Subagents implements AgentPlugin {
                 }
             }
             if (toComplete != null) toComplete.complete(merged);
+        }
+
+        void recordReportedUsage(Usage usage) {
+            if (usage == null || usage.totalTokens() <= 0) return;
+            synchronized (lock) {
+                cumulativeUsage = cumulativeUsage.plus(usage);
+            }
         }
 
         boolean cancel() {
@@ -705,14 +713,6 @@ public final class Subagents implements AgentPlugin {
                 case TaskState.Idle i -> i.lastSnapshot();
                 case TaskState.Closed c -> c.lastSnapshot();
             };
-        }
-
-        Usage claimUnreportedUsage() {
-            synchronized (lock) {
-                Usage u = unreportedUsage;
-                unreportedUsage = Usage.ZERO;
-                return u;
-            }
         }
     }
 

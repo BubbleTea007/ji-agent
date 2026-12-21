@@ -17,18 +17,23 @@ import io.github.bubbletea007.ji.ai.AssistantEvent;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.FauxChatModel;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.ModelInfo;
+import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentTool;
+import io.github.bubbletea007.ji.core.ToolResult;
+import io.github.bubbletea007.ji.core.UsageKey;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SubagentsTest {
 
@@ -288,6 +293,203 @@ class SubagentsTest {
         }
         assertThat(slowCancelled.get()).isTrue();
         assertThat(orphanCancelled.get()).isTrue();
+    }
+
+    @Test
+    void unawaitedSubagentUsageIsReportedBeforeParentResponse() {
+        CountDownLatch reported = new CountDownLatch(1);
+        AgentTool<Map<String, Object>> signal =
+                AgentTool.ofMap("signal", "Signal", Schema.emptyObject(), (args, ctx) -> {
+                    reported.countDown();
+                    return ToolResult.terminating("done");
+                });
+        FauxChatModel workerModel = new FauxChatModel(ModelInfo.of("test", "worker"))
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("w1", "signal", Map.of())),
+                        "test",
+                        "worker",
+                        new Usage(12, 8, 0, 0, 0, 20),
+                        StopReason.TOOL_USE,
+                        null));
+        Agent worker = Agent.builder(workerModel).tool(signal).build();
+        Subagents subagents =
+                Subagents.builder().agent("worker", "Worker", worker).build();
+        ChatModel coordinator = new ChatModel() {
+            final ModelInfo info = new ModelInfo("test", "coord", 128_000, false);
+            final AtomicInteger turn = new AtomicInteger();
+
+            @Override
+            public ModelInfo info() {
+                return info;
+            }
+
+            @Override
+            public Message.Assistant chat(Request request, CancellationToken cancel, Consumer<AssistantEvent> onEvent) {
+                if (turn.getAndIncrement() == 0) {
+                    return new Message.Assistant(
+                            List.of(Content.toolCall(
+                                    "c1", Subagents.SPAWN_TOOL_NAME, Map.of("agent", "worker", "task", "go"))),
+                            "test",
+                            "coord",
+                            new Usage(2, 3, 0, 0, 0, 5),
+                            StopReason.TOOL_USE,
+                            null);
+                }
+                awaitLatch(reported);
+                return new Message.Assistant(
+                        List.of(Content.text("done")),
+                        "test",
+                        "coord",
+                        new Usage(3, 4, 0, 0, 0, 7),
+                        StopReason.STOP,
+                        null);
+            }
+        };
+        Agent agent = Agent.builder(coordinator).plugin(subagents).build();
+
+        AgentResponse response = agent.run("start");
+
+        assertThat(response.text()).isEqualTo("done");
+        assertThat(response.usage().totalTokens()).isEqualTo(32);
+        assertThat(response.usageBreakdown())
+                .containsEntry(new UsageKey("model", "test", "coord"), new Usage(5, 7, 0, 0, 0, 12))
+                .containsEntry(
+                        new UsageKey("tool:spawn_agent/worker", "test", "worker"), new Usage(12, 8, 0, 0, 0, 20));
+    }
+
+    @Test
+    void backgroundSubagentUsageRecordedBeforeCancellationIsKept() {
+        CountDownLatch holdStarted = new CountDownLatch(1);
+        AgentTool<Map<String, Object>> hold = AgentTool.ofMap("hold", "Hold", Schema.emptyObject(), (args, ctx) -> {
+            holdStarted.countDown();
+            ctx.cancellation().runInterruptibly(() -> {
+                new CountDownLatch(1).await(15, TimeUnit.SECONDS);
+                return null;
+            });
+            return ToolResult.text("released");
+        });
+        FauxChatModel workerModel = new FauxChatModel(ModelInfo.of("test", "worker"))
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("w1", "hold", Map.of())),
+                        "test",
+                        "worker",
+                        new Usage(10, 5, 0, 0, 0, 15),
+                        StopReason.TOOL_USE,
+                        null));
+        Agent worker = Agent.builder(workerModel).tool(hold).build();
+        Subagents subagents =
+                Subagents.builder().agent("worker", "Worker", worker).build();
+        ChatModel coordinator = new ChatModel() {
+            final ModelInfo info = new ModelInfo("test", "coord", 128_000, false);
+            final AtomicInteger turn = new AtomicInteger();
+
+            @Override
+            public ModelInfo info() {
+                return info;
+            }
+
+            @Override
+            public Message.Assistant chat(Request request, CancellationToken cancel, Consumer<AssistantEvent> onEvent) {
+                if (turn.getAndIncrement() == 0) {
+                    return new Message.Assistant(
+                            List.of(Content.toolCall(
+                                    "c1", Subagents.SPAWN_TOOL_NAME, Map.of("agent", "worker", "task", "go"))),
+                            "test",
+                            "coord",
+                            Usage.ZERO,
+                            StopReason.TOOL_USE,
+                            null);
+                }
+                awaitLatch(holdStarted);
+                return new Message.Assistant(
+                        List.of(Content.text("done")),
+                        "test",
+                        "coord",
+                        new Usage(2, 3, 0, 0, 0, 5),
+                        StopReason.STOP,
+                        null);
+            }
+        };
+        Agent agent = Agent.builder(coordinator).plugin(subagents).build();
+
+        AgentResponse response = agent.run("start");
+
+        assertThat(response.text()).isEqualTo("done");
+        assertThat(response.usage().totalTokens()).isEqualTo(20);
+        assertThat(response.usageBreakdown())
+                .containsEntry(new UsageKey("model", "test", "coord"), new Usage(2, 3, 0, 0, 0, 5))
+                .containsEntry(
+                        new UsageKey("tool:spawn_agent/worker", "test", "worker"), new Usage(10, 5, 0, 0, 0, 15));
+    }
+
+    @Test
+    void backgroundSubagentTripsParentMaxTotalTokensWithoutAwait() {
+        CountDownLatch reported = new CountDownLatch(1);
+        AgentTool<Map<String, Object>> signal =
+                AgentTool.ofMap("signal", "Signal", Schema.emptyObject(), (args, ctx) -> {
+                    reported.countDown();
+                    return ToolResult.terminating("done");
+                });
+        FauxChatModel workerModel = new FauxChatModel(ModelInfo.of("test", "worker"))
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("w1", "signal", Map.of())),
+                        "test",
+                        "worker",
+                        new Usage(80, 40, 0, 0, 0, 120),
+                        StopReason.TOOL_USE,
+                        null));
+        Agent worker =
+                Agent.builder(workerModel).tool(signal).maxTotalTokens(10_000).build();
+        Subagents subagents =
+                Subagents.builder().agent("worker", "Worker", worker).build();
+        ChatModel coordinator = new ChatModel() {
+            final ModelInfo info = new ModelInfo("test", "coord", 128_000, false);
+            final AtomicInteger turn = new AtomicInteger();
+
+            @Override
+            public ModelInfo info() {
+                return info;
+            }
+
+            @Override
+            public Message.Assistant chat(Request request, CancellationToken cancel, Consumer<AssistantEvent> onEvent) {
+                if (turn.getAndIncrement() == 0) {
+                    return new Message.Assistant(
+                            List.of(Content.toolCall(
+                                    "c1", Subagents.SPAWN_TOOL_NAME, Map.of("agent", "worker", "task", "go"))),
+                            "test",
+                            "coord",
+                            Usage.ZERO,
+                            StopReason.TOOL_USE,
+                            null);
+                }
+                awaitLatch(reported);
+                awaitCancellation(cancel);
+                return new Message.Assistant(
+                        List.of(Content.text("late")), "test", "coord", Usage.ZERO, StopReason.STOP, null);
+            }
+        };
+        Agent agent =
+                Agent.builder(coordinator).plugin(subagents).maxTotalTokens(50).build();
+
+        assertThatThrownBy(() -> agent.run("start"))
+                .isInstanceOfSatisfying(
+                        JiException.class,
+                        error -> assertThat(error.is(JiException.Code.BUDGET_EXCEEDED))
+                                .isTrue());
+    }
+
+    private static void awaitCancellation(CancellationToken cancel) {
+        CountDownLatch cancelled = new CountDownLatch(1);
+        try (CancellationToken.Subscription ignored = cancel.onCancel(cancelled::countDown)) {
+            if (!cancel.isCancelled() && !cancelled.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting for parent cancellation");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+        cancel.throwIfCancelled();
     }
 
     private static void collectSpawnedTaskIds(List<Message> messages, Map<String, String> byAgent) {

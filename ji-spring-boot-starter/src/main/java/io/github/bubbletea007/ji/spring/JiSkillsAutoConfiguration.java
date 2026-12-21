@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.spring;
 
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
 import org.apache.commons.logging.Log;
@@ -36,7 +37,13 @@ public class JiSkillsAutoConfiguration {
         if (!properties.workspace().loadResources()) {
             return () -> Skill.LoadResult.EMPTY;
         }
-        return SkillSources.workspace(Path.of(properties.workspace().path().trim()));
+        try {
+            return SkillSources.workspace(Path.of(properties.workspace().path().trim()));
+        } catch (InvalidPathException e) {
+            throw new JiConfigurationException(
+                    "Invalid ji.workspace.path '" + properties.workspace().path() + "': " + e.getMessage(),
+                    "Set ji.workspace.path to a valid filesystem directory path.");
+        }
     }
 
     @Bean

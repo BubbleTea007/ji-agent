@@ -42,9 +42,6 @@ import io.github.bubbletea007.ji.core.AgentInterceptor.TurnOutcome;
  * ({@code Run -> Turn -> Model -> Tool}) with native peer-to-peer {@link Handoff} support.
  */
 final class Run {
-    static final RunContext.Key<UsageSink> USAGE_SINK_KEY = RunContext.Key.local("ji.internal.usageSink");
-    static final RunContext.Key<String> USAGE_PREFIX_KEY = RunContext.Key.local("ji.internal.usagePrefix");
-
     record Config(
             ChatOptions options,
             RunPolicy policy,
@@ -54,7 +51,7 @@ final class Run {
             Map<RunContext.Key<?>, Object> initialContext,
             CancellationToken cancellation,
             String parentToolCallId,
-            UsageSink usageSink,
+            UsageReporter usageReporter,
             String sourcePrefix,
             SessionCheckpoint resumeFrom) {
         static final Config EMPTY =
@@ -78,7 +75,7 @@ final class Run {
                     initialContext,
                     updated,
                     parentToolCallId,
-                    usageSink,
+                    usageReporter,
                     sourcePrefix,
                     resumeFrom);
         }
@@ -96,7 +93,7 @@ final class Run {
                     initialContext,
                     cancellation,
                     parentToolCallId,
-                    usageSink,
+                    usageReporter,
                     sourcePrefix,
                     resumeFrom);
         }
@@ -157,13 +154,14 @@ final class Run {
         this.logicalRunId = resumeFrom != null
                 ? resumeFrom.logicalRunId()
                 : UUID.randomUUID().toString();
-        this.accounting =
-                new RunAccounting(policy.maxTotalTokens(), cancel, session.history(), config.usageSink(), resumeFrom);
+        this.accounting = new RunAccounting(
+                policy.maxTotalTokens(),
+                cancel,
+                session.history(),
+                config.usageReporter(),
+                config.sourcePrefix(),
+                resumeFrom);
         this.runContext.putAllUnchecked(config.initialContext());
-        this.runContext.set(
-                USAGE_SINK_KEY,
-                (source, provider, modelId, usage) -> accounting.recordUsage(source, provider, modelId, usage, true));
-        this.runContext.set(USAGE_PREFIX_KEY, config.sourcePrefix());
         AgentEvent.Listener downstream = AgentEvent.Listener.safe(session::emit, errorHandler);
         for (Consumer<AgentEvent> listener : config.eventListeners()) {
             downstream = downstream.andThen(AgentEvent.Listener.safe(listener, errorHandler));
@@ -233,8 +231,21 @@ final class Run {
             emit.accept(new AgentEvent.AgentEnd(response));
             return response;
         } catch (RuntimeException | Error error) {
+            sealSuppressing(error);
             emit.accept(new AgentEvent.AgentFailed(error));
             throw error;
+        }
+    }
+
+    private void sealSuppressing(Throwable primary) {
+        try {
+            accounting.seal();
+        } catch (Throwable sealError) {
+            if (sealError != primary) primary.addSuppressed(sealError);
+            try {
+                errorHandler.accept(sealError);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 
@@ -290,6 +301,7 @@ final class Run {
                     usages.add(pending);
                 }
             }
+            accounting.drain();
             SessionCheckpoint completed = completedCheckpoint(turn, handoffs);
             SessionCheckpoint.View view = session.history().checkpointView();
             List<Message.ToolResult> messages =
@@ -361,153 +373,173 @@ final class Run {
         }
         int maxHandoffs = policy.maxHandoffs();
         try (timeoutToken) {
-            List<Message> pending = new ArrayList<>(initialMessages);
-            boolean steeringAlreadyPolled = skipInitialSteeringPoll;
-            Message.Assistant last = null;
-            TurnOutcome lastOutcome = null;
-            SessionCheckpoint resumeFrom = config.resumeFrom();
-            int turn = resumeFrom != null ? resumeFrom.turn() : 0;
-            int handoffs = resumeFrom != null ? resumeFrom.handoffs() : 0;
-            if (resumeFrom != null && handoffs > maxHandoffs) {
-                throw new JiException(JiException.Code.BUDGET_EXCEEDED, "Exceeded maxHandoffs (" + maxHandoffs + ")");
-            }
-            boolean resumeConsumed = false;
-            boolean suspendedRun = false;
+            try {
+                List<Message> pending = new ArrayList<>(initialMessages);
+                boolean steeringAlreadyPolled = skipInitialSteeringPoll;
+                Message.Assistant last = null;
+                TurnOutcome lastOutcome = null;
+                SessionCheckpoint resumeFrom = config.resumeFrom();
+                int turn = resumeFrom != null ? resumeFrom.turn() : 0;
+                int handoffs = resumeFrom != null ? resumeFrom.handoffs() : 0;
+                if (resumeFrom != null && handoffs > maxHandoffs) {
+                    throw new JiException(
+                            JiException.Code.BUDGET_EXCEEDED, "Exceeded maxHandoffs (" + maxHandoffs + ")");
+                }
+                boolean resumeConsumed = false;
+                boolean suspendedRun = false;
 
-            while (true) {
-                if (resumeFrom != null && !resumeConsumed) {
-                    resumeConsumed = true;
-                    List<Content.ToolCall> unpaired =
-                            session.history().checkpointView().unpairedToolCalls();
-                    if (!unpaired.isEmpty()) {
-                        checkAbortOrTimeout();
-                        ToolCatalog.Catalog catalog = resolveCatalog(session.state());
-                        BatchSettlement resumed = executeToolBatch(
-                                turn, handoffs, catalog, unpaired, resumeFrom.approvalDecisions(), new ArrayList<>());
-                        if (resumed instanceof BatchSettlement.Suspended s) {
-                            suspendRun(s.metadata(), turn, handoffs, true);
-                            suspendedRun = true;
-                            last = lastAssistant(history);
-                            break;
-                        }
-                        if (resumed instanceof BatchSettlement.Handoff h) {
-                            handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
-                            continue;
-                        }
-                        if (resumed instanceof BatchSettlement.Terminated) {
-                            last = lastAssistant(history);
-                            break;
+                while (true) {
+                    if (resumeFrom != null && !resumeConsumed) {
+                        resumeConsumed = true;
+                        List<Content.ToolCall> unpaired =
+                                session.history().checkpointView().unpairedToolCalls();
+                        if (!unpaired.isEmpty()) {
+                            checkAbortOrTimeout();
+                            ToolCatalog.Catalog catalog = resolveCatalog(session.state());
+                            BatchSettlement resumed = executeToolBatch(
+                                    turn,
+                                    handoffs,
+                                    catalog,
+                                    unpaired,
+                                    resumeFrom.approvalDecisions(),
+                                    new ArrayList<>());
+                            if (resumed instanceof BatchSettlement.Suspended s) {
+                                suspendRun(s.metadata(), turn, handoffs, true);
+                                suspendedRun = true;
+                                last = lastAssistant(history);
+                                break;
+                            }
+                            if (resumed instanceof BatchSettlement.Handoff h) {
+                                handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
+                                continue;
+                            }
+                            if (resumed instanceof BatchSettlement.Terminated) {
+                                last = lastAssistant(history);
+                                break;
+                            }
                         }
                     }
-                }
-                checkGuards(turn);
-                int currentTurn = ++turn;
+                    checkGuards(turn);
+                    int currentTurn = ++turn;
 
-                SessionState baseState = session.state();
-                if (runPromptOverride != null && Objects.equals(baseState.systemPrompt(), runPromptBase)) {
-                    baseState = baseState.withSystemPrompt(runPromptOverride);
-                }
-
-                TurnCall turnCall = new TurnCall(
-                        meta(currentTurn), baseState, List.copyOf(pending), Optional.ofNullable(lastOutcome));
-                pending.clear();
-
-                boolean pollSteeringThisTurn = !steeringAlreadyPolled;
-                steeringAlreadyPolled = false;
-
-                TurnControl control = new TurnControl();
-                TurnOutcome outcome = null;
-                try {
-                    int handoffsAtTurn = handoffs;
-                    outcome = Chain.execute(
-                            interceptors,
-                            AgentInterceptor::interceptTurn,
-                            turnCall,
-                            tc -> executeSingleTurn(tc, pollSteeringThisTurn, control, handoffsAtTurn));
-                } finally {
-                    livePartial = null;
-                    if (control.started) {
-                        Message.Assistant endReply =
-                                outcome != null && outcome.assistant() != null ? outcome.assistant() : control.reply;
-                        List<Message.ToolResult> endTools =
-                                outcome != null ? outcome.toolResults() : control.toolResults;
-                        emit.accept(new AgentEvent.TurnEnd(currentTurn, endReply, endTools));
+                    SessionState baseState = session.state();
+                    if (runPromptOverride != null && Objects.equals(baseState.systemPrompt(), runPromptBase)) {
+                        baseState = baseState.withSystemPrompt(runPromptOverride);
                     }
-                }
 
-                checkAbortOrTimeout();
-                lastOutcome = outcome;
-                last = outcome != null ? outcome.assistant() : null;
+                    TurnCall turnCall = new TurnCall(
+                            meta(currentTurn), baseState, List.copyOf(pending), Optional.ofNullable(lastOutcome));
+                    pending.clear();
 
-                if (control.batch instanceof BatchSettlement.Suspended s) {
-                    suspendRun(s.metadata(), turn, handoffs, false);
-                    suspendedRun = true;
-                    break;
-                }
+                    boolean pollSteeringThisTurn = !steeringAlreadyPolled;
+                    steeringAlreadyPolled = false;
 
-                if (last == null || last.isError() || last.isRefusal() || outcome.action() == TurnOutcome.Action.END) {
-                    break;
-                }
+                    TurnControl control = new TurnControl();
+                    TurnOutcome outcome = null;
+                    try {
+                        int handoffsAtTurn = handoffs;
+                        outcome = Chain.execute(
+                                interceptors,
+                                AgentInterceptor::interceptTurn,
+                                turnCall,
+                                tc -> executeSingleTurn(tc, pollSteeringThisTurn, control, handoffsAtTurn));
+                    } finally {
+                        livePartial = null;
+                        if (control.started) {
+                            Message.Assistant endReply = outcome != null && outcome.assistant() != null
+                                    ? outcome.assistant()
+                                    : control.reply;
+                            List<Message.ToolResult> endTools =
+                                    outcome != null ? outcome.toolResults() : control.toolResults;
+                            emit.accept(new AgentEvent.TurnEnd(currentTurn, endReply, endTools));
+                        }
+                    }
 
-                if (control.batch instanceof BatchSettlement.Handoff h) {
-                    handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
-                    pending.addAll(outcome.followUpMessages());
-                    continue;
-                }
+                    checkAbortOrTimeout();
+                    lastOutcome = outcome;
+                    last = outcome != null ? outcome.assistant() : null;
 
-                if (control.batch instanceof BatchSettlement.Terminated) {
-                    if (outcome.action() == TurnOutcome.Action.CONTINUE) {
-                        terminalCheckpointWritten = false;
+                    if (control.batch instanceof BatchSettlement.Suspended s) {
+                        suspendRun(s.metadata(), turn, handoffs, false);
+                        suspendedRun = true;
+                        break;
+                    }
+
+                    if (last == null
+                            || last.isError()
+                            || last.isRefusal()
+                            || outcome.action() == TurnOutcome.Action.END) {
+                        break;
+                    }
+
+                    if (control.batch instanceof BatchSettlement.Handoff h) {
+                        handoffs = advanceHandoff(h.transfer(), handoffs, maxHandoffs);
                         pending.addAll(outcome.followUpMessages());
                         continue;
                     }
-                    break;
+
+                    if (control.batch instanceof BatchSettlement.Terminated) {
+                        if (outcome.action() == TurnOutcome.Action.CONTINUE) {
+                            terminalCheckpointWritten = false;
+                            pending.addAll(outcome.followUpMessages());
+                            continue;
+                        }
+                        break;
+                    }
+
+                    List<Message> extraFollowUps = outcome.followUpMessages();
+                    if (!control.hadToolCalls) {
+                        List<Message> next = extraFollowUps;
+                        if (next.isEmpty()) {
+                            next = session.drainSteering();
+                            if (!next.isEmpty()) steeringAlreadyPolled = true;
+                        }
+                        if (next.isEmpty()) next = session.drainFollowUp();
+                        if (!next.isEmpty()) {
+                            pending.addAll(next);
+                            continue;
+                        }
+                        if (outcome.action() == TurnOutcome.Action.CONTINUE) continue;
+                        break;
+                    } else {
+                        pending.addAll(extraFollowUps);
+                        List<Message> steered = session.drainSteering();
+                        if (!steered.isEmpty()) {
+                            pending.addAll(steered);
+                            steeringAlreadyPolled = true;
+                        }
+                    }
                 }
 
-                List<Message> extraFollowUps = outcome.followUpMessages();
-                if (!control.hadToolCalls) {
-                    List<Message> next = extraFollowUps;
-                    if (next.isEmpty()) {
-                        next = session.drainSteering();
-                        if (!next.isEmpty()) steeringAlreadyPolled = true;
-                    }
-                    if (next.isEmpty()) next = session.drainFollowUp();
-                    if (!next.isEmpty()) {
-                        pending.addAll(next);
-                        continue;
-                    }
-                    if (outcome.action() == TurnOutcome.Action.CONTINUE) continue;
-                    break;
-                } else {
-                    pending.addAll(extraFollowUps);
-                    List<Message> steered = session.drainSteering();
-                    if (!steered.isEmpty()) {
-                        pending.addAll(steered);
-                        steeringAlreadyPolled = true;
-                    }
+                if (!suspendedRun && !terminalCheckpointWritten && config.resumeFrom() != null) {
+                    accounting.seal();
+                    SessionCheckpoint.View view = session.history().checkpointView();
+                    SessionCheckpoint completed = completedCheckpoint(turn, handoffs);
+                    session.history()
+                            .appendCheckpoint(view.leafId(), completed)
+                            .orElseThrow(() -> new JiException(
+                                    JiException.Code.SESSION, "Completion checkpoint rejected: stale leaf"));
                 }
-            }
 
-            if (!suspendedRun && !terminalCheckpointWritten && config.resumeFrom() != null) {
-                SessionCheckpoint.View view = session.history().checkpointView();
-                SessionCheckpoint completed = completedCheckpoint(turn, handoffs);
-                session.history()
-                        .appendCheckpoint(view.leafId(), completed)
-                        .orElseThrow(() -> new JiException(
-                                JiException.Code.SESSION, "Completion checkpoint rejected: stale leaf"));
+                accounting.seal();
+                return new AgentResponse(
+                        last,
+                        newMessages,
+                        session.history().snapshot(),
+                        accounting.totalUsage(),
+                        turn,
+                        Duration.between(started, Instant.now()),
+                        accounting.metrics(),
+                        logicalRunId,
+                        accounting.snapshotBreakdown(),
+                        suspendedRun);
+            } catch (JiException e) {
+                sealSuppressing(e);
+                throw e;
+            } catch (RuntimeException | Error e) {
+                sealSuppressing(e);
+                throw e;
             }
-
-            return new AgentResponse(
-                    last,
-                    newMessages,
-                    session.history().snapshot(),
-                    accounting.totalUsage(),
-                    turn,
-                    Duration.between(started, Instant.now()),
-                    accounting.metrics(),
-                    logicalRunId,
-                    accounting.snapshotBreakdown(),
-                    suspendedRun);
         } catch (JiException e) {
             JiException normalized = normalizeTimeout(e);
             throw normalized != null ? normalized : e;
@@ -609,6 +641,7 @@ final class Run {
                             catalog.callableTools(),
                             cancel,
                             runContext,
+                            accounting.reporter(),
                             errorHandler,
                             emit,
                             executor,
@@ -619,6 +652,7 @@ final class Run {
         } finally {
             accounting.addToolDurationMs(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - toolT0));
         }
+        accounting.drain();
         ToolBatch.BatchOutcome outcome = batch.outcome();
         if (outcome instanceof ToolBatch.BatchOutcome.Failed failed) {
             collector.flushHeldNormally();
@@ -657,11 +691,11 @@ final class Run {
     }
 
     private String mainSource() {
-        return config.sourcePrefix().isEmpty() ? "model" : config.sourcePrefix();
+        return "model";
     }
 
     private String compactionSource() {
-        return config.sourcePrefix().isEmpty() ? "compaction" : config.sourcePrefix() + "/compaction";
+        return "compaction";
     }
 
     private static String detailString(Compaction compaction, String key) {
@@ -674,6 +708,7 @@ final class Run {
         if (!session.history().supportsCheckpoint()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "Session does not support durable suspend");
         }
+        accounting.seal();
         SessionCheckpoint.View view = session.history().checkpointView();
         SessionCheckpoint checkpoint = new SessionCheckpoint(
                 logicalRunId,

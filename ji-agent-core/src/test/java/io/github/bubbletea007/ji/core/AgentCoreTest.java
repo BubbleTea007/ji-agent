@@ -1255,4 +1255,40 @@ class AgentCoreTest {
         assertThat(res.value()).isEqualTo(new ExtractedItem("Clean"));
         assertThat(approvalsPrompted.get()).isZero();
     }
+
+    @Test
+    void waitForIdleWaitsForMutatingOwnerAndAvoidsSelfDeadlock() throws Exception {
+        Agent agent = Agent.of(new FauxChatModel());
+        try (AgentSession session = agent.newSession("wait-idle-mutating")) {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean ownerReturned = new AtomicBoolean();
+            Thread owner = new Thread(() -> session.withExclusiveAccess(() -> {
+                entered.countDown();
+                session.waitForIdle();
+                ownerReturned.set(true);
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            }));
+            owner.start();
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            AtomicBoolean waiterReturned = new AtomicBoolean();
+            Thread waiter = new Thread(() -> {
+                session.waitForIdle();
+                waiterReturned.set(true);
+            });
+            waiter.start();
+            Thread.sleep(200);
+            assertThat(ownerReturned.get()).isTrue();
+            assertThat(waiterReturned.get()).isFalse();
+            release.countDown();
+            waiter.join(5_000);
+            owner.join(5_000);
+            assertThat(waiterReturned.get()).isTrue();
+        }
+    }
 }

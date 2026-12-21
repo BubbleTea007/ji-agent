@@ -427,9 +427,23 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (current != null) current.abort();
     }
 
+    /**
+     * Waits until the session is idle or closed. Returns immediately when invoked from the thread
+     * that owns the active run or exclusive-access section to avoid self-deadlock.
+     */
     public void waitForIdle() {
-        Run current = currentRun();
-        if (current != null) current.awaitDone();
+        while (true) {
+            Lifecycle current = lifecycle.get();
+            if (current instanceof Lifecycle.Running(var run)) {
+                if (Thread.currentThread() == run.thread()) return;
+                run.awaitDone();
+            } else if (current instanceof Lifecycle.Mutating(var ownerThread, var done)) {
+                if (Thread.currentThread() == ownerThread) return;
+                done.join();
+            } else {
+                return;
+            }
+        }
     }
 
     /**

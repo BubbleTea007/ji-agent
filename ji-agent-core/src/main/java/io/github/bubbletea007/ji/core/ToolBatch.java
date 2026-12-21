@@ -37,6 +37,7 @@ record ToolBatch(
         Map<String, AgentTool<?>> callableTools,
         CancellationToken cancel,
         RunContext runContext,
+        UsageReporter usageReporter,
         Consumer<Throwable> errorHandler,
         Consumer<AgentEvent> emit,
         Executor executor,
@@ -446,6 +447,7 @@ record ToolBatch(
                     call.name(),
                     callCancel,
                     runContext,
+                    usageReporter,
                     u -> {
                         if (progressOpen.get()) sink.accept(new AgentEvent.ToolExecutionProgress(call, u, parentId));
                     },

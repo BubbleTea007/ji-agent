@@ -190,24 +190,20 @@ public final class Agent implements AgentRunner {
                 SUBAGENT_SCHEMA,
                 args -> new SubagentInput(args != null && args.get("task") instanceof String s ? s : ""),
                 (input, ctx) -> {
-                    UsageSink sink = ctx.runContext().get(Run.USAGE_SINK_KEY);
-                    String parentPrefix = ctx.runContext().get(Run.USAGE_PREFIX_KEY);
-                    String prefix = (parentPrefix == null || parentPrefix.isEmpty())
-                            ? "tool:" + name
-                            : parentPrefix + "/tool:" + name;
+                    boolean reportsUsage = ctx.hasUsageReporter();
                     AgentStream s = stream(input.task())
                             .inheritContext(ctx.runContext())
                             .cancellation(ctx.cancellation())
                             .parentToolCallId(ctx.toolCallId())
                             .onText(ctx::emitProgress)
                             .onToolCall(tc -> ctx.emitProgress("[" + name + "] calling " + tc.name()));
-                    if (sink != null) s.usage(sink, prefix);
+                    if (reportsUsage) s.usage(ctx.usageReporter(), "tool:" + name);
                     if (overrideOptions != null) s.options(overrideOptions);
                     AgentResponse res = s.complete();
                     String msg = res.isError() ? res.errorMessage().orElse("Subagent failed") : res.text();
                     ToolResult base = res.isError() ? ToolResult.error(msg) : ToolResult.text(msg);
                     ToolResult withDetails = base.withDetails(res);
-                    return sink == null ? withDetails.withUsage(res.usage()) : withDetails;
+                    return reportsUsage ? withDetails : withDetails.withUsage(res.usage());
                 });
     }
 

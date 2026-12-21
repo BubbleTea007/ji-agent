@@ -137,6 +137,23 @@ class JiSkillsAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void invalidWorkspacePathIsWrappedAsJiConfigurationException() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(JiSkillsAutoConfiguration.class))
+                .withBean(ChatModel.class, JiSkillsAutoConfigurationTest::stubModel)
+                .withPropertyValues("ji.workspace.path=bad\u0000path")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    Throwable failure = ctx.getStartupFailure();
+                    assertThat(failure).hasRootCauseInstanceOf(JiConfigurationException.class);
+                    FailureAnalysis analysis = new JiFailureAnalyzer().analyze(failure);
+                    assertThat(analysis).isNotNull();
+                    assertThat(analysis.getDescription()).contains("Invalid ji.workspace.path");
+                    assertThat(analysis.getAction()).contains("ji.workspace.path");
+                });
+    }
+
     private static ChatModel stubModel() {
         ModelInfo info = new ModelInfo("stub", "stub-model", 128_000, false);
         return new ChatModel() {

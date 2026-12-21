@@ -92,6 +92,7 @@ public interface AgentTool<I> {
         private final String toolName;
         private final CancellationToken cancellation;
         private final RunContext runContext;
+        private final UsageReporter usageReporter;
         private final Consumer<ToolResult> progressSink;
         private final ToolCaller toolCaller;
 
@@ -102,6 +103,7 @@ public interface AgentTool<I> {
                 String toolName,
                 CancellationToken cancellation,
                 RunContext runContext,
+                UsageReporter usageReporter,
                 Consumer<ToolResult> progressSink,
                 ToolCaller toolCaller) {
             this.sessionId = sessionId;
@@ -110,6 +112,7 @@ public interface AgentTool<I> {
             this.toolName = Objects.requireNonNull(toolName, "toolName");
             this.cancellation = cancellation == null ? CancellationToken.none() : cancellation;
             this.runContext = runContext == null ? new RunContext() : runContext;
+            this.usageReporter = usageReporter;
             this.progressSink = progressSink;
             this.toolCaller = toolCaller;
         }
@@ -144,6 +147,21 @@ public interface AgentTool<I> {
 
         public RunContext runContext() {
             return runContext;
+        }
+
+        /**
+         * Reports usage into the current run's accounting. Sources are relative to the current run
+         * (for example {@code tool:<name>}); nested prefixes are applied by the core. The returned
+         * reporter is thread-safe and may be invoked from background threads; reports arriving after
+         * the run has settled are ignored. When no run is attached this returns
+         * {@link UsageReporter#NOOP}.
+         */
+        public UsageReporter usageReporter() {
+            return usageReporter == null ? UsageReporter.NOOP : usageReporter;
+        }
+
+        boolean hasUsageReporter() {
+            return usageReporter != null;
         }
 
         public Consumer<ToolResult> progressSink() {
@@ -193,6 +211,7 @@ public interface AgentTool<I> {
             private String parentToolCallId;
             private CancellationToken cancellation;
             private RunContext runContext;
+            private UsageReporter usageReporter;
             private Consumer<ToolResult> progressSink;
             private ToolCaller toolCaller;
 
@@ -221,6 +240,11 @@ public interface AgentTool<I> {
                 return this;
             }
 
+            public Builder usageReporter(UsageReporter value) {
+                this.usageReporter = value;
+                return this;
+            }
+
             public Builder progressSink(Consumer<ToolResult> value) {
                 this.progressSink = value;
                 return this;
@@ -239,6 +263,7 @@ public interface AgentTool<I> {
                         toolName,
                         cancellation,
                         runContext,
+                        usageReporter,
                         progressSink,
                         toolCaller);
             }
