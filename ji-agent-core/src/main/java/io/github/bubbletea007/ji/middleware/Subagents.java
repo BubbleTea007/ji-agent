@@ -400,7 +400,7 @@ public final class Subagents implements AgentPlugin {
                     String out = res.isError() ? "" : Interceptors.truncateMiddle(res.text(), maxResultChars);
                     String err = res.isError() ? res.errorMessage().orElse("Subagent failed") : "";
                     TaskSnapshot snap = new TaskSnapshot(
-                            task.taskId, task.spec.name(), st, out, err, res.turns(), elapsed, res.usage());
+                            task.taskId, task.spec.name(), st, out, err, res.turns(), elapsed, Usage.ZERO);
                     task.finishTurn(snap);
                     emitEvent(new TaskEvent(
                             task.taskId, task.spec.name(), st, elapsed, res.isError() ? err : previewOf(snap)));

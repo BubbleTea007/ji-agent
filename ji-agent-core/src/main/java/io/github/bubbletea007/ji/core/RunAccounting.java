@@ -36,6 +36,7 @@ final class RunAccounting {
     private final Queue<PendingUsage> pendingPersist = new ConcurrentLinkedQueue<>();
     private final UsageReporter reporter = this::recordReportedUsage;
     private boolean sealed;
+    private boolean drainFailed;
     private long firstTokenMs = -1;
     private long modelDurationMs;
     private long toolDurationMs;
@@ -112,9 +113,10 @@ final class RunAccounting {
         return "model".equals(source) ? prefix : prefix + "/" + source;
     }
 
-    /** Closes the external reporting gate, then persists all accepted records on the run thread. */
+    /** Closes the external reporting gate once, then persists accepted records on the run thread. */
     void seal() {
         synchronized (gateLock) {
+            if (sealed) return;
             sealed = true;
         }
         drain();
@@ -122,9 +124,15 @@ final class RunAccounting {
 
     /** Persists externally reported usage records; must be called on the owning run thread. */
     void drain() {
+        if (drainFailed) return;
         PendingUsage pending;
         while ((pending = pendingPersist.peek()) != null) {
-            history.appendUsage(pending.source(), pending.provider(), pending.modelId(), pending.usage());
+            try {
+                history.appendUsage(pending.source(), pending.provider(), pending.modelId(), pending.usage());
+            } catch (RuntimeException | Error e) {
+                drainFailed = true;
+                throw e;
+            }
             pendingPersist.poll();
         }
     }

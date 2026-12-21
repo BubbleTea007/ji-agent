@@ -410,7 +410,14 @@ class SubagentsTest {
                         null);
             }
         };
-        Agent agent = Agent.builder(coordinator).plugin(subagents).build();
+        AtomicReference<List<Subagents.TaskSnapshot>> snapshots = new AtomicReference<>();
+        Agent agent = Agent.builder(coordinator)
+                .plugin(subagents)
+                .interceptor(AgentInterceptor.afterRun((call, res) -> {
+                    snapshots.set(Subagents.snapshots(call.context()));
+                    return res;
+                }))
+                .build();
 
         AgentResponse response = agent.run("start");
 
@@ -420,6 +427,10 @@ class SubagentsTest {
                 .containsEntry(new UsageKey("model", "test", "coord"), new Usage(2, 3, 0, 0, 0, 5))
                 .containsEntry(
                         new UsageKey("tool:spawn_agent/worker", "test", "worker"), new Usage(10, 5, 0, 0, 0, 15));
+        assertThat(snapshots.get()).anySatisfy(s -> {
+            assertThat(s.agentName()).isEqualTo("worker");
+            assertThat(s.usage().totalTokens()).isEqualTo(15);
+        });
     }
 
     @Test
