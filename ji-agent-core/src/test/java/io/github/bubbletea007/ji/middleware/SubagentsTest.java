@@ -435,22 +435,15 @@ class SubagentsTest {
 
     @Test
     void backgroundSubagentTripsParentMaxTotalTokensWithoutAwait() {
-        CountDownLatch reported = new CountDownLatch(1);
-        AgentTool<Map<String, Object>> signal =
-                AgentTool.ofMap("signal", "Signal", Schema.emptyObject(), (args, ctx) -> {
-                    reported.countDown();
-                    return ToolResult.terminating("done");
-                });
         FauxChatModel workerModel = new FauxChatModel(ModelInfo.of("test", "worker"))
                 .enqueue(new Message.Assistant(
-                        List.of(Content.toolCall("w1", "signal", Map.of())),
+                        List.of(Content.text("expensive")),
                         "test",
                         "worker",
                         new Usage(80, 40, 0, 0, 0, 120),
-                        StopReason.TOOL_USE,
+                        StopReason.STOP,
                         null));
-        Agent worker =
-                Agent.builder(workerModel).tool(signal).maxTotalTokens(10_000).build();
+        Agent worker = Agent.builder(workerModel).maxTotalTokens(10_000).build();
         Subagents subagents =
                 Subagents.builder().agent("worker", "Worker", worker).build();
         ChatModel coordinator = new ChatModel() {
@@ -474,7 +467,6 @@ class SubagentsTest {
                             StopReason.TOOL_USE,
                             null);
                 }
-                awaitLatch(reported);
                 awaitCancellation(cancel);
                 return new Message.Assistant(
                         List.of(Content.text("late")), "test", "coord", Usage.ZERO, StopReason.STOP, null);
