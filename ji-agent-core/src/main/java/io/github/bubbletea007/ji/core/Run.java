@@ -113,6 +113,9 @@ final class Run {
         boolean started;
         boolean hadToolCalls;
         BatchSettlement batch = new BatchSettlement.Normal();
+        BatchCollector pendingTerminationCollector;
+        int pendingTerminationTurn;
+        int pendingTerminationHandoffs;
         Message.Assistant reply;
         List<Message.ToolResult> toolResults = List.of();
     }
@@ -402,7 +405,8 @@ final class Run {
                                     catalog,
                                     unpaired,
                                     resumeFrom.approvalDecisions(),
-                                    new ArrayList<>());
+                                    new ArrayList<>(),
+                                    null);
                             if (resumed instanceof BatchSettlement.Suspended s) {
                                 suspendRun(s.metadata(), turn, handoffs, true);
                                 suspendedRun = true;
@@ -480,9 +484,19 @@ final class Run {
 
                     if (control.batch instanceof BatchSettlement.Terminated) {
                         if (outcome.action() == TurnOutcome.Action.CONTINUE) {
+                            if (control.pendingTerminationCollector != null) {
+                                control.pendingTerminationCollector.flushHeldNormally();
+                                control.pendingTerminationCollector = null;
+                            }
                             terminalCheckpointWritten = false;
                             pending.addAll(outcome.followUpMessages());
                             continue;
+                        }
+                        if (control.pendingTerminationCollector != null) {
+                            control.pendingTerminationCollector.sealTerminated(
+                                    control.pendingTerminationTurn, control.pendingTerminationHandoffs);
+                            control.pendingTerminationCollector = null;
+                            terminalCheckpointWritten = true;
                         }
                         break;
                     }
@@ -533,9 +547,6 @@ final class Run {
                         logicalRunId,
                         accounting.snapshotBreakdown(),
                         suspendedRun);
-            } catch (JiException e) {
-                sealSuppressing(e);
-                throw e;
             } catch (RuntimeException | Error e) {
                 sealSuppressing(e);
                 throw e;
@@ -584,8 +595,8 @@ final class Run {
                     turnToolResults.addAll(truncated);
                     commit(truncated, true);
                 } else {
-                    control.batch =
-                            executeToolBatch(tc.turn(), handoffsAtTurn, catalog, calls, Map.of(), turnToolResults);
+                    control.batch = executeToolBatch(
+                            tc.turn(), handoffsAtTurn, catalog, calls, Map.of(), turnToolResults, control);
                 }
             } else {
                 checkAbortOrTimeout();
@@ -628,7 +639,8 @@ final class Run {
             ToolCatalog.Catalog catalog,
             List<Content.ToolCall> calls,
             Map<String, Approval.Decision> resumedDecisions,
-            List<Message.ToolResult> outResults) {
+            List<Message.ToolResult> outResults,
+            TurnControl control) {
         long toolT0 = System.nanoTime();
         BatchCollector collector = new BatchCollector();
         ToolBatch.BatchResult batch;
@@ -664,8 +676,14 @@ final class Run {
         }
         if (outcome instanceof ToolBatch.BatchOutcome.Terminated) {
             if (session.history().supportsCheckpoint()) {
-                collector.sealTerminated(turn, handoffsAtTurn);
-                terminalCheckpointWritten = true;
+                if (control != null) {
+                    control.pendingTerminationCollector = collector;
+                    control.pendingTerminationTurn = turn;
+                    control.pendingTerminationHandoffs = handoffsAtTurn;
+                } else {
+                    collector.sealTerminated(turn, handoffsAtTurn);
+                    terminalCheckpointWritten = true;
+                }
             } else {
                 collector.flushHeldNormally();
             }
@@ -808,6 +826,13 @@ final class Run {
         return sb.toString().trim();
     }
 
+    private static String stripToolGuidelinesSection(String prompt) {
+        if (prompt == null || prompt.isEmpty()) return "";
+        int idx = prompt.lastIndexOf("\n\n# Tool Guidelines\n");
+        if (idx >= 0) return prompt.substring(0, idx);
+        return prompt.startsWith("# Tool Guidelines\n") ? "" : prompt;
+    }
+
     private ChatOptions resolveTurnOptions(ThinkingLevel turnThinkingLevel) {
         ChatOptions base = agent.options();
         if (turnThinkingLevel != base.thinkingLevel()) {
@@ -879,11 +904,16 @@ final class Run {
             if (!c.tools().equals(initialTools)) {
                 turnCatalog = initialCatalog.withTurnTools(c.tools());
                 finalCatalog.set(turnCatalog);
-                if (Objects.equals(finalReq.prompt().systemPrompt(), initialPrompt)) {
-                    String refreshedPrompt = assembleSystemPrompt(state.systemPrompt(), turnCatalog.modelToolList());
-                    finalReq = finalReq.withPrompt(
-                            Prompt.of(refreshedPrompt, finalReq.prompt().messages(), turnCatalog.declarations()));
+                String curPrompt = finalReq.prompt().systemPrompt();
+                String refreshedPrompt;
+                if (Objects.equals(curPrompt, initialPrompt)) {
+                    refreshedPrompt = assembleSystemPrompt(state.systemPrompt(), turnCatalog.modelToolList());
+                } else {
+                    String stripped = stripToolGuidelinesSection(curPrompt);
+                    refreshedPrompt = assembleSystemPrompt(stripped, turnCatalog.modelToolList());
                 }
+                finalReq = finalReq.withPrompt(
+                        Prompt.of(refreshedPrompt, finalReq.prompt().messages(), turnCatalog.declarations()));
             }
             ModelInfo info = c.model().info();
             activeModelInfo.set(info);

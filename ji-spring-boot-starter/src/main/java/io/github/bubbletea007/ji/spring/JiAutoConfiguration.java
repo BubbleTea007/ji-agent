@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadFactory;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -25,21 +26,16 @@ import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProce
 import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
-import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
-import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
 import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.context.properties.bind.Bindable;
-import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.thread.Threading;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
@@ -47,7 +43,6 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.core.task.TaskDecorator;
-import org.springframework.core.type.AnnotatedTypeMetadata;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
@@ -71,8 +66,7 @@ import io.micrometer.observation.ObservationRegistry;
  * Core lifecycle-safe Spring Boot 4 auto-configuration for {@code ji-agent}.
  *
  * <p>Consumes the named {@link ChatModel} beans registered by {@link JiModelsAutoConfiguration} and
- * the optional addon beans registered by {@code JiWorkspaceAutoConfiguration},
- * {@code JiSessionJsonlAutoConfiguration}, {@code JiSkillsAutoConfiguration}, and
+ * {@code JiWorkspaceAutoConfiguration}, {@code JiSkillsAutoConfiguration}, and
  * {@code JiMcpAutoConfiguration}, then exposes an immutable thread-safe singleton {@link Agent}
  * (derivable per request via {@link Agent#toBuilder()}), {@link ModelRegistry},
  * {@link SessionManager}, optional Micrometer {@link Observation} instrumentation, and the
@@ -124,7 +118,7 @@ public class JiAutoConfiguration {
 
         @Bean
         @Order(Ordered.HIGHEST_PRECEDENCE)
-        @ConditionalOnBean(ObservationRegistry.class)
+        @ConditionalOnSingleCandidate(ObservationRegistry.class)
         @ConditionalOnMissingBean(name = "jiObservationInterceptor")
         AgentInterceptor jiObservationInterceptor(ObservationRegistry registry) {
             return AgentInterceptor.aroundRun((call, next) -> Observation.createNotStarted("ji.agent.run", registry)
@@ -239,14 +233,21 @@ public class JiAutoConfiguration {
     @ConditionalOnMissingBean
     SessionManager jiSessionManager(
             Agent agent,
-            SessionStore store,
-            ModelRegistry modelRegistry,
+            ObjectProvider<SessionStore> storeProvider,
+            ObjectProvider<ModelRegistry> modelRegistryProvider,
             JiProperties properties,
             ObjectProvider<SessionEvent.Listener> listeners,
             ObjectProvider<SessionManagerBuilderCustomizer> customizers) {
+        SessionStore store = storeProvider.getIfUnique();
+        if (store == null) {
+            throw new JiConfigurationException(
+                    "Multiple SessionStore beans found and none is @Primary.",
+                    "Mark one SessionStore bean @Primary or define a custom SessionManager bean.");
+        }
         SessionManager.Builder builder = SessionManager.builder(agent, store)
-                .modelRegistry(modelRegistry)
                 .listeners(listeners.orderedStream().toList());
+        ModelRegistry registry = modelRegistryProvider.getIfUnique();
+        if (registry != null) builder.modelRegistry(registry);
         if (properties.session().maxActiveSessions() > 0) {
             builder.maxActiveSessions(properties.session().maxActiveSessions());
         }
@@ -258,7 +259,8 @@ public class JiAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @Conditional(OnMcpServersCondition.class)
+    @Conditional(JiConditions.OnMcpServers.class)
+    @ConditionalOnMissingBean(type = "io.github.bubbletea007.ji.mcp.McpPlugin")
     static class MissingMcpDependencyConfiguration {
 
         @Configuration(proxyBeanMethods = false)
@@ -287,96 +289,25 @@ public class JiAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingClass("io.github.bubbletea007.ji.workspace.Workspace")
-    @Conditional(OnWorkspacePathCondition.class)
+    @Conditional(JiConditions.OnWorkspaceOrSessionDir.class)
     static class MissingWorkspaceDependencyConfiguration {
         MissingWorkspaceDependencyConfiguration() {
             throw JiConfigurationException.missingDependency(
-                    "ji.workspace.path",
+                    "ji.workspace.path / ji.session.dir",
                     "the optional ji-workspace module (io.github.bubbletea007:ji-workspace)",
-                    "Add io.github.bubbletea007:ji-workspace (or umbrella io.github.bubbletea007:ji-agent) to the classpath, or remove ji.workspace.path.");
-        }
-    }
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnMissingClass("io.github.bubbletea007.ji.session.jsonl.JsonlSessionStore")
-    @Conditional(OnSessionDirCondition.class)
-    static class MissingSessionJsonlDependencyConfiguration {
-        MissingSessionJsonlDependencyConfiguration() {
-            throw JiConfigurationException.missingDependency(
-                    "ji.session.dir",
-                    "the optional ji-session-jsonl module (io.github.bubbletea007:ji-session-jsonl)",
-                    "Add io.github.bubbletea007:ji-session-jsonl (or umbrella io.github.bubbletea007:ji-agent) to the classpath, or remove ji.session.dir if using a custom SessionStore.");
+                    "Add io.github.bubbletea007:ji-workspace (or umbrella io.github.bubbletea007:ji-agent) to the classpath, or remove ji.workspace.path and ji.session.dir.");
         }
     }
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingClass("io.github.bubbletea007.ji.skills.Skills")
-    @Conditional(OnSkillsLocationsCondition.class)
+    @Conditional(JiConditions.OnSkillsLocations.class)
     static class MissingSkillsDependencyConfiguration {
         MissingSkillsDependencyConfiguration() {
             throw JiConfigurationException.missingDependency(
                     "ji.skills.locations",
                     "the optional ji-skills module (io.github.bubbletea007:ji-skills)",
                     "Add io.github.bubbletea007:ji-skills (or umbrella io.github.bubbletea007:ji-agent) to the classpath, or remove ji.skills.locations.");
-        }
-    }
-
-    static final class OnSkillsLocationsCondition extends SpringBootCondition {
-        @Override
-        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            List<String> locations = Binder.get(context.getEnvironment())
-                    .bind("ji.skills.locations", Bindable.listOf(String.class))
-                    .orElse(List.of());
-            boolean hasAny = locations.stream().anyMatch(s -> s != null && !s.isBlank());
-            return hasAny
-                    ? ConditionOutcome.match("Configured ji.skills.locations")
-                    : ConditionOutcome.noMatch("No ji.skills.locations configured");
-        }
-    }
-
-    static final class OnWorkspacePathCondition extends SpringBootCondition {
-        @Override
-        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            return isConfigured(context.getEnvironment(), "ji.workspace.path")
-                    ? ConditionOutcome.match("Configured non-blank ji.workspace.path")
-                    : ConditionOutcome.noMatch("ji.workspace.path is absent or blank");
-        }
-    }
-
-    static final class OnSessionDirCondition extends SpringBootCondition {
-        @Override
-        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            return isConfigured(context.getEnvironment(), "ji.session.dir")
-                    ? ConditionOutcome.match("Configured non-blank ji.session.dir")
-                    : ConditionOutcome.noMatch("ji.session.dir is absent or blank");
-        }
-    }
-
-    static final class OnWorkspaceOrSessionDirCondition extends SpringBootCondition {
-        @Override
-        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            boolean workspacePath = isConfigured(context.getEnvironment(), "ji.workspace.path");
-            boolean sessionDir = isConfigured(context.getEnvironment(), "ji.session.dir");
-            return workspacePath || sessionDir
-                    ? ConditionOutcome.match("Configured ji.workspace.path or ji.session.dir")
-                    : ConditionOutcome.noMatch("Neither ji.workspace.path nor ji.session.dir is configured");
-        }
-    }
-
-    private static boolean isConfigured(Environment environment, String key) {
-        String value = environment.getProperty(key);
-        return value != null && !value.isBlank();
-    }
-
-    static final class OnMcpServersCondition extends SpringBootCondition {
-        @Override
-        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            Map<String, Object> servers = Binder.get(context.getEnvironment())
-                    .bind("ji.mcp.servers", Bindable.mapOf(String.class, Object.class))
-                    .orElse(Map.of());
-            return servers.isEmpty()
-                    ? ConditionOutcome.noMatch("No ji.mcp.servers.* entries configured")
-                    : ConditionOutcome.match("Found " + servers.size() + " ji.mcp.servers.* entry(s)");
         }
     }
 
@@ -525,12 +456,13 @@ public class JiAutoConfiguration {
         if (taskDecorators == null) return null;
         List<TaskDecorator> decorators = taskDecorators.orderedStream().toList();
         if (decorators.isEmpty()) return null;
+        ThreadFactory factory = Thread.ofVirtual().name("ji-agent-worker-", 0).factory();
         return task -> {
             Runnable wrapped = task;
             for (int i = decorators.size() - 1; i >= 0; i--) {
                 wrapped = decorators.get(i).decorate(wrapped);
             }
-            Thread.ofVirtual().name("ji-agent-worker").start(wrapped);
+            factory.newThread(wrapped).start();
         };
     }
 }

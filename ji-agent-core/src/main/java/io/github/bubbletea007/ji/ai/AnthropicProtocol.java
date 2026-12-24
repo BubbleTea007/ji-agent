@@ -1,7 +1,11 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.net.URI;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Pattern;
 
 import tools.jackson.databind.JsonNode;
@@ -83,6 +87,10 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
             outputConfig.put(
                     "format",
                     Map.of("type", "json_schema", "schema", js.schema().toMap()));
+        } else if (opts.responseFormat() instanceof ResponseFormat.JsonObject) {
+            throw new JiException(
+                    JiException.Code.INVALID_CONFIG,
+                    "Anthropic Messages API does not support untyped ResponseFormat.JsonObject; use ResponseFormat.JsonSchema instead.");
         }
         if (!outputConfig.isEmpty()) body.put("output_config", outputConfig);
         body.put("messages", mapMessages(ctx.messages(), info.provider()));
@@ -137,7 +145,7 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
             case "message_delta" -> {
                 JsonNode d = ev.path("delta");
                 if (d.hasNonNull("stop_reason")) {
-                    String reason = d.get("stop_reason").asString();
+                    String reason = d.get("stop_reason").asString("");
                     stream.stopStatus(reason);
                     if ("refusal".equals(reason)) {
                         stream.error(d.path("stop_details").path("explanation").asString("Anthropic refused request"));
@@ -199,15 +207,14 @@ final class AnthropicProtocol implements HttpChatModel.Protocol {
                     if (!t.text().isEmpty()) out.add(Map.of("type", "text", "text", sanitize(t.text())));
                 }
                 case Content.Image img -> {
-                    Map<String, Object> source = img.isUrl()
-                            ? Map.of("type", "url", "url", img.data())
-                            : Map.of(
-                                    "type",
-                                    "base64",
-                                    "media_type",
-                                    img.mimeType(),
-                                    "data",
-                                    ProtocolSupport.toRawBase64(img.data()));
+                    Map<String, Object> source;
+                    if (img.isUrl()) {
+                        source = Map.of("type", "url", "url", img.data());
+                    } else {
+                        String mime = img.mimeType().isBlank() ? "image/png" : img.mimeType();
+                        source = Map.of(
+                                "type", "base64", "media_type", mime, "data", ProtocolSupport.toRawBase64(img.data()));
+                    }
                     out.add(Map.of("type", "image", "source", source));
                 }
                 case Content.Document doc -> {

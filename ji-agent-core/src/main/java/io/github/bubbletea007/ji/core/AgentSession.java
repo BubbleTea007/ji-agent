@@ -93,6 +93,41 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         public static ResumeInput empty() {
             return new ResumeInput(List.of(), Map.of());
         }
+
+        public static ResumeInput approve(String toolCallId) {
+            return new ResumeInput(
+                    List.of(), Map.of(Objects.requireNonNull(toolCallId, "toolCallId"), Approval.Decision.approved()));
+        }
+
+        public static ResumeInput approve(String toolCallId, Map<String, Object> modifiedArguments) {
+            return new ResumeInput(
+                    List.of(),
+                    Map.of(
+                            Objects.requireNonNull(toolCallId, "toolCallId"),
+                            Approval.Decision.approved(modifiedArguments)));
+        }
+
+        public static ResumeInput deny(String toolCallId, String reason) {
+            return new ResumeInput(
+                    List.of(),
+                    Map.of(Objects.requireNonNull(toolCallId, "toolCallId"), Approval.Decision.denied(reason)));
+        }
+
+        public static ResumeInput denyAndTerminate(String toolCallId, String reason) {
+            return new ResumeInput(
+                    List.of(),
+                    Map.of(
+                            Objects.requireNonNull(toolCallId, "toolCallId"),
+                            Approval.Decision.deniedAndTerminate(reason)));
+        }
+
+        public static ResumeInput decisions(Map<String, Approval.Decision> decisions) {
+            return new ResumeInput(List.of(), decisions);
+        }
+
+        public static ResumeInput toolResults(List<Message.ToolResult> toolResults) {
+            return new ResumeInput(toolResults, Map.of());
+        }
     }
 
     /** Read-only observer notified after {@link SessionState} has been atomically persisted and updated. */
@@ -671,15 +706,6 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         Lifecycle current = lifecycle.get();
         if (current == CLOSED) throw new IllegalStateException("AgentSession is closed");
         if (current != IDLE) throw new IllegalStateException("AgentSession is already running or mutating");
-    }
-
-    /** Atomically evicts an idle session without emitting a user-visible {@code Closed} event. */
-    public boolean evictIfIdle() {
-        if (!lifecycle.compareAndSet(IDLE, CLOSED)) return false;
-        listeners.clear();
-        stateListeners.clear();
-        history.onEvict();
-        return true;
     }
 
     @Override

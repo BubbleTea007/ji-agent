@@ -35,6 +35,11 @@ final class CrashInjectingSessionStore implements SessionStore {
     }
 
     @Override
+    public SessionData loadSession(String sessionId) {
+        return delegate.loadSession(sessionId);
+    }
+
+    @Override
     public List<SessionEntry> load(String sessionId) {
         return delegate.load(sessionId);
     }

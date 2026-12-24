@@ -2,7 +2,7 @@
 
 [English](spring-boot-3-and-others.md) | **简体中文** | [返回文档中心](../README.zh-CN.md)
 
-虽然自动装配模块 `ji-spring-boot-starter` 面向 **Spring Boot 4.2+** 构建，但 **`ji-agent-core` 以及所有功能扩展模块（`ji-workspace`、`ji-session-jsonl`、`ji-skills`、`ji-agent`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval`）只要求 Java 21+** —— 无论你的存量项目使用 **Spring Boot 3.x**、**Quarkus**、**Micronaut** 还是 **Vert.x**，都可以直接引入并通过 20 行配置无缝运行。
+虽然自动装配模块 `ji-spring-boot-starter` 面向 **Spring Boot 4.2+** 构建，但 **`ji-agent-core` 以及所有功能扩展模块（`ji-workspace`、`ji-skills`、`ji-agent`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval`）只要求 Java 21+** —— 无论你的存量项目使用 **Spring Boot 3.x**、**Quarkus**、**Micronaut** 还是 **Vert.x**，都可以直接引入并通过 20 行配置无缝运行。
 
 ---
 
@@ -17,7 +17,7 @@
 
 ## 1. 在 Spring Boot 3.x 中引入依赖
 
-注意：Spring Boot 3.x 项目**不要**引入 `ji-spring-boot-starter`，直接引入 `ji-agent-core`（以及按需引入 `ji-workspace`、`ji-session-jsonl`、`ji-skills`、`ji-mcp` 或全家桶 `ji-agent` 等模块）：
+注意：Spring Boot 3.x 项目**不要**引入 `ji-spring-boot-starter`，直接引入 `ji-agent-core`（以及按需引入 `ji-workspace`、`ji-skills`、`ji-mcp` 或全家桶 `ji-agent` 等模块）：
 
 ```xml
 <dependency>

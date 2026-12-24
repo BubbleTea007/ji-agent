@@ -96,4 +96,27 @@ final class ProtocolSupport {
                 reas,
                 u.path("total_tokens").asLong(in + out));
     }
+
+    static Map<String, Object> mapOpenAiUser(
+            Message.User u, java.util.function.Function<List<Content>, List<Map<String, Object>>> partMapper) {
+        if (u.content().stream().allMatch(Content.Text.class::isInstance)) {
+            return Map.of("role", "user", "content", JsonCodec.sanitize(u.text()));
+        }
+        return Map.of("role", "user", "content", partMapper.apply(u.content()));
+    }
+
+    static Map<String, Object> openAiJsonSchemaSpec(ChatOptions.ResponseFormat.JsonSchema js, boolean includeType) {
+        boolean strict = js.strict() && js.schema().strictCompatible();
+        return JsonCodec.obj(
+                "type",
+                includeType ? "json_schema" : null,
+                "name",
+                js.name(),
+                "description",
+                js.description() == null || js.description().isBlank() ? null : js.description(),
+                "schema",
+                js.schema().toMap(),
+                "strict",
+                strict);
+    }
 }

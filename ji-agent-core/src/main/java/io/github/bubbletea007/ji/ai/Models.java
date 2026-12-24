@@ -116,6 +116,7 @@ public final class Models {
         private String httpProxy;
         private HttpClient httpClient;
         private Integer defaultMaxTokens;
+        private boolean defaultMaxTokensSet;
         private ChatOptions defaultOptions;
         private int contextWindow;
         private boolean reasoning;
@@ -211,12 +212,14 @@ public final class Models {
 
         public Builder defaultMaxTokens(int value) {
             defaultMaxTokens = value > 0 ? value : null;
+            defaultMaxTokensSet = true;
             return this;
         }
 
         /** Sets default per-request {@link ChatOptions} merged beneath call-time options. */
         public Builder defaultOptions(ChatOptions value) {
             defaultOptions = value;
+            defaultMaxTokensSet = false;
             return this;
         }
 
@@ -254,25 +257,35 @@ public final class Models {
                         JiException.Code.INVALID_CONFIG,
                         "apiMode is only supported for OpenAI models (provider wire: " + wire.defaultProvider + ")");
             }
-            if (httpClient != null) {
-                if (httpProxy != null && !httpProxy.isBlank()) {
-                    throw new JiException(
-                            JiException.Code.INVALID_CONFIG,
-                            "Cannot configure both httpClient and httpProxy; configure proxy on the custom HttpClient instead.");
-                }
-                if (httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
-                    throw new JiException(
-                            JiException.Code.INVALID_CONFIG,
-                            "Custom HttpClient must use Redirect.NEVER to prevent leaking API credentials across HTTP redirects (found: "
-                                    + httpClient.followRedirects() + ").");
-                }
+            if (httpClient != null && httpProxy != null && !httpProxy.isBlank()) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "Cannot configure both httpClient and httpProxy; configure proxy on the custom HttpClient instead.");
             }
             String p = (provider == null || provider.isBlank()) ? wire.defaultProvider : provider;
             ModelInfo info = new ModelInfo(p, model, contextWindow, reasoning);
             String url = (baseUrl == null || baseUrl.isBlank()) ? wire.defaultBaseUrl : baseUrl;
+            try {
+                URI parsed = URI.create(url.trim());
+                String scheme = parsed.getScheme();
+                if (scheme == null
+                        || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                        || parsed.getHost() == null) {
+                    throw new JiException(
+                            JiException.Code.INVALID_CONFIG,
+                            "Invalid baseUrl (expected http/https URL with host): " + SecretRedactor.redactUrl(url));
+                }
+            } catch (IllegalArgumentException e) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG, "Invalid baseUrl: " + SecretRedactor.redactUrl(url), e);
+            }
             Supplier<String> keySup = apiKeySupplier != null ? apiKeySupplier : () -> null;
             ChatOptions effectiveDefaults = defaultOptions != null ? defaultOptions : ChatOptions.defaults();
-            if (defaultMaxTokens != null && effectiveDefaults.maxTokens() == null) {
+            if (defaultMaxTokensSet) {
+                effectiveDefaults = effectiveDefaults.toBuilder()
+                        .maxTokens(defaultMaxTokens)
+                        .build();
+            } else if (defaultMaxTokens != null && effectiveDefaults.maxTokens() == null) {
                 effectiveDefaults = effectiveDefaults.toBuilder()
                         .maxTokens(defaultMaxTokens)
                         .build();

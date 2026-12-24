@@ -3,6 +3,7 @@ package io.github.bubbletea007.ji.mcp;
 import java.net.http.HttpClient;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -11,6 +12,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
+import javax.net.ssl.SSLException;
 
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -30,7 +33,6 @@ import tools.jackson.databind.json.JsonMapper;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
-import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.core.AgentTool;
 
@@ -41,6 +43,10 @@ import io.github.bubbletea007.ji.core.AgentTool;
  */
 final class SdkMcpConnection {
     private static final int MAX_TOOL_PAGES = 100;
+    private static final Pattern NON_RETRYABLE_STATUS_OR_ERROR =
+            Pattern.compile("\\b(401|403|500|502|503|504)\\b|unauthorized|forbidden|connection refused|timed out");
+    private static final Pattern PROTOCOL_REJECTION = Pattern.compile(
+            "-32601|method not found|not implemented|unknown method|unsupported protocol|does not support.{0,20}initialize|rejects initialize|\\b(404|405|406|415|501)\\b");
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final McpJsonMapper JSON = new JacksonMcpJsonMapper(MAPPER);
     private static final String CLIENT_VERSION = resolveVersion();
@@ -73,38 +79,44 @@ final class SdkMcpConnection {
     }
 
     /**
-     * Narrow fallback heuristic for {@link McpConnection.Protocol#AUTO}: skip redundant stateless
-     * retry on cancellation, auth failures (401/403), timeouts, or connection refusal.
+     * Narrow allowlist for {@link McpConnection.Protocol#AUTO}: fall back to stateless
+     * {@code 2026-07-28} only when the server explicitly rejects the {@code initialize} handshake
+     * (never on cancellation, config/launch errors, TLS, 401/403, 5xx, timeouts, or connection refusal).
      */
     static boolean shouldFallbackToStateless(Throwable error) {
-        if (error instanceof JiException je && je.is(JiException.Code.ABORTED)) return false;
+        if (error instanceof JiException je
+                && (je.is(JiException.Code.ABORTED) || je.is(JiException.Code.INVALID_CONFIG))) {
+            return false;
+        }
+        boolean sawProtocolRejection = false;
         for (Throwable cur = error; cur != null; cur = cur.getCause()) {
             if (cur instanceof java.net.ConnectException
                     || cur instanceof java.net.UnknownHostException
                     || cur instanceof java.net.http.HttpConnectTimeoutException
-                    || cur instanceof java.util.concurrent.TimeoutException) {
+                    || cur instanceof java.util.concurrent.TimeoutException
+                    || cur instanceof SSLException) {
                 return false;
             }
             String msg = cur.getMessage();
             if (msg != null) {
                 String lower = msg.toLowerCase(Locale.ROOT);
-                if (lower.contains("401")
-                        || lower.contains("403")
-                        || lower.contains("unauthorized")
-                        || lower.contains("forbidden")
-                        || lower.contains("connection refused")
-                        || lower.contains("timed out")) {
+                if (NON_RETRYABLE_STATUS_OR_ERROR.matcher(lower).find()) {
                     return false;
+                }
+                if (PROTOCOL_REJECTION.matcher(lower).find()) {
+                    sawProtocolRejection = true;
                 }
             }
         }
-        return true;
+        return sawProtocolRejection;
     }
 
     private static McpConnection connectSession(McpConnection.ServerConfig config, CancellationToken cancel) {
+        McpClientTransport transport = null;
         McpSyncClient client = null;
         try {
-            McpSyncClient built = McpClient.sync(buildLegacyTransport(config))
+            transport = buildLegacyTransport(config);
+            McpSyncClient built = McpClient.sync(transport)
                     .requestTimeout(config.timeout())
                     .clientInfo(McpSchema.Implementation.builder("ji-agent", CLIENT_VERSION)
                             .build())
@@ -116,9 +128,11 @@ final class SdkMcpConnection {
             });
         } catch (JiException je) {
             if (client != null) closeQuietly(client::closeGracefully);
+            else if (transport != null) closeQuietly(transport::closeGracefully);
             throw je;
         } catch (RuntimeException error) {
             if (client != null) closeQuietly(client::closeGracefully);
+            else if (transport != null) closeQuietly(transport::closeGracefully);
             throw new JiException(
                     JiException.Code.TOOL, "Failed to initialize MCP server '" + config.name() + "'", error);
         }
@@ -131,17 +145,18 @@ final class SdkMcpConnection {
                     List<McpConnection.ToolDef> defs = r.tools() == null
                             ? List.of()
                             : r.tools().stream()
-                                    .map(t -> new McpConnection.ToolDef(
-                                            t.name(),
-                                            t.description(),
-                                            Schema.fromMap(t.inputSchema()),
-                                            t.annotations() == null
-                                                    ? AgentTool.Annotations.UNTRUSTED
-                                                    : mapAnnotations(
-                                                            t.annotations().readOnlyHint(),
-                                                            t.annotations().destructiveHint(),
-                                                            t.annotations().idempotentHint(),
-                                                            t.annotations().openWorldHint())))
+                                    .map(t -> {
+                                        var a = t.annotations();
+                                        return buildToolDef(
+                                                t.name(),
+                                                t.description(),
+                                                t.inputSchema(),
+                                                a == null ? null : a.readOnlyHint(),
+                                                a == null ? null : a.destructiveHint(),
+                                                a == null ? null : a.idempotentHint(),
+                                                a == null ? null : a.openWorldHint(),
+                                                a != null);
+                                    })
                                     .toList();
                     return new Page(defs, r.nextCursor());
                 },
@@ -195,17 +210,18 @@ final class SdkMcpConnection {
                     List<McpConnection.ToolDef> defs = r.tools() == null
                             ? List.of()
                             : r.tools().stream()
-                                    .map(t -> new McpConnection.ToolDef(
-                                            t.name(),
-                                            t.description(),
-                                            Schema.fromMap(t.inputSchema()),
-                                            t.annotations() == null
-                                                    ? AgentTool.Annotations.UNTRUSTED
-                                                    : mapAnnotations(
-                                                            t.annotations().readOnlyHint(),
-                                                            t.annotations().destructiveHint(),
-                                                            t.annotations().idempotentHint(),
-                                                            t.annotations().openWorldHint())))
+                                    .map(t -> {
+                                        var a = t.annotations();
+                                        return buildToolDef(
+                                                t.name(),
+                                                t.description(),
+                                                t.inputSchema(),
+                                                a == null ? null : a.readOnlyHint(),
+                                                a == null ? null : a.destructiveHint(),
+                                                a == null ? null : a.idempotentHint(),
+                                                a == null ? null : a.openWorldHint(),
+                                                a != null);
+                                    })
                                     .toList();
                     return new Page(defs, r.nextCursor());
                 },
@@ -353,15 +369,7 @@ final class SdkMcpConnection {
                 if (er.resource() instanceof McpSchema.TextResourceContents trc) {
                     blocks.add(new Content.Text(trc.text()));
                 } else if (er.resource() instanceof McpSchema.BlobResourceContents brc) {
-                    String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
-                    if ("application/pdf".equalsIgnoreCase(mime)
-                            && brc.blob() != null
-                            && !brc.blob().isBlank()) {
-                        blocks.add(new Content.Document(brc.blob(), mime, ""));
-                    } else {
-                        int len = brc.blob() != null ? brc.blob().length() : 0;
-                        blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
-                    }
+                    blocks.add(mapBlobResource(brc.mimeType(), brc.blob()));
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
@@ -388,15 +396,7 @@ final class SdkMcpConnection {
                 if (er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.TextResourceContents trc) {
                     blocks.add(new Content.Text(trc.text()));
                 } else if (er.resource() instanceof io.modelcontextprotocol.modern.McpSchema.BlobResourceContents brc) {
-                    String mime = brc.mimeType() != null ? brc.mimeType() : "application/octet-stream";
-                    if ("application/pdf".equalsIgnoreCase(mime)
-                            && brc.blob() != null
-                            && !brc.blob().isBlank()) {
-                        blocks.add(new Content.Document(brc.blob(), mime, ""));
-                    } else {
-                        int len = brc.blob() != null ? brc.blob().length() : 0;
-                        blocks.add(Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]"));
-                    }
+                    blocks.add(mapBlobResource(brc.mimeType(), brc.blob()));
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
@@ -410,9 +410,43 @@ final class SdkMcpConnection {
         return blocks;
     }
 
+    private static McpConnection.ToolDef buildToolDef(
+            String name,
+            String description,
+            Map<String, Object> inputSchema,
+            Boolean readOnly,
+            Boolean destructive,
+            Boolean idempotent,
+            Boolean openWorld,
+            boolean hasAnnotations) {
+        return new McpConnection.ToolDef(
+                name,
+                description,
+                Schema.fromMap(inputSchema),
+                hasAnnotations
+                        ? mapAnnotations(readOnly, destructive, idempotent, openWorld)
+                        : AgentTool.Annotations.UNTRUSTED);
+    }
+
+    private static Content mapBlobResource(String mimeType, String blob) {
+        String mime = mimeType != null ? mimeType : "application/octet-stream";
+        if ("application/pdf".equalsIgnoreCase(mime) && blob != null && !blob.isBlank()) {
+            return new Content.Document(blob, mime, "");
+        }
+        int len = blob != null ? blob.length() : 0;
+        return Content.text("[binary resource: " + mime + " (" + len + " base64 chars)]");
+    }
+
     private static Map<String, Object> toStructuredMap(Object value) {
         if (value == null) return null;
-        return value instanceof Map<?, ?> ? JsonCodec.toMap(value) : Map.of("value", value);
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new LinkedHashMap<>(map.size());
+            map.forEach((k, v) -> {
+                if (k != null) copy.put(String.valueOf(k), v);
+            });
+            return copy;
+        }
+        return Map.of("value", value);
     }
 
     /**
@@ -441,7 +475,7 @@ final class SdkMcpConnection {
             case McpConnection.ServerConfig.Stdio stdio -> new StdioClientTransport(buildServerParameters(stdio), JSON);
             case McpConnection.ServerConfig.Http http -> {
                 var reqBuilder = java.net.http.HttpRequest.newBuilder();
-                http.headers().forEach(reqBuilder::header);
+                http.headers().forEach(reqBuilder::setHeader);
                 var tb = HttpClientStreamableHttpTransport.builder(http.url())
                         .clientBuilder(HttpClient.newBuilder()
                                 .connectTimeout(http.timeout())

@@ -14,7 +14,7 @@
 |---|---|---|
 | **常规后端微服务 Agent**：调用 Java/DB/HTTP `@Tool`、结构化输出、多轮会话、`ToolSearch`、`Compactor`、`Subagents` | `ji-agent-core` | **仅 1 个**：Jackson 3 (`tools.jackson.core:jackson-databind`) |
 | **本地工作区文件与命令工具**：受限文件工具（`read`/`write`/`edit`/`grep`）、`bash`、`CommandRunner` + `SandboxPolicy`、`AGENTS.md` | `ji-workspace` | 无新增三方依赖 |
-| **本地文件会话存储**：带崩溃尾行自愈与跨进程锁的 `JsonlSessionStore` | `ji-session-jsonl` | 无新增三方依赖 |
+| **本地文件会话存储**：带崩溃尾行自愈与跨进程锁的 `JsonlSessionStore` | `ji-workspace` | 无新增三方依赖 |
 | **Agent Skills (`SKILL.md`)**：三层渐进式披露（`Skills`、`SkillSources`、BM25 `search_skills`） | `ji-skills` | `org.snakeyaml:snakeyaml-engine` 3.0+ (Apache-2.0) |
 | **一站式全家桶**：同时需要 `core` + `workspace` + `session-jsonl` + `skills` | `ji-agent` | 零源码聚合包（传递 `ji-skills` 的 `snakeyaml-engine`） |
 | **复杂批量工具编排**：让模型写沙箱 ES2024 脚本（`Promise.all` 并发过滤，中间数据不进上下文） | `ji-codemode` | GraalJS Community 25.6+ (MIT / UPL-1.0) |

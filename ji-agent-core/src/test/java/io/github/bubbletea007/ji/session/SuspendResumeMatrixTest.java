@@ -553,13 +553,13 @@ class SuspendResumeMatrixTest {
         SessionStore delegate = SessionStore.inMemory();
         SessionStore store = new SessionStore() {
             @Override
-            public List<SessionEntry> load(String sessionId) {
-                return delegate.load(sessionId);
+            public SessionData loadSession(String sessionId) {
+                return delegate.loadSession(sessionId);
             }
 
             @Override
-            public void append(String sessionId, SessionEntry entry) {
-                delegate.append(sessionId, entry);
+            public void appendAll(String sessionId, List<? extends SessionEntry> entries) {
+                delegate.appendAll(sessionId, entries);
             }
 
             @Override

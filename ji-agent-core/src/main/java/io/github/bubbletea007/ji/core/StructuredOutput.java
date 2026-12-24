@@ -40,17 +40,54 @@ final class StructuredOutput {
         ChatOptions options = base.options();
         List<AgentTool<?>> tools = new ArrayList<>(base.extraTools());
         if (mode == OutputMode.FINAL_TOOL) {
-            tools.add(AgentTool.ofMap(
-                            TOOL_NAME,
-                            "Submit final structured output matching the schema.",
-                            format.schema(),
-                            format.strict(),
-                            (in, ctx) -> {
-                                T parsed = outputType.parseMap(in);
-                                captured.set(parsed);
-                                return ToolResult.terminating(JsonCodec.write(parsed), parsed);
-                            })
-                    .readOnly());
+            AgentTool<java.util.Map<String, Object>> baseTool = AgentTool.ofMap(
+                    TOOL_NAME,
+                    "Submit final structured output matching the schema.",
+                    format.schema(),
+                    format.strict(),
+                    (in, ctx) -> {
+                        T parsed = outputType.parseMap(in);
+                        captured.set(parsed);
+                        return ToolResult.terminating(JsonCodec.write(parsed), parsed);
+                    });
+            tools.add(
+                    new AgentTool<java.util.Map<String, Object>>() {
+                        @Override
+                        public String name() {
+                            return baseTool.name();
+                        }
+
+                        @Override
+                        public String description() {
+                            return baseTool.description();
+                        }
+
+                        @Override
+                        public io.github.bubbletea007.ji.ai.Schema parameters() {
+                            return baseTool.parameters();
+                        }
+
+                        @Override
+                        public boolean strict() {
+                            return baseTool.strict();
+                        }
+
+                        @Override
+                        public boolean isSynthetic() {
+                            return true;
+                        }
+
+                        @Override
+                        public java.util.Map<String, Object> decodeInput(java.util.Map<String, Object> arguments) {
+                            return baseTool.decodeInput(arguments);
+                        }
+
+                        @Override
+                        public ToolResult execute(java.util.Map<String, Object> input, Context context)
+                                throws Exception {
+                            return baseTool.execute(input, context);
+                        }
+                    }.readOnly());
         } else {
             options = (options == null ? ChatOptions.defaults() : options)
                     .toBuilder().responseFormat(format).build();

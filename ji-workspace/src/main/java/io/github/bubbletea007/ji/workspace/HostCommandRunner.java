@@ -8,6 +8,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -55,14 +56,15 @@ final class HostCommandRunner implements CommandRunner {
         }
 
         Process process = null;
+        AtomicBoolean readerClosed = new AtomicBoolean();
+        CompletableFuture<String> outputFuture = new CompletableFuture<>();
         try {
             process = builder.start();
             Process started = process;
             OutputCapture capture = new OutputCapture();
-            CompletableFuture<String> outputFuture = new CompletableFuture<>();
             Thread.ofVirtual().name("ji-bash-reader").start(() -> {
                 try {
-                    readCappedStream(started, capture, progress);
+                    readCappedStream(started, capture, progress, readerClosed);
                 } finally {
                     outputFuture.complete(capture.snapshot());
                 }
@@ -90,6 +92,14 @@ final class HostCommandRunner implements CommandRunner {
         } catch (IOException e) {
             if (process != null) killProcessTree(process);
             throw new JiException(JiException.Code.TOOL, "Failed to execute command: " + e.getMessage(), e);
+        } finally {
+            readerClosed.set(true);
+            if (process != null && !outputFuture.isDone()) {
+                try {
+                    process.getInputStream().close();
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -101,13 +111,14 @@ final class HostCommandRunner implements CommandRunner {
         }
     }
 
-    private static void readCappedStream(Process process, OutputCapture capture, Consumer<String> progress) {
+    private static void readCappedStream(
+            Process process, OutputCapture capture, Consumer<String> progress, AtomicBoolean readerClosed) {
         try (InputStreamReader reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
             char[] chunk = new char[4096];
             int read;
             while ((read = reader.read(chunk)) != -1) {
                 String emitted = capture.append(chunk, read);
-                if (emitted != null && progress != null) {
+                if (emitted != null && progress != null && !readerClosed.get()) {
                     try {
                         progress.accept(emitted);
                     } catch (RuntimeException ignored) {
@@ -122,15 +133,23 @@ final class HostCommandRunner implements CommandRunner {
 
     private static void killProcessTree(Process process) {
         try {
+            process.destroyForcibly();
+        } catch (Exception ignored) {
+        }
+        try {
             process.descendants().forEach(ProcessHandle::destroyForcibly);
         } catch (Exception ignored) {
             // Best effort.
         }
-        process.destroyForcibly();
         try {
             process.getInputStream().close();
         } catch (IOException ignored) {
             // Best effort to unblock reader thread if a reparented grandchild inherited stdout.
+        }
+        try {
+            process.waitFor(200, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -142,9 +161,12 @@ final class HostCommandRunner implements CommandRunner {
             int remaining = MAX_OUTPUT_CHARS - buffer.length();
             if (remaining > 0) {
                 int take = Math.min(remaining, read);
+                if (take > 0 && take < read && Character.isHighSurrogate(chunk[take - 1])) {
+                    take--;
+                }
                 buffer.append(chunk, 0, take);
                 dropped += read - take;
-                return new String(chunk, 0, take);
+                return take > 0 ? new String(chunk, 0, take) : null;
             }
             dropped += read;
             return null;

@@ -285,6 +285,11 @@ public interface AgentTool<I> {
         return true;
     }
 
+    /** True for internal SDK-synthesized control tools (such as structured-output submission). */
+    default boolean isSynthetic() {
+        return false;
+    }
+
     default ToolConcurrency concurrency() {
         return ToolConcurrency.AUTO;
     }
@@ -448,12 +453,26 @@ record DefaultTool<I>(
         String description,
         Schema parameters,
         boolean strict,
+        boolean synthetic,
         AgentTool.ToolConcurrency concurrency,
         AgentTool.Metadata metadata,
         Function<Map<String, Object>, I> decoder,
         AgentTool.Handler<I> handler,
         Function<Map<String, Object>, Map<String, Object>> preparer)
         implements AgentTool<I> {
+
+    DefaultTool(
+            String name,
+            String description,
+            Schema parameters,
+            boolean strict,
+            AgentTool.ToolConcurrency concurrency,
+            AgentTool.Metadata metadata,
+            Function<Map<String, Object>, I> decoder,
+            AgentTool.Handler<I> handler,
+            Function<Map<String, Object>, Map<String, Object>> preparer) {
+        this(name, description, parameters, strict, false, concurrency, metadata, decoder, handler, preparer);
+    }
 
     DefaultTool {
         metadata = metadata == null ? Metadata.DEFAULT : metadata;
@@ -463,18 +482,33 @@ record DefaultTool<I>(
             AgentTool<I> base, boolean strict, AgentTool.ToolConcurrency concurrency, AgentTool.Metadata meta) {
         if (base instanceof DefaultTool<I> d) {
             return new DefaultTool<>(
-                    d.name, d.description, d.parameters, strict, concurrency, meta, d.decoder, d.handler, d.preparer);
+                    d.name,
+                    d.description,
+                    d.parameters,
+                    strict,
+                    d.synthetic,
+                    concurrency,
+                    meta,
+                    d.decoder,
+                    d.handler,
+                    d.preparer);
         }
         return new DefaultTool<>(
                 base.name(),
                 base.description(),
                 base.parameters(),
                 strict,
+                base.isSynthetic(),
                 concurrency,
                 meta,
                 base::decodeInput,
                 base::execute,
                 base::prepareArguments);
+    }
+
+    @Override
+    public boolean isSynthetic() {
+        return synthetic;
     }
 
     @Override

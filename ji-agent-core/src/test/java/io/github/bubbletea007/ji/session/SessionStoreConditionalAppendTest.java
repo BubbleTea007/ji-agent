@@ -54,12 +54,12 @@ class SessionStoreConditionalAppendTest {
     void defaultStoreFailsClosed() {
         SessionStore legacy = new SessionStore() {
             @Override
-            public List<SessionEntry> load(String sessionId) {
-                return List.of();
+            public SessionData loadSession(String sessionId) {
+                return new SessionData(java.util.Optional.empty(), List.of());
             }
 
             @Override
-            public void append(String sessionId, SessionEntry entry) {}
+            public void appendAll(String sessionId, List<? extends SessionEntry> entries) {}
 
             @Override
             public void delete(String sessionId) {}

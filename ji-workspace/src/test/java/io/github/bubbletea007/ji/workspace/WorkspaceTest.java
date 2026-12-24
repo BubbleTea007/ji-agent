@@ -191,7 +191,7 @@ class WorkspaceTest {
         assertThat(prompt).contains("Base.").contains("Child rule.").doesNotContain("PARENT_SECRET_RULE");
 
         Workspace nested = ws.resolve("sub");
-        assertThat(nested.path()).isEqualTo(childDir.resolve("sub"));
+        assertThat(nested.path()).isEqualTo(childDir.toRealPath().resolve("sub"));
         assertThatThrownBy(() -> ws.resolve("../escape")).isInstanceOf(IllegalArgumentException.class);
 
         // Workspace.offloadToolOutput writes to .ji/artifacts/ and returns a workspace-relative path.

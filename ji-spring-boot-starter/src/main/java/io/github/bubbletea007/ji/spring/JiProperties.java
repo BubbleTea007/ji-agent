@@ -169,6 +169,16 @@ public record JiProperties(
             type = type == null ? ModelType.OPENAI : type;
             headers = copyOrdered(headers);
             extraBody = JsonCodec.deepCopyMap(extraBody);
+            if (defaultMaxTokens != null && defaultMaxTokens <= 0) {
+                throw new JiConfigurationException(
+                        "ji.models.*.default-max-tokens must be > 0 (was " + defaultMaxTokens + ").",
+                        "Set ji.models.<name>.default-max-tokens to a positive integer or omit it.");
+            }
+            if (contextWindow != null && contextWindow <= 0) {
+                throw new JiConfigurationException(
+                        "ji.models.*.context-window must be > 0 (was " + contextWindow + ").",
+                        "Set ji.models.<name>.context-window to a positive integer or omit it.");
+            }
             if (maxRetries < 0) {
                 throw new JiConfigurationException(
                         "ji.models.*.max-retries must be >= 0 (was " + maxRetries + ").",
@@ -250,9 +260,13 @@ public record JiProperties(
                         "ji.session.compaction.keep-recent-tokens must be >= 0 (was " + keepRecentTokens + ").",
                         "Set ji.session.compaction.keep-recent-tokens to 0 or a positive integer.");
             }
+            if (contextWindow != null && contextWindow <= 0) {
+                throw new JiConfigurationException(
+                        "ji.session.compaction.context-window must be > 0 (was " + contextWindow + ").",
+                        "Set ji.session.compaction.context-window to a positive integer or omit it.");
+            }
         }
     }
-
     /**
      * Optional declarative MCP client plugin settings (ji.mcp.*).
      *
@@ -268,10 +282,10 @@ public record JiProperties(
             @DefaultValue("false") boolean trustAnnotations) {
         public McpProps {
             servers = copyOrdered(servers);
-            if (maxOutputChars < 0) {
+            if (maxOutputChars != 0 && maxOutputChars < 32) {
                 throw new JiConfigurationException(
-                        "ji.mcp.max-output-chars must be >= 0 (was " + maxOutputChars + ").",
-                        "Set ji.mcp.max-output-chars to 0 (unlimited) or a positive integer.");
+                        "ji.mcp.max-output-chars must be 0 (unlimited) or >= 32 (was " + maxOutputChars + ").",
+                        "Set ji.mcp.max-output-chars to 0 (unlimited) or at least 32.");
             }
         }
     }
@@ -302,6 +316,11 @@ public record JiProperties(
             env = copyOrdered(env);
             headers = copyOrdered(headers);
             protocol = protocol == null ? McpProtocol.AUTO : protocol;
+            if (timeout != null && (timeout.isZero() || timeout.isNegative())) {
+                throw new JiConfigurationException(
+                        "ji.mcp.servers.*.timeout must be positive (was " + timeout + ").",
+                        "Set ji.mcp.servers.<name>.timeout to a positive duration (e.g. 30s) or omit it.");
+            }
         }
 
         @Override
@@ -426,6 +445,16 @@ public record JiProperties(
                 throw new JiConfigurationException(
                         "ji.agent.max-handoffs must be >= 0 (was " + maxHandoffs + ").",
                         "Set ji.agent.max-handoffs to 0 (unlimited) or a positive integer.");
+            }
+            if (runTimeout != null && (runTimeout.isZero() || runTimeout.isNegative())) {
+                throw new JiConfigurationException(
+                        "ji.agent.run-timeout must be positive (was " + runTimeout + ").",
+                        "Set ji.agent.run-timeout to a positive duration (e.g. 60s) or omit it.");
+            }
+            if (maxTokens != null && maxTokens <= 0) {
+                throw new JiConfigurationException(
+                        "ji.agent.max-tokens must be > 0 (was " + maxTokens + ").",
+                        "Set ji.agent.max-tokens to a positive integer or omit it.");
             }
             if (maxTotalTokens < 0) {
                 throw new JiConfigurationException(

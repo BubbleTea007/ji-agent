@@ -1,7 +1,6 @@
 package io.github.bubbletea007.ji.middleware;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -9,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -30,6 +30,7 @@ import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.core.RunContext;
 import io.github.bubbletea007.ji.core.ToolResult;
 
@@ -146,12 +147,12 @@ public final class Interceptors {
                         String trimmed = (violation == null || violation.isBlank()) ? null : violation.trim();
                         verdict.complete(trimmed);
                         if (trimmed != null) call.cancellation().cancel();
-                    } catch (Throwable t) {
+                    } catch (Exception e) {
                         if (call.cancellation().isCancelled()) {
                             verdict.complete(null);
                             return;
                         }
-                        String reason = "Input guard failed: " + messageOf(t);
+                        String reason = "Input guard failed: " + messageOf(e);
                         verdict.complete(reason);
                         call.cancellation().cancel();
                     } finally {
@@ -274,7 +275,16 @@ public final class Interceptors {
 
         ReentrantLock lock = new ReentrantLock();
         long ttlNanos = ttl.toNanos();
-        Map<String, Long> invalidationGen = new ConcurrentHashMap<>();
+        RunContext.Key<String> ephemeralScopeKey = RunContext.Key.local("ji.cache.scope");
+        int maxGenEntries = Math.max(64, maxEntries * 4);
+        LinkedHashMap<String, Long> invalidationGen = new LinkedHashMap<>(16, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                return size() > maxGenEntries;
+            }
+        };
         LinkedHashMap<CacheKey, CachedEntry> lru = new LinkedHashMap<>(16, 0.75f, true) {
             private static final long serialVersionUID = 1L;
 
@@ -287,7 +297,7 @@ public final class Interceptors {
         return AgentInterceptor.aroundTool((call, next) -> {
             String scope = call.sessionId() != null
                     ? call.sessionId()
-                    : "ephemeral:" + System.identityHashCode(call.context());
+                    : call.context().computeIfAbsent(ephemeralScopeKey, () -> "ephemeral:" + UUID.randomUUID());
             boolean isCacheable = cacheable.test(call);
             if (!isCacheable) {
                 lock.lock();
@@ -342,7 +352,7 @@ public final class Interceptors {
                 : rejectionMessage;
         RunContext.Key<Set<String>> key = RunContext.Key.local("ji.toolPolicy");
         return AgentInterceptor.aroundTool((call, next) -> {
-            if ("ji_structured_output".equals(call.toolCall().name())) {
+            if (call.tool() != null && call.tool().isSynthetic()) {
                 return next.proceed(call);
             }
             Set<String> completed = call.context().computeIfAbsent(key, ConcurrentHashMap::newKeySet);
@@ -381,27 +391,26 @@ public final class Interceptors {
             throw new IllegalArgumentException("timeBudget must be positive");
         }
         String prompt = (wrapUpPrompt == null || wrapUpPrompt.isBlank()) ? DEFAULT_SOFT_LANDING_PROMPT : wrapUpPrompt;
-        RunContext.Key<Instant> startKey = RunContext.Key.local("ji.softLanding.start");
+        RunContext.Key<Long> startKey = RunContext.Key.local("ji.softLanding.startNanos");
         return new AgentInterceptor() {
             @Override
             public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
-                call.context().set(startKey, Instant.now());
+                call.context().set(startKey, System.nanoTime());
                 return next.proceed(call);
             }
 
             @Override
             public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
                 boolean turnHit = turnBudget > 0 && call.turn() >= turnBudget;
-                Instant started = call.context().get(startKey);
-                boolean timeHit = timeBudget != null
-                        && started != null
-                        && !Duration.between(started, Instant.now())
-                                .minus(timeBudget)
-                                .isNegative();
+                Long started = call.context().get(startKey);
+                boolean timeHit =
+                        timeBudget != null && started != null && (System.nanoTime() - started) >= timeBudget.toNanos();
                 if (!turnHit && !timeHit) return next.proceed(call);
                 List<Message> updated = new ArrayList<>(call.request().prompt().messages());
                 updated.add(Message.user(prompt));
-                ModelCall landed = call.withTools(List.of());
+                List<AgentTool<?>> preserved =
+                        call.tools().stream().filter(AgentTool::isSynthetic).toList();
+                ModelCall landed = call.withTools(preserved);
                 landed = landed.withRequest(
                         landed.request().withPrompt(landed.request().prompt().withMessages(updated)));
                 return next.proceed(landed);
@@ -526,7 +535,14 @@ public final class Interceptors {
         int keep = maxChars - marker.length();
         int head = (keep * 2) / 3;
         int tail = keep - head;
-        return text.substring(0, head) + marker + text.substring(text.length() - tail);
+        if (head > 0 && head < text.length() && Character.isHighSurrogate(text.charAt(head - 1))) {
+            head--;
+        }
+        int tailStart = text.length() - tail;
+        if (tailStart > 0 && tailStart < text.length() && Character.isLowSurrogate(text.charAt(tailStart))) {
+            tailStart++;
+        }
+        return text.substring(0, head) + marker + text.substring(tailStart);
     }
 
     private static String messageOf(Throwable t) {

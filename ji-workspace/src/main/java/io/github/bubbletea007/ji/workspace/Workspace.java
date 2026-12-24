@@ -23,9 +23,9 @@ import io.github.bubbletea007.ji.middleware.Interceptors;
  * explicitly via {@link #allTools(Path)} or {@link #withTools(ToolsMode)} ({@link ToolsMode#ALL})
  * to expose {@code write}, {@code edit}, and {@code bash}.
  *
- * <p><b>Decoupled persistence &amp; skills:</b> Local JSONL persistence lives in {@code ji-session-jsonl}
- * ({@code JsonlSessionStore}) and Agent Skills live in {@code ji-skills} ({@code Skills} /
- * {@code SkillSources}). Compose them explicitly alongside {@code Workspace} when needed.
+ * <p><b>Persistence &amp; skills:</b> Local JSONL persistence ({@link JsonlSessionStore}) is bundled
+ * in this module; Agent Skills live in {@code ji-skills} ({@code Skills} / {@code SkillSources}).
+ * Compose them explicitly alongside {@code Workspace} when needed.
  */
 public final class Workspace implements AgentPlugin {
     private static final Pattern VALID_CHILD_NAME = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?");
@@ -173,8 +173,9 @@ public final class Workspace implements AgentPlugin {
             throw new IllegalArgumentException(
                     "Invalid workspace name (allowed [A-Za-z0-9._-], no leading/trailing punctuation): " + name);
         }
+        Path childPath = WorkspaceFs.resolve(config.path(), name, true);
         return new Workspace(new Config(
-                config.path().resolve(name),
+                childPath,
                 config.toolsMode(),
                 config.confine(),
                 config.loadResources(),
@@ -206,9 +207,13 @@ public final class Workspace implements AgentPlugin {
     }
 
     private static String sanitizeFilename(String raw) {
-        if (raw == null || raw.isBlank()) return "output";
+        if (raw == null || raw.isBlank()) {
+            return "output-" + Integer.toHexString(System.identityHashCode(new Object()));
+        }
         String cleaned = raw.replaceAll("[^a-zA-Z0-9._-]", "_");
-        return cleaned.length() <= 64 ? cleaned : cleaned.substring(0, 64);
+        if (cleaned.length() <= 64) return cleaned;
+        String hash = Integer.toHexString(raw.hashCode());
+        return cleaned.substring(0, 64 - 1 - hash.length()) + "-" + hash;
     }
 
     @Override

@@ -20,9 +20,9 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentSession;
 import io.github.bubbletea007.ji.core.AgentTool;
 import io.github.bubbletea007.ji.session.SessionManager;
-import io.github.bubbletea007.ji.session.jsonl.JsonlSessionStore;
 import io.github.bubbletea007.ji.skills.SkillSources;
 import io.github.bubbletea007.ji.skills.Skills;
+import io.github.bubbletea007.ji.workspace.JsonlSessionStore;
 import io.github.bubbletea007.ji.workspace.Workspace;
 
 import static org.assertj.core.api.Assertions.assertThat;

@@ -8,7 +8,7 @@
 
 ## 1. 受限工作区 `Workspace` 与容器级 `CommandRunner`（`ji-workspace`）
 
-`Workspace` 实现了 `AgentPlugin`，一行代码挂载受限文件工具、可插拔 `CommandRunner` / `SandboxPolicy` 并自动加载根目录 `AGENTS.md` / `CLAUDE.md`（如需本地 JSONL 会话持久化或 `SKILL.md` 技能发现，可按需搭配 `ji-session-jsonl` / `ji-skills`，或直接引入 `ji-agent` 全家桶）：
+`Workspace` 实现了 `AgentPlugin`，一行代码挂载受限文件工具、可插拔 `CommandRunner` / `SandboxPolicy`、自动加载根目录 `AGENTS.md` / `CLAUDE.md` 并内置 `JsonlSessionStore`（如需 `SKILL.md` 技能发现，可按需搭配 `ji-skills`，或直接引入 `ji-agent` 全家桶）：
 
 * **安全默认 `Workspace.of(root)` 为只读模式（`READ_ONLY` + `confine = true`）**：仅暴露 `read`（支持文本切片与图片读取）、`ls`、`find`、`grep`（自动遵守 `.gitignore` 且经 `BoundedRegex` 防正则回溯攻击），严格拦截 `..` 路径穿越与软链接逃逸。
 * **`Workspace.allTools(root)`**：额外开启路径受限的 `write`、`edit`（自动输出 Unified Diff）与 `bash`。

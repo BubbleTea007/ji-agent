@@ -1,7 +1,6 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.lang.annotation.Annotation;
-import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.RecordComponent;
@@ -9,7 +8,9 @@ import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.net.URI;
+import java.net.URL;
 import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalAmount;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -92,10 +93,14 @@ final class SchemaDeriver {
     private static Schema deriveClass(
             Class<?> c, String desc, Set<Class<?>> visiting, Map<TypeVariable<?>, Type> bindings) {
         if (c == String.class
+                || c == char.class
+                || c == Character.class
                 || CharSequence.class.isAssignableFrom(c)
                 || c == UUID.class
                 || c == URI.class
-                || TemporalAccessor.class.isAssignableFrom(c)) return Schema.string(desc);
+                || c == URL.class
+                || TemporalAccessor.class.isAssignableFrom(c)
+                || TemporalAmount.class.isAssignableFrom(c)) return Schema.string(desc);
         if (SchemaValidator.INT_TYPES.contains(c)) return Schema.integer(desc);
         if (c == double.class || c == float.class || Number.class.isAssignableFrom(c)) return Schema.number(desc);
         if (c == boolean.class || c == Boolean.class) return Schema.bool(desc);
@@ -153,10 +158,6 @@ final class SchemaDeriver {
         if (hasNullable(component.getAnnotations())) return true;
         return component.getAnnotatedType() != null
                 && hasNullable(component.getAnnotatedType().getAnnotations());
-    }
-
-    static boolean hasNullableAnnotation(AnnotatedElement element) {
-        return element != null && hasNullable(element.getAnnotations());
     }
 
     private static boolean hasNullable(Annotation[] annotations) {

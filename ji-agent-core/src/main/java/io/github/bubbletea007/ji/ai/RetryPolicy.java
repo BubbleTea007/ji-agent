@@ -23,6 +23,9 @@ public record RetryPolicy(
         maxRetryAfter = maxRetryAfter == null ? DEFAULT_MAX_RETRY_AFTER : maxRetryAfter;
         if (initialDelay.isNegative()) throw new IllegalArgumentException("initialDelay must be >= 0");
         if (maxDelay.isNegative()) throw new IllegalArgumentException("maxDelay must be >= 0");
+        if (maxDelay.compareTo(initialDelay) < 0) {
+            throw new IllegalArgumentException("maxDelay must be >= initialDelay");
+        }
         if (maxRetryAfter.isNegative()) throw new IllegalArgumentException("maxRetryAfter must be >= 0");
         if (!Double.isFinite(jitter) || jitter < 0.0 || jitter > 1.0) {
             throw new IllegalArgumentException("jitter must be in [0.0, 1.0]");
@@ -65,7 +68,14 @@ public record RetryPolicy(
         long initMs = initialDelay.toMillis();
         long capMs = Math.max(initMs, maxDelay.toMillis());
         long shift = Math.min(Math.max(0, attempt - 1), 20);
-        long baseMs = initMs == 0 ? 0 : Math.min(capMs, initMs << shift);
+        long baseMs;
+        if (initMs == 0) {
+            baseMs = 0;
+        } else if (initMs > (capMs >> shift)) {
+            baseMs = capMs;
+        } else {
+            baseMs = initMs << shift;
+        }
         if (baseMs <= 0 || jitter <= 0.0) return Duration.ofMillis(Math.max(0, baseMs));
         long span = Math.max(1L, Math.round(baseMs * jitter));
         long delta = ThreadLocalRandom.current().nextLong(span);

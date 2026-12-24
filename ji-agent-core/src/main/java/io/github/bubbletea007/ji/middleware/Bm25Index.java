@@ -84,24 +84,29 @@ public final class Bm25Index<T> {
         StringBuilder latin = new StringBuilder();
         StringBuilder cjk = new StringBuilder();
         boolean prevLower = false;
+        boolean prevUpper = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (isCjk(c)) {
                 flushLatin(latin, out);
                 prevLower = false;
+                prevUpper = false;
                 cjk.append(c);
             } else if (Character.isLetterOrDigit(c)) {
                 flushCjk(cjk, out);
                 boolean upper = Character.isUpperCase(c);
-                if (latin.length() > 0 && upper && prevLower) {
+                boolean nextLower = i + 1 < text.length() && Character.isLowerCase(text.charAt(i + 1));
+                if (latin.length() > 0 && upper && (prevLower || (prevUpper && nextLower))) {
                     flushLatin(latin, out);
                 }
                 latin.append(Character.toLowerCase(c));
                 prevLower = Character.isLowerCase(c);
+                prevUpper = upper;
             } else {
                 flushLatin(latin, out);
                 flushCjk(cjk, out);
                 prevLower = false;
+                prevUpper = false;
             }
         }
         flushLatin(latin, out);

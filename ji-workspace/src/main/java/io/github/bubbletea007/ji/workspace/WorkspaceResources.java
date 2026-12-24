@@ -3,8 +3,10 @@ package io.github.bubbletea007.ji.workspace;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.core.Agent;
@@ -64,10 +66,13 @@ final class WorkspaceResources implements AgentPlugin {
     private static List<ContextFile> discoverContextFiles(Path workspace) {
         Path root = WorkspaceFs.realOrNormalized(workspace);
         List<ContextFile> out = new ArrayList<>();
+        Set<Path> seenRealTargets = new HashSet<>();
         for (String candidate : List.of("AGENTS.md", "CLAUDE.md")) {
             Path file = workspace.resolve(candidate);
             Path target = WorkspaceFs.resolveConfinedRegularFile(root, file, true);
             if (target != null) {
+                Path realTarget = WorkspaceFs.realOrNormalized(target);
+                if (!seenRealTargets.add(realTarget)) continue;
                 try {
                     String text = WorkspaceFs.readUtf8NoFollowBounded(target, MAX_RESOURCE_BYTES);
                     if (text != null && !text.isBlank()) out.add(new ContextFile(file, text));

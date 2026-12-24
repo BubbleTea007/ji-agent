@@ -92,14 +92,17 @@ final class WorkspaceFs {
         } catch (InvalidPathException e) {
             throw new JiException(JiException.Code.TOOL, "Invalid path: " + rawPath, e);
         }
-        Path resolved = (candidate.isAbsolute() ? candidate : base.resolve(candidate)).normalize();
+        Path resolved;
         if (confineToWorkspace) {
+            resolved = candidate.isAbsolute()
+                    ? realOrNormalized(candidate)
+                    : base.resolve(candidate).normalize();
             if (!resolved.startsWith(base)) {
                 throw new JiException(JiException.Code.TOOL, "Path escapes workspace root: " + rawPath);
             }
             return resolveConfinedTarget(base, resolved, rawPath, 0);
         }
-        return resolved;
+        return (candidate.isAbsolute() ? candidate : base.resolve(candidate)).normalize();
     }
 
     static void writeUtf8NoFollow(Path file, String content) throws IOException {
@@ -214,7 +217,10 @@ final class WorkspaceFs {
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
                 effectiveCancel.throwIfCancelled();
                 Path verified = resolveConfinedRegularFile(base, file, confine);
-                if (verified != null && !ignore.isIgnored(file, false, effectiveCancel)) {
+                if (verified != null
+                        && !isInsideStructuralIgnoredDir(base, verified)
+                        && !ignore.isIgnored(file, false, effectiveCancel)
+                        && (verified.equals(file) || !ignore.isIgnored(verified, false, effectiveCancel))) {
                     Path rel = root.relativize(file);
                     if (matcher == null || matcher.matches(rel) || matcher.matches(rel.getFileName())) {
                         if (!onFile.accept(verified, rel)) return FileVisitResult.TERMINATE;
@@ -234,6 +240,16 @@ final class WorkspaceFs {
                 return FileVisitResult.CONTINUE;
             }
         });
+    }
+
+    private static boolean isInsideStructuralIgnoredDir(Path base, Path target) {
+        if (!target.startsWith(base)) return false;
+        Path rel = base.relativize(target);
+        int count = rel.getNameCount();
+        for (int i = 0; i < count - 1; i++) {
+            if (STRUCTURAL_IGNORED_DIRS.contains(rel.getName(i).toString())) return true;
+        }
+        return false;
     }
 
     private static Path resolveConfinedTarget(Path base, Path candidate, String rawPath, int depth) {

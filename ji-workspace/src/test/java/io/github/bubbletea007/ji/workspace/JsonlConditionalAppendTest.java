@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.session.jsonl;
+package io.github.bubbletea007.ji.workspace;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -57,18 +57,27 @@ class JsonlConditionalAppendTest {
     }
 
     @Test
-    void updateHeaderRewritesLineOneAtomicallyWhilePreservingEntries() {
+    void updateHeaderRewritesLineOneAtomicallyWhilePreservingEntries() throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(directory);
         SessionHeader original = SessionHeader.create("s", directory.toString(), null);
         store.writeHeader("s", original);
-        store.append("s", entry("e1", null));
-        store.append("s", entry("e2", "e1"));
+        for (int i = 0; i < 40; i++) {
+            store.append("s", entry("e" + i, i == 0 ? null : "e" + (i - 1)));
+        }
 
         SessionHeader renamed = original.withTitle("Sprint Review");
         store.updateHeader("s", renamed);
 
+        Path file = directory.resolve("s.jsonl");
+        if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix")) {
+            assertThat(java.nio.file.attribute.PosixFilePermissions.toString(
+                            java.nio.file.Files.getPosixFilePermissions(file)))
+                    .isEqualTo("rw-------");
+        }
         assertThat(store.loadHeader("s")).contains(renamed);
-        assertThat(store.load("s")).extracting(SessionEntry::id).containsExactly("e1", "e2");
+        assertThat(store.load("s")).hasSize(40);
+        assertThat(store.load("s").getFirst().id()).isEqualTo("e0");
+        assertThat(store.load("s").getLast().id()).isEqualTo("e39");
     }
 
     @Test

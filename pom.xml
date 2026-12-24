@@ -47,7 +47,6 @@
     <module>ji-bom</module>
     <module>ji-agent-core</module>
     <module>ji-workspace</module>
-    <module>ji-session-jsonl</module>
     <module>ji-skills</module>
     <module>ji-agent</module>
     <module>ji-codemode</module>
@@ -106,11 +105,6 @@
       <dependency>
         <groupId>io.github.bubbletea007</groupId>
         <artifactId>ji-workspace</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.bubbletea007</groupId>
-        <artifactId>ji-session-jsonl</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

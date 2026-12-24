@@ -163,7 +163,9 @@ public class SupportChatController {
                 .completeAsync()
                 .whenComplete((res, err) -> {
                     if (err != null) {
-                        emitter.completeWithError(err);
+                        if (!cancel.isCancelled()) {
+                            emitter.completeWithError(err);
+                        }
                     } else {
                         sendEvent(emitter, "done", String.valueOf(res.usage().totalTokens()));
                         emitter.complete();
@@ -176,7 +178,7 @@ public class SupportChatController {
     private static void sendEvent(SseEmitter emitter, String name, String data) {
         try {
             emitter.send(SseEmitter.event().name(name).data(data));
-        } catch (IOException ignored) {
+        } catch (IOException | IllegalStateException ignored) {
             // Client disconnected; onError/onCompletion triggers CancellationToken
         }
     }

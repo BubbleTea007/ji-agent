@@ -54,8 +54,34 @@ final class VcrEngine<E, V> {
         }
     }
 
+    private VcrEngine(
+            Path cassette,
+            boolean replay,
+            boolean sequential,
+            Function<E, Map<String, Object>> encoder,
+            Function<E, V> valueExtractor,
+            List<E> replayEntries,
+            Map<String, V> replayByKey) {
+        this.cassette = cassette;
+        this.replay = replay;
+        this.sequential = sequential;
+        this.valueExtractor = valueExtractor;
+        this.encoder = encoder;
+        this.appender = new CassetteIo.Appender(cassette);
+        this.replayEntries = replayEntries;
+        this.replayByKey = replayByKey;
+    }
+
+    VcrEngine<E, V> reuseReplay(boolean newSequential) {
+        return new VcrEngine<>(cassette, true, newSequential, encoder, valueExtractor, replayEntries, replayByKey);
+    }
+
     boolean isReplay() {
         return replay;
+    }
+
+    boolean isSequential() {
+        return sequential;
     }
 
     List<E> replayEntries() {
@@ -63,6 +89,7 @@ final class VcrEngine<E, V> {
     }
 
     int nextOccurrence(String key) {
+        if (sequential) return sequentialCursor.getAndIncrement();
         return occurrenceCounters
                 .computeIfAbsent(key, ignored -> new AtomicInteger())
                 .getAndIncrement();
@@ -70,14 +97,13 @@ final class VcrEngine<E, V> {
 
     V resolveReplay(String label, String key, int occurrence) {
         if (sequential) {
-            int idx = sequentialCursor.getAndIncrement();
-            if (idx >= replayEntries.size()) {
+            if (occurrence >= replayEntries.size()) {
                 throw new JiException(
                         JiException.Code.INVALID_CONFIG,
-                        "Cassette exhausted at call #" + (idx + 1) + (label != null ? " (" + label + ")" : "") + ": "
-                                + cassette);
+                        "Cassette exhausted at call #" + (occurrence + 1) + (label != null ? " (" + label + ")" : "")
+                                + ": " + cassette);
             }
-            return valueExtractor.apply(replayEntries.get(idx));
+            return valueExtractor.apply(replayEntries.get(occurrence));
         }
         V hit = replayByKey.get(key + "#" + occurrence);
         if (hit == null) {

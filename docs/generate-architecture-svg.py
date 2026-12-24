@@ -432,7 +432,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <text x="924" y="340" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-codemode</text>
     <text x="924" y="354" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">GraalJS ES2024 · Promise.all</text>
 
-    <!-- Module 2: ji-workspace / ji-session-jsonl / ji-skills (ji-agent umbrella) -->
+    <!-- Module 2: ji-workspace / ji-skills (ji-agent umbrella) -->
     <rect x="902" y="366" width="216" height="36" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <circle cx="914" cy="378.5" r="3.2" fill="{t["accent_emerald"]}"/>
     <text x="924" y="382" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-agent (umbrella)</text>

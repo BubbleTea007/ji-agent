@@ -2,11 +2,15 @@ package io.github.bubbletea007.ji.session;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -20,8 +24,9 @@ import io.github.bubbletea007.ji.core.SessionState;
 import io.github.bubbletea007.ji.core.UsageKey;
 
 /**
- * Package-private linear persistence and concurrency coordinator wrapping a {@link SessionTape}
- * under a per-session {@link ReentrantLock} shared with {@link SessionManager}.
+ * Package-private linear append-only journal and concurrency coordinator backing
+ * {@link AgentSession.History} under a per-session striped {@link ReentrantLock} shared with
+ * {@link SessionManager}.
  */
 final class SessionLog implements AgentSession.History {
     @FunctionalInterface
@@ -29,10 +34,13 @@ final class SessionLog implements AgentSession.History {
         SessionEntry create(String id, String parentId, Instant timestamp);
     }
 
+    private record Projected(String entryId, Message message) {}
+
     private final String sessionId;
     private final SessionStore store;
     private final ReentrantLock lock;
-    private final SessionTape tape;
+    private final List<SessionEntry> entries = new ArrayList<>();
+    private final Map<String, Integer> indexById = new HashMap<>();
     private final SessionEvent.Listener emit;
     private final Supplier<SessionState> stateSupplier;
     private final Runnable onClose;
@@ -56,7 +64,9 @@ final class SessionLog implements AgentSession.History {
         this.lock = lock;
         this.activeHeader = existingHeader != null ? existingHeader : pendingHeader;
         this.pendingHeader = pendingHeader;
-        this.tape = new SessionTape(initial);
+        if (initial != null) {
+            for (SessionEntry entry : initial) putLocked(entry);
+        }
         this.emit = SessionEvent.Listener.safe(emit);
         this.stateSupplier = stateSupplier;
         this.onClose = onClose;
@@ -72,24 +82,24 @@ final class SessionLog implements AgentSession.History {
         }
     }
 
-    boolean contains(String entryId) {
-        return read(() -> tape.contains(entryId));
-    }
-
     String leafId() {
-        return read(tape::leafId);
+        return read(this::leafIdLocked);
     }
 
     List<SessionEntry> entries() {
-        return read(tape::entries);
+        return read(() -> List.copyOf(entries));
     }
 
     List<SessionEntry> prefix(String upToEntryId) {
-        return read(() -> tape.prefix(upToEntryId));
+        return read(() -> {
+            if (upToEntryId == null) return List.copyOf(entries);
+            Integer idx = indexById.get(upToEntryId);
+            return idx == null ? List.of() : List.copyOf(entries.subList(0, idx + 1));
+        });
     }
 
     Usage totalUsage() {
-        return read(tape::totalUsage);
+        return read(() -> totalUsage(entries));
     }
 
     Optional<SessionHeader> cachedHeader() {
@@ -118,7 +128,7 @@ final class SessionLog implements AgentSession.History {
 
     @Override
     public List<Message> snapshot() {
-        return read(tape::projectMessages);
+        return read(() -> projectMessages(entries));
     }
 
     @Override
@@ -142,17 +152,17 @@ final class SessionLog implements AgentSession.History {
             List<Message> compactedSnapshot;
             lock.lock();
             try {
-                List<SessionTape.Projected> projected = tape.projectWithIds();
+                List<Projected> projected = projectWithIds(entries);
                 int idx = effective.keepFromIndex();
                 if (idx < 0 || idx > projected.size()) {
                     throw new IllegalArgumentException("keepFromIndex (" + idx
                             + ") out of bounds for projected messages (" + projected.size() + ")");
                 }
-                String firstKeptEntryId = tape.resolveFirstKeptId(projected, idx);
+                String firstKeptEntryId = resolveFirstKeptIdLocked(projected, idx);
                 SessionState curState = stateSupplier != null ? stateSupplier.get() : null;
                 entry = new SessionEntry.Compaction(
-                        tape.newEntryId(),
-                        tape.leafId(),
+                        newEntryIdLocked(Set.of()),
+                        leafIdLocked(),
                         Instant.now(),
                         effective.summary(),
                         firstKeptEntryId,
@@ -161,7 +171,7 @@ final class SessionLog implements AgentSession.History {
                         effective.details(),
                         curState != null ? curState.snapshot() : null);
                 persistAtomicLocked(entry);
-                compactedSnapshot = tape.projectMessages();
+                compactedSnapshot = projectMessages(entries);
             } finally {
                 lock.unlock();
             }
@@ -191,12 +201,17 @@ final class SessionLog implements AgentSession.History {
                     ? activeHeader
                     : store.loadHeader(sessionId).orElseGet(() -> SessionHeader.create(sessionId, null, null));
             store.delete(sessionId);
-            tape.clear();
+            entries.clear();
+            indexById.clear();
             activeHeader = header;
             pendingHeader = header;
             SessionState curState =
                     nextState != null ? nextState : (stateSupplier != null ? stateSupplier.get() : null);
-            if (curState != null) appendStateLocked(curState.snapshot());
+            if (curState != null) {
+                appendStateLocked(curState.snapshot());
+            } else {
+                flushPendingHeaderLocked();
+            }
         } finally {
             lock.unlock();
         }
@@ -230,10 +245,198 @@ final class SessionLog implements AgentSession.History {
     public SessionCheckpoint.View checkpointView() {
         lock.lock();
         try {
-            return recoveryView(tape.entries(), tape.leafId());
+            return recoveryView(entries, leafIdLocked());
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public Optional<String> appendCheckpoint(
+            String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
+        Objects.requireNonNull(checkpoint, "checkpoint");
+        lock.lock();
+        try {
+            if (!store.supportsConditionalAppend()) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append");
+            }
+            List<SessionEntry> batch = new ArrayList<>();
+            Set<String> reservedIds = new HashSet<>();
+            String parent = expectedLeafId;
+            if (toolResults != null) {
+                for (Message.ToolResult result : toolResults) {
+                    String id = newEntryIdLocked(reservedIds);
+                    reservedIds.add(id);
+                    SessionEntry.Message resultEntry = new SessionEntry.Message(id, parent, Instant.now(), result);
+                    batch.add(resultEntry);
+                    parent = resultEntry.id();
+                }
+            }
+            String cpId = newEntryIdLocked(reservedIds);
+            SessionEntry.Checkpoint checkpointEntry =
+                    new SessionEntry.Checkpoint(cpId, parent, Instant.now(), checkpoint);
+            batch.add(checkpointEntry);
+            // Persist before flushing pending header so a stale-leaf CAS failure writes nothing on a new session.
+            boolean appended;
+            try {
+                appended = store.appendIfLeaf(sessionId, expectedLeafId, batch);
+            } catch (UnsupportedOperationException e) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
+            }
+            if (!appended) return Optional.empty();
+            flushPendingHeaderLocked();
+            for (SessionEntry entry : batch) putLocked(entry);
+            return Optional.of(checkpointEntry.id());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void onClose() {
+        if (onClose != null) onClose.run();
+    }
+
+    @Override
+    public void onEvict() {
+        if (onEvict != null) onEvict.run();
+    }
+
+    String appendEntry(EntryFactory factory) {
+        lock.lock();
+        try {
+            return appendEntryLocked(factory);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private String appendStateLocked(SessionState.Snapshot snapshot) {
+        return appendEntryLocked((id, parent, ts) -> new SessionEntry.State(id, parent, ts, snapshot));
+    }
+
+    private String appendEntryLocked(EntryFactory factory) {
+        String id = newEntryIdLocked(Set.of());
+        SessionEntry entry = factory.create(id, leafIdLocked(), Instant.now());
+        persistAtomicLocked(entry);
+        return id;
+    }
+
+    private void flushPendingHeaderLocked() {
+        if (pendingHeader != null) {
+            store.writeHeader(sessionId, pendingHeader);
+            pendingHeader = null;
+        }
+    }
+
+    private void persistAtomicLocked(SessionEntry entry) {
+        flushPendingHeaderLocked();
+        store.append(sessionId, entry);
+        putLocked(entry);
+    }
+
+    private void putLocked(SessionEntry entry) {
+        Integer existing = indexById.get(entry.id());
+        if (existing != null) {
+            entries.set(existing, entry);
+        } else {
+            indexById.put(entry.id(), entries.size());
+            entries.add(entry);
+        }
+    }
+
+    private String leafIdLocked() {
+        return entries.isEmpty() ? null : entries.getLast().id();
+    }
+
+    private String newEntryIdLocked(Set<String> reserved) {
+        for (int i = 0; i < 64; i++) {
+            String candidate = UUID.randomUUID().toString().substring(0, 8);
+            if (!indexById.containsKey(candidate) && !reserved.contains(candidate)) return candidate;
+        }
+        return UUID.randomUUID().toString();
+    }
+
+    private String resolveFirstKeptIdLocked(List<Projected> projected, int keepFromIndex) {
+        if (keepFromIndex >= projected.size()) return null;
+        String candidateId = projected.get(keepFromIndex).entryId();
+        Integer candidateIdx = indexById.get(candidateId);
+        if (candidateIdx != null && entries.get(candidateIdx) instanceof SessionEntry.Compaction prev) {
+            if (prev.firstKeptEntryId() != null) return prev.firstKeptEntryId();
+            return keepFromIndex + 1 < projected.size()
+                    ? projected.get(keepFromIndex + 1).entryId()
+                    : null;
+        }
+        return candidateId;
+    }
+
+    static Usage totalUsage(List<SessionEntry> entries) {
+        Usage total = Usage.ZERO;
+        if (entries == null) return total;
+        for (SessionEntry e : entries) {
+            if (e instanceof SessionEntry.Message m && m.message() instanceof Message.Assistant a) {
+                total = total.plus(a.usage());
+            } else if (e instanceof SessionEntry.Compaction c && c.usage() != null) {
+                total = total.plus(c.usage());
+            } else if (e instanceof SessionEntry.UsageRecord u) {
+                total = total.plus(u.usage());
+            }
+        }
+        return total;
+    }
+
+    static Optional<SessionState.Snapshot> restoredStateSnapshot(List<SessionEntry> slice) {
+        if (slice == null) return Optional.empty();
+        for (int i = slice.size() - 1; i >= 0; i--) {
+            SessionEntry e = slice.get(i);
+            if (e instanceof SessionEntry.State s) return Optional.of(s.state());
+            if (e instanceof SessionEntry.Compaction c && c.state() != null) return Optional.of(c.state());
+        }
+        return Optional.empty();
+    }
+
+    static List<Message> projectMessages(List<SessionEntry> entries) {
+        if (entries == null || entries.isEmpty()) return List.of();
+        return projectWithIds(entries).stream().map(Projected::message).toList();
+    }
+
+    private static List<Projected> projectWithIds(List<SessionEntry> entries) {
+        int latestCompaction = -1;
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (entries.get(i) instanceof SessionEntry.Compaction) {
+                latestCompaction = i;
+                break;
+            }
+        }
+        List<Projected> out = new ArrayList<>();
+        if (latestCompaction < 0) {
+            for (SessionEntry e : entries) {
+                if (e instanceof SessionEntry.Message m) out.add(new Projected(e.id(), m.message()));
+            }
+            return out;
+        }
+        SessionEntry.Compaction c = (SessionEntry.Compaction) entries.get(latestCompaction);
+        if (!c.summary().isBlank()) {
+            out.add(new Projected(c.id(), Compaction.summaryMessage(c.summary())));
+        }
+        boolean kept = false;
+        String firstKept = c.firstKeptEntryId();
+        for (int i = 0; i < latestCompaction; i++) {
+            SessionEntry e = entries.get(i);
+            if (!kept && firstKept != null && e.id().equals(firstKept)) kept = true;
+            if (kept && e instanceof SessionEntry.Message m) {
+                out.add(new Projected(e.id(), m.message()));
+            }
+        }
+        for (int i = latestCompaction + 1; i < entries.size(); i++) {
+            SessionEntry e = entries.get(i);
+            if (e instanceof SessionEntry.Message m) {
+                out.add(new Projected(e.id(), m.message()));
+            }
+        }
+        return out;
     }
 
     static SessionCheckpoint.View recoveryView(List<SessionEntry> entries, String leafId) {
@@ -324,87 +527,5 @@ final class SessionLog implements AgentSession.History {
         if (compaction.details() == null) return "";
         Object value = compaction.details().get(key);
         return value instanceof String string ? string : "";
-    }
-
-    @Override
-    public Optional<String> appendCheckpoint(
-            String expectedLeafId, SessionCheckpoint checkpoint, List<Message.ToolResult> toolResults) {
-        Objects.requireNonNull(checkpoint, "checkpoint");
-        lock.lock();
-        try {
-            if (!store.supportsConditionalAppend()) {
-                throw new JiException(
-                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append");
-            }
-            flushPendingHeaderLocked();
-            List<SessionEntry> entries = new ArrayList<>();
-            String parent = expectedLeafId;
-            if (toolResults != null) {
-                for (Message.ToolResult result : toolResults) {
-                    SessionEntry.Message resultEntry =
-                            new SessionEntry.Message(tape.newEntryId(), parent, Instant.now(), result);
-                    entries.add(resultEntry);
-                    parent = resultEntry.id();
-                }
-            }
-            SessionEntry.Checkpoint checkpointEntry =
-                    new SessionEntry.Checkpoint(tape.newEntryId(), parent, Instant.now(), checkpoint);
-            entries.add(checkpointEntry);
-            boolean appended;
-            try {
-                appended = store.appendIfLeaf(sessionId, expectedLeafId, entries);
-            } catch (UnsupportedOperationException e) {
-                throw new JiException(
-                        JiException.Code.INVALID_CONFIG, "SessionStore does not support conditional append", e);
-            }
-            if (!appended) return Optional.empty();
-            entries.forEach(tape::put);
-            return Optional.of(checkpointEntry.id());
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    @Override
-    public void onClose() {
-        if (onClose != null) onClose.run();
-    }
-
-    @Override
-    public void onEvict() {
-        if (onEvict != null) onEvict.run();
-    }
-
-    String appendEntry(EntryFactory factory) {
-        lock.lock();
-        try {
-            return appendEntryLocked(factory);
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    private String appendStateLocked(SessionState.Snapshot snapshot) {
-        return appendEntryLocked((id, parent, ts) -> new SessionEntry.State(id, parent, ts, snapshot));
-    }
-
-    private String appendEntryLocked(EntryFactory factory) {
-        String id = tape.newEntryId();
-        SessionEntry entry = factory.create(id, tape.leafId(), Instant.now());
-        persistAtomicLocked(entry);
-        return id;
-    }
-
-    private void flushPendingHeaderLocked() {
-        if (pendingHeader != null) {
-            store.writeHeader(sessionId, pendingHeader);
-            pendingHeader = null;
-        }
-    }
-
-    private void persistAtomicLocked(SessionEntry entry) {
-        flushPendingHeaderLocked();
-        store.append(sessionId, entry);
-        tape.put(entry);
     }
 }

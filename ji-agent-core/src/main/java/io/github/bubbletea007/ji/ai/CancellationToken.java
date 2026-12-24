@@ -315,7 +315,8 @@ public final class CancellationToken implements AutoCloseable {
             }
         }
         if (interruptedExternal) Thread.currentThread().interrupt();
-        if (cancelledByToken || isCancelled()) {
+        if (failure instanceof Error error) throw error;
+        if (cancelledByToken) {
             if (failure instanceof JiException je && je.code() == JiException.Code.ABORTED) throw je;
             throw new JiException(JiException.Code.ABORTED, "Operation aborted", failure);
         }
@@ -324,7 +325,6 @@ public final class CancellationToken implements AutoCloseable {
                 throw new JiException(JiException.Code.ABORTED, "Operation interrupted", e);
             }
             if (failure instanceof RuntimeException re) throw re;
-            if (failure instanceof Error error) throw error;
             throw new JiException(
                     JiException.Code.INTERNAL,
                     failure.getMessage() != null ? failure.getMessage() : "Interruptible action failed",
@@ -336,16 +336,25 @@ public final class CancellationToken implements AutoCloseable {
     /** Sleeps for {@code duration}, aborting immediately with {@link JiException.Code#ABORTED} if cancelled. */
     @SuppressWarnings("try")
     public void sleep(Duration duration) {
-        long ms = duration == null ? 0 : duration.toMillis();
-        if (ms <= 0) {
+        if (duration == null || duration.isZero() || duration.isNegative()) {
             throwIfCancelled();
             return;
         }
+        long waitValue;
+        TimeUnit waitUnit;
+        if (duration.getSeconds() >= MAX_NANOS_SECONDS) {
+            waitValue = duration.getSeconds();
+            waitUnit = TimeUnit.SECONDS;
+        } else {
+            waitValue = duration.toNanos();
+            waitUnit = TimeUnit.NANOSECONDS;
+        }
         CountDownLatch gate = new CountDownLatch(1);
         try (Subscription ignored = onCancel(gate::countDown)) {
-            if (gate.await(ms, TimeUnit.MILLISECONDS)) {
+            if (gate.await(waitValue, waitUnit)) {
                 throw new JiException(JiException.Code.ABORTED, "Operation aborted");
             }
+            throwIfCancelled();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new JiException(JiException.Code.ABORTED, "Operation interrupted", e);

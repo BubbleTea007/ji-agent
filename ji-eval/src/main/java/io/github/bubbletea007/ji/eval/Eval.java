@@ -18,6 +18,7 @@ import java.util.concurrent.Semaphore;
 import java.util.function.Function;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
@@ -178,6 +179,9 @@ public final class Eval {
 
         /** Asserts that {@link #passRate()} is at least {@code minPassRate} (in {@code [0.0, 1.0]}). */
         public Report assertPassRate(double minPassRate) {
+            if (Double.isNaN(minPassRate) || minPassRate < 0.0 || minPassRate > 1.0) {
+                throw new IllegalArgumentException("minPassRate must be in [0.0, 1.0], got: " + minPassRate);
+            }
             if (passRate() + 1e-9 < minPassRate) {
                 throw new AssertionError(String.format(
                         Locale.ROOT,
@@ -286,6 +290,7 @@ public final class Eval {
     public static final class SuiteBuilder {
         private final String name;
         private Function<Case, AgentResponse> executor;
+        private boolean singleSessionTarget;
         private final List<Grader> globalGraders = new ArrayList<>();
         private final List<Case> cases = new ArrayList<>();
         private int concurrency = 1;
@@ -297,16 +302,34 @@ public final class Eval {
 
         public SuiteBuilder target(AgentRunner runner) {
             Objects.requireNonNull(runner, "runner");
+            this.singleSessionTarget = runner instanceof AgentSession;
             this.executor = c -> {
-                if (c.history().isEmpty()) return runner.run(List.of(c.input()));
+                if (c.history().isEmpty()) {
+                    if (runner instanceof Agent agent) {
+                        return agent.stream(List.of(c.input()))
+                                .cancellation(cancellation)
+                                .complete();
+                    }
+                    if (runner instanceof AgentSession session) {
+                        return session.stream(List.of(c.input()))
+                                .cancellation(cancellation)
+                                .complete();
+                    }
+                    return runner.run(List.of(c.input()));
+                }
                 if (runner instanceof Agent agent) {
                     try (AgentSession session = agent.newSession("eval-" + UUID.randomUUID(), c.history())) {
-                        return session.run(List.of(c.input()));
+                        return session.stream(List.of(c.input()))
+                                .cancellation(cancellation)
+                                .complete();
                     }
                 }
                 List<Message> messages = new ArrayList<>(c.history().size() + 1);
                 messages.addAll(c.history());
                 messages.add(c.input());
+                if (runner instanceof AgentSession session) {
+                    return session.stream(messages).cancellation(cancellation).complete();
+                }
                 return runner.run(messages);
             };
             return this;
@@ -314,6 +337,7 @@ public final class Eval {
 
         /** Custom per-case task allowing fresh sessions, workspaces, or model options. */
         public SuiteBuilder task(Function<Case, AgentResponse> task) {
+            this.singleSessionTarget = false;
             this.executor = Objects.requireNonNull(task, "task");
             return this;
         }
@@ -361,6 +385,11 @@ public final class Eval {
 
         public Report run() {
             if (executor == null) throw new IllegalStateException("Eval target is required");
+            if (singleSessionTarget && concurrency > 1) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "AgentSession target cannot be run with concurrency > 1 (use Agent or a per-case task)");
+            }
             Instant suiteStart = Instant.now();
             List<Case> snapshot = List.copyOf(cases);
             List<Grader> sharedGraders = List.copyOf(globalGraders);
@@ -370,7 +399,9 @@ public final class Eval {
                 results = new ArrayList<>(snapshot.size());
                 for (Case c : snapshot) {
                     cancellation.throwIfCancelled();
-                    results.add(runOne(c, sharedGraders));
+                    CaseResult cr = runOne(c, sharedGraders);
+                    if (cancellation.isCancelled()) cancellation.throwIfCancelled();
+                    results.add(cr);
                 }
             } else {
                 Semaphore permits = new Semaphore(concurrency);
@@ -379,7 +410,10 @@ public final class Eval {
                     for (Case c : snapshot) {
                         futures.add(pool.submit(() -> {
                             cancellation.throwIfCancelled();
-                            permits.acquire();
+                            cancellation.runInterruptibly(() -> {
+                                permits.acquire();
+                                return null;
+                            });
                             try {
                                 cancellation.throwIfCancelled();
                                 return runOne(c, sharedGraders);
@@ -393,12 +427,22 @@ public final class Eval {
                         try {
                             results.add(futures.get(i).get());
                         } catch (InterruptedException e) {
+                            pool.shutdownNow();
                             Thread.currentThread().interrupt();
+                            cancellation.throwIfCancelled();
                             results.add(new CaseResult(snapshot.get(i), null, List.of(), e, Duration.ZERO));
                         } catch (java.util.concurrent.ExecutionException e) {
                             Throwable cause = e.getCause() != null ? e.getCause() : e;
+                            if (cause instanceof JiException je && je.code() == JiException.Code.ABORTED) {
+                                pool.shutdownNow();
+                                throw je;
+                            }
                             results.add(new CaseResult(snapshot.get(i), null, List.of(), cause, Duration.ZERO));
                         }
+                    }
+                    if (cancellation.isCancelled()) {
+                        pool.shutdownNow();
+                        cancellation.throwIfCancelled();
                     }
                 }
             }

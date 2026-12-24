@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import org.snakeyaml.engine.v2.api.Load;
 import org.snakeyaml.engine.v2.api.LoadSettings;
@@ -19,6 +21,7 @@ final class SkillFrontmatter {
     static final int MAX_NAME_LENGTH = 64;
     static final int MAX_DESCRIPTION_LENGTH = 1024;
     static final int MAX_COMPATIBILITY_LENGTH = 500;
+    static final Set<String> SKIPPED_DIRS = Set.of(".git", ".ji", "node_modules", "target", "build");
     private static final int MAX_YAML_CODE_POINTS = 512 * 1024;
 
     private static final LoadSettings YAML_SETTINGS = LoadSettings.builder()
@@ -30,8 +33,6 @@ final class SkillFrontmatter {
 
     record Extracted(boolean hasFrontmatter, boolean unclosed, String yaml, String body) {}
 
-    record Parsed(Skill.Metadata metadata, String body, boolean validToLoad, List<Skill.Diagnostic> diagnostics) {}
-
     private SkillFrontmatter() {}
 
     static Extracted extract(String raw) {
@@ -40,7 +41,7 @@ final class SkillFrontmatter {
         text = text.replace("\r\n", "\n").replace('\r', '\n');
         int firstNl = text.indexOf('\n');
         String firstLine = firstNl < 0 ? text : text.substring(0, firstNl);
-        if (!firstLine.equals("---") && !firstLine.trim().equals("---")) {
+        if (!isFenceMarker(firstLine, "---")) {
             return new Extracted(false, false, "", text.trim());
         }
         if (firstNl < 0) return new Extracted(true, true, "", "");
@@ -50,7 +51,7 @@ final class SkillFrontmatter {
             int lineEnd = nextNl < 0 ? text.length() : nextNl;
             String line = text.substring(pos, lineEnd);
             // Closing document marker must start at column 0 (never match indented block-scalar text).
-            if (isClosingMarker(line)) {
+            if (isFenceMarker(line, "---") || isFenceMarker(line, "...")) {
                 String yaml = text.substring(firstNl + 1, pos);
                 String body = nextNl < 0 ? "" : text.substring(nextNl + 1).trim();
                 return new Extracted(true, false, yaml, body);
@@ -61,16 +62,21 @@ final class SkillFrontmatter {
         return new Extracted(true, true, "", "");
     }
 
-    private static boolean isClosingMarker(String line) {
-        if (line.length() < 3) return false;
-        if (!(line.startsWith("---") || line.startsWith("..."))) return false;
-        for (int i = 3; i < line.length(); i++) {
+    private static boolean isFenceMarker(String line, String marker) {
+        if (line.length() < marker.length() || !line.startsWith(marker)) return false;
+        for (int i = marker.length(); i < line.length(); i++) {
             if (!Character.isWhitespace(line.charAt(i))) return false;
         }
         return true;
     }
 
-    static Parsed parse(String markdown, String fallbackName, String expectedDirName, String location, String baseDir) {
+    static Skill.ParseResult parse(
+            String markdown,
+            String fallbackName,
+            String expectedDirName,
+            String location,
+            String baseDir,
+            Skill.ContentLoader loaderOverride) {
         String source = (location != null && !location.isBlank()) ? location : "<inline>";
         Extracted ext = extract(markdown);
         List<Skill.Diagnostic> diagnostics = new ArrayList<>();
@@ -79,7 +85,7 @@ final class SkillFrontmatter {
                     fallbackName == null ? "" : fallbackName,
                     source,
                     "Unclosed YAML frontmatter (missing closing '---')"));
-            return new Parsed(null, "", false, List.copyOf(diagnostics));
+            return new Skill.ParseResult(Optional.empty(), List.copyOf(diagnostics));
         }
 
         Map<?, ?> root = Map.of();
@@ -91,22 +97,22 @@ final class SkillFrontmatter {
                 } else if (loaded != null) {
                     diagnostics.add(Skill.Diagnostic.error(
                             fallbackName == null ? "" : fallbackName, source, "YAML frontmatter must be a mapping"));
-                    return new Parsed(null, ext.body(), false, List.copyOf(diagnostics));
+                    return new Skill.ParseResult(Optional.empty(), List.copyOf(diagnostics));
                 }
             } catch (YamlEngineException e) {
                 diagnostics.add(Skill.Diagnostic.error(
                         fallbackName == null ? "" : fallbackName,
                         source,
                         "Invalid YAML frontmatter: " + e.getMessage()));
-                return new Parsed(null, ext.body(), false, List.copyOf(diagnostics));
+                return new Skill.ParseResult(Optional.empty(), List.copyOf(diagnostics));
             }
         }
 
-        String rawName = scalarString(root.get("name"));
+        String rawName = scalarString(root.get("name"), "name", source, diagnostics);
         String name = !rawName.isEmpty() ? rawName : (fallbackName != null ? fallbackName.trim() : "");
-        String description = scalarString(root.get("description"));
-        String license = scalarString(root.get("license"));
-        String compatibility = scalarString(root.get("compatibility"));
+        String description = scalarString(root.get("description"), "description", source, diagnostics);
+        String license = scalarString(root.get("license"), "license", source, diagnostics);
+        String compatibility = scalarString(root.get("compatibility"), "compatibility", source, diagnostics);
 
         boolean disableModelInvocation = false;
         Object rawDisable = root.get("disable-model-invocation");
@@ -141,30 +147,13 @@ final class SkillFrontmatter {
         if (name.isEmpty()) {
             diagnostics.add(Skill.Diagnostic.error("", source, "name is required"));
             validToLoad = false;
-        } else {
-            validateName(name, expectedDirName, source, diagnostics);
         }
-
         if (description.isEmpty()) {
             diagnostics.add(Skill.Diagnostic.error(name, source, "description is required"));
             validToLoad = false;
-        } else if (description.length() > MAX_DESCRIPTION_LENGTH) {
-            diagnostics.add(Skill.Diagnostic.warning(
-                    name,
-                    source,
-                    "description exceeds " + MAX_DESCRIPTION_LENGTH + " characters (" + description.length() + ")"));
         }
-
-        if (compatibility.length() > MAX_COMPATIBILITY_LENGTH) {
-            diagnostics.add(Skill.Diagnostic.warning(
-                    name,
-                    source,
-                    "compatibility exceeds " + MAX_COMPATIBILITY_LENGTH + " characters (" + compatibility.length()
-                            + ")"));
-        }
-
         if (!validToLoad) {
-            return new Parsed(null, ext.body(), false, List.copyOf(diagnostics));
+            return new Skill.ParseResult(Optional.empty(), List.copyOf(diagnostics));
         }
 
         Skill.Metadata metadata = new Skill.Metadata(
@@ -177,7 +166,10 @@ final class SkillFrontmatter {
                 disableModelInvocation,
                 location == null ? "" : location,
                 baseDir == null ? "" : baseDir);
-        return new Parsed(metadata, ext.body(), true, List.copyOf(diagnostics));
+        diagnostics.addAll(validateMetadata(metadata, expectedDirName));
+        Skill.ContentLoader loader =
+                loaderOverride != null ? loaderOverride : new Skill.InMemoryContentLoader(ext.body(), Map.of());
+        return new Skill.ParseResult(Optional.of(new Skill(metadata, loader)), List.copyOf(diagnostics));
     }
 
     static List<Skill.Diagnostic> validateMetadata(Skill.Metadata metadata, String expectedDirName) {
@@ -211,16 +203,40 @@ final class SkillFrontmatter {
                     if (!s.isEmpty()) out.add(s);
                 }
             }
-        } else {
-            for (String token : String.valueOf(raw).trim().split("[,\\s]+")) {
-                if (!token.isBlank()) out.add(token.trim());
+            return out;
+        }
+        // Parenthesis-aware split so patterns like "Bash(git status) Read" stay intact.
+        String s = String.valueOf(raw).trim();
+        StringBuilder current = new StringBuilder();
+        int parenDepth = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '(') {
+                parenDepth++;
+                current.append(c);
+            } else if (c == ')') {
+                if (parenDepth > 0) parenDepth--;
+                current.append(c);
+            } else if (parenDepth == 0 && (c == ',' || Character.isWhitespace(c))) {
+                if (!current.isEmpty()) {
+                    out.add(current.toString());
+                    current.setLength(0);
+                }
+            } else {
+                current.append(c);
             }
         }
+        if (!current.isEmpty()) out.add(current.toString());
         return out;
     }
 
-    private static String scalarString(Object value) {
-        return value == null ? "" : String.valueOf(value).trim();
+    private static String scalarString(Object value, String field, String source, List<Skill.Diagnostic> diagnostics) {
+        if (value == null) return "";
+        if (value instanceof Map<?, ?> || value instanceof List<?>) {
+            diagnostics.add(Skill.Diagnostic.error("", source, field + " must be a scalar value"));
+            return "";
+        }
+        return String.valueOf(value).trim();
     }
 
     private static void validateName(
@@ -267,7 +283,11 @@ final class SkillFrontmatter {
         String[] parts = trimmed.split("/", -1);
         List<String> clean = new ArrayList<>(parts.length);
         for (String part : parts) {
-            if (part.isEmpty() || ".".equals(part) || "..".equals(part)) {
+            if (part.isEmpty()
+                    || ".".equals(part)
+                    || "..".equals(part)
+                    || part.startsWith(".")
+                    || SKIPPED_DIRS.contains(part)) {
                 throw new IllegalArgumentException("Invalid relative resource path: " + rawPath);
             }
             clean.add(part);

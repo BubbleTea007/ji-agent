@@ -33,7 +33,6 @@ class JiSkillsAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(
                     JiModelsAutoConfiguration.class,
                     JiWorkspaceAutoConfiguration.class,
-                    JiSessionJsonlAutoConfiguration.class,
                     JiSkillsAutoConfiguration.class,
                     JiMcpAutoConfiguration.class,
                     JiAutoConfiguration.class));

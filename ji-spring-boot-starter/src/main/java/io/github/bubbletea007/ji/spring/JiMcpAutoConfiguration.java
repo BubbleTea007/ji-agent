@@ -8,6 +8,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.mcp.McpConnection;
 import io.github.bubbletea007.ji.mcp.McpPlugin;
 
@@ -18,7 +19,7 @@ import io.github.bubbletea007.ji.mcp.McpPlugin;
 public class JiMcpAutoConfiguration {
 
     @Bean(destroyMethod = "close")
-    @Conditional(JiAutoConfiguration.OnMcpServersCondition.class)
+    @Conditional(JiConditions.OnMcpServersOrCustomizers.class)
     @ConditionalOnMissingBean
     McpPlugin jiMcpPlugin(JiProperties properties, ObjectProvider<McpPluginBuilderCustomizer> customizers) {
         JiProperties.McpProps mcp = properties.mcp();
@@ -28,10 +29,21 @@ public class JiMcpAutoConfiguration {
         if (mcp.maxOutputChars() >= 0) builder.maxOutputChars(mcp.maxOutputChars());
         if (mcp.trustAnnotations()) builder.trustAnnotations(true);
         customizers.orderedStream().forEach(c -> c.customize(builder));
-        return builder.connect();
+        try {
+            return builder.connect();
+        } catch (JiException | IllegalArgumentException e) {
+            throw new JiConfigurationException(
+                    "Failed to connect configured MCP servers: " + e.getMessage(),
+                    "Review ji.mcp.servers.* settings (url, command, timeout, protocol) and verify server reachability.");
+        }
     }
 
     static McpConnection.ServerConfig toServerConfig(String name, JiProperties.McpServerProps s) {
+        if (s == null) {
+            throw new JiConfigurationException(
+                    "MCP server configuration 'ji.mcp.servers." + name + "' must not be null.",
+                    "Provide url (HTTP) or command (STDIO) under 'ji.mcp.servers." + name + "'.");
+        }
         McpConnection.Protocol protocol = switch (s.protocol()) {
             case AUTO -> McpConnection.Protocol.AUTO;
             case SESSION -> McpConnection.Protocol.SESSION;

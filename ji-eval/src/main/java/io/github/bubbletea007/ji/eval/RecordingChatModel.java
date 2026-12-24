@@ -48,14 +48,20 @@ public final class RecordingChatModel implements ChatModel {
     private final Path cassette;
     private final Vcr.Mode requestedMode;
     private final Vcr.Mode effectiveMode;
+    private final Vcr.MatchMode matchMode;
     private final ModelInfo info;
     private final VcrEngine<CassetteEntry, Message.Assistant> engine;
 
-    private RecordingChatModel(ChatModel delegate, Path cassette, Vcr.Mode requestedMode, Vcr.MatchMode matchMode) {
+    private RecordingChatModel(
+            ChatModel delegate,
+            Path cassette,
+            Vcr.Mode requestedMode,
+            Vcr.MatchMode matchMode,
+            VcrEngine<CassetteEntry, Message.Assistant> existingReplayEngine) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
         this.requestedMode = Objects.requireNonNull(requestedMode, "requestedMode");
-        Vcr.MatchMode effectiveMatch = matchMode == null ? Vcr.MatchMode.BY_REQUEST : matchMode;
+        this.matchMode = matchMode == null ? Vcr.MatchMode.BY_REQUEST : matchMode;
         this.effectiveMode = requestedMode == Vcr.Mode.AUTO
                 ? (CassetteIo.hasContent(this.cassette) ? Vcr.Mode.REPLAY : Vcr.Mode.RECORD)
                 : requestedMode;
@@ -64,37 +70,44 @@ public final class RecordingChatModel implements ChatModel {
                     "Delegate ChatModel is required for RECORD/AUTO mode when cassette is absent");
         }
         this.delegate = delegate;
-        this.engine = new VcrEngine<>(
-                this.cassette,
-                this.effectiveMode == Vcr.Mode.REPLAY,
-                effectiveMatch == Vcr.MatchMode.SEQUENTIAL,
-                CassetteEntry::fromMap,
-                CassetteEntry::toMap,
-                CassetteEntry::key,
-                CassetteEntry::occurrence,
-                CassetteEntry::reply);
+        this.engine = (existingReplayEngine != null && this.effectiveMode == Vcr.Mode.REPLAY)
+                ? existingReplayEngine.reuseReplay(this.matchMode == Vcr.MatchMode.SEQUENTIAL)
+                : new VcrEngine<>(
+                        this.cassette,
+                        this.effectiveMode == Vcr.Mode.REPLAY,
+                        this.matchMode == Vcr.MatchMode.SEQUENTIAL,
+                        CassetteEntry::fromMap,
+                        CassetteEntry::toMap,
+                        CassetteEntry::key,
+                        CassetteEntry::occurrence,
+                        CassetteEntry::reply);
         this.info = delegate != null ? delegate.info() : inferModelInfo(engine.replayEntries());
     }
 
     public static RecordingChatModel record(ChatModel delegate, Path cassette) {
         return new RecordingChatModel(
-                Objects.requireNonNull(delegate, "delegate"), cassette, Vcr.Mode.RECORD, Vcr.MatchMode.BY_REQUEST);
+                Objects.requireNonNull(delegate, "delegate"),
+                cassette,
+                Vcr.Mode.RECORD,
+                Vcr.MatchMode.BY_REQUEST,
+                null);
     }
 
     public static RecordingChatModel replay(Path cassette) {
-        return new RecordingChatModel(null, cassette, Vcr.Mode.REPLAY, Vcr.MatchMode.BY_REQUEST);
+        return new RecordingChatModel(null, cassette, Vcr.Mode.REPLAY, Vcr.MatchMode.BY_REQUEST, null);
     }
 
     public static RecordingChatModel auto(ChatModel delegate, Path cassette) {
-        return new RecordingChatModel(delegate, cassette, Vcr.Mode.AUTO, Vcr.MatchMode.BY_REQUEST);
+        return new RecordingChatModel(delegate, cassette, Vcr.Mode.AUTO, Vcr.MatchMode.BY_REQUEST, null);
     }
 
     public static RecordingChatModel of(ChatModel delegate, Path cassette, Vcr.Mode mode, Vcr.MatchMode matchMode) {
-        return new RecordingChatModel(delegate, cassette, mode, matchMode);
+        return new RecordingChatModel(delegate, cassette, mode, matchMode, null);
     }
 
     public RecordingChatModel withMatchMode(Vcr.MatchMode updated) {
-        return new RecordingChatModel(delegate, cassette, requestedMode, updated);
+        return new RecordingChatModel(
+                delegate, cassette, requestedMode, updated, effectiveMode == Vcr.Mode.REPLAY ? engine : null);
     }
 
     public Vcr.Mode effectiveMode() {
@@ -115,7 +128,7 @@ public final class RecordingChatModel implements ChatModel {
         Objects.requireNonNull(request, "request");
         if (cancellation != null) cancellation.throwIfCancelled();
 
-        String key = fingerprint(request);
+        String key = engine.isReplay() && engine.isSequential() ? "" : fingerprint(request);
 
         if (engine.isReplay()) {
             int occurrence = engine.nextOccurrence(key);

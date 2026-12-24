@@ -154,10 +154,9 @@ Import `ji-bom` to manage versions across all modules, and pull in only what you
 | Module | Artifact | Runtime Dependencies | When You Need It |
 |---|---|---|---|
 | **Core** | `ji-agent-core` | Jackson 3 only | Always: LLM providers, `Agent`, `AgentSession`, `Approval`, `Interceptors`, `Compactor`, `ToolSearch`, async `Subagents` |
-| **Workspace** | `ji-workspace` | `ji-agent-core` | Confined local file tools (`read`/`write`/`edit`/`grep`), pluggable `CommandRunner` + `SandboxPolicy`, `AGENTS.md` discovery |
-| **JSONL Sessions** | `ji-session-jsonl` | `ji-agent-core` | Crash-healing local `JsonlSessionStore` with cross-process locking & optional `fsync` |
+| **Workspace** | `ji-workspace` | `ji-agent-core` | Confined local file tools (`read`/`write`/`edit`/`grep`), `CommandRunner` + `SandboxPolicy`, `AGENTS.md`, and crash-healing local `JsonlSessionStore` |
 | **Agent Skills** | `ji-skills` | `ji-agent-core` + `snakeyaml-engine` 3.0+ | `agentskills.io` `SKILL.md` progressive disclosure (`Skills`, `SkillSources`, BM25 `search_skills`) |
-| **All-in-One Bundle** | `ji-agent` | Zero-source umbrella | Convenience bundle pulling `ji-agent-core` + `ji-workspace` + `ji-session-jsonl` + `ji-skills` |
+| **All-in-One Bundle** | `ji-agent` | Zero-source umbrella | Convenience bundle pulling `ji-agent-core` + `ji-workspace` + `ji-skills` |
 | **Code Mode** | `ji-codemode` | `ji-agent-core` + GraalJS 25.6+ | Sandboxed ES2024 script orchestration (`Promise.all` batching without bloating LLM context) |
 | **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | Connecting external MCP tool servers (`Stdio` / `Streamable HTTP`, `Session` + `Stateless`) |
 | **ACP** | `ji-acp` | `ji-agent-core` | Exposing your Java `Agent` to JetBrains IDEs & Zed over ACP v1 stdio |

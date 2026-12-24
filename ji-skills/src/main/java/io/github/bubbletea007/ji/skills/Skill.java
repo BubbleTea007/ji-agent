@@ -20,6 +20,9 @@ import io.github.bubbletea007.ji.ai.JiException;
  * immediately at discovery time, while full Markdown instructions (Tier 2) and bundled supporting
  * resources such as {@code references/}, {@code assets/}, and {@code scripts/} (Tier 3) are loaded
  * lazily through {@link ContentLoader}.
+ *
+ * <p>Note: {@link Metadata#allowedTools()} is parsed as advisory specification metadata; {@code ji-skills}
+ * does not automatically enforce tool allowlists on the agent runtime.
  */
 public final class Skill {
 
@@ -128,7 +131,7 @@ public final class Skill {
     private final Metadata metadata;
     private final ContentLoader loader;
 
-    private Skill(Metadata metadata, ContentLoader loader) {
+    Skill(Metadata metadata, ContentLoader loader) {
         this.metadata = Objects.requireNonNull(metadata, "metadata");
         this.loader = Objects.requireNonNull(loader, "loader");
     }
@@ -144,26 +147,7 @@ public final class Skill {
 
     /** Parses a {@code SKILL.md} document containing YAML frontmatter and Markdown instructions. */
     public static ParseResult parse(String markdown) {
-        return parseInternal(markdown, null, null, null, null);
-    }
-
-    static ParseResult parseInternal(
-            String markdown, String fallbackName, String expectedDirName, String location, String baseDir) {
-        SkillFrontmatter.Parsed parsed =
-                SkillFrontmatter.parse(markdown, fallbackName, expectedDirName, location, baseDir);
-        if (!parsed.validToLoad() || parsed.metadata() == null) {
-            return new ParseResult(Optional.empty(), parsed.diagnostics());
-        }
-        Skill skill = new Skill(parsed.metadata(), new InMemoryContentLoader(parsed.body(), Map.of()));
-        return new ParseResult(Optional.of(skill), parsed.diagnostics());
-    }
-
-    static String stripFrontmatter(String markdown) {
-        return SkillFrontmatter.extract(markdown).body();
-    }
-
-    static String normalizeResourcePath(String relativePath) {
-        return SkillFrontmatter.normalizeResourcePath(relativePath);
+        return SkillFrontmatter.parse(markdown, null, null, null, null, null);
     }
 
     static String decodeTextResource(byte[] bytes, String resourcePath) {
@@ -242,8 +226,7 @@ public final class Skill {
         CancellationToken effective = cancel == null ? CancellationToken.none() : cancel;
         effective.throwIfCancelled();
         if (maxBytes < 1) throw new IllegalArgumentException("maxBytes must be >= 1");
-        String normalized = normalizeResourcePath(relativePath);
-        if (!loader.supportsResources()) return Optional.empty();
+        String normalized = SkillFrontmatter.normalizeResourcePath(relativePath);
         try {
             Optional<String> content = loader.readResource(normalized, maxBytes, effective);
             return content == null ? Optional.empty() : content;
@@ -257,8 +240,7 @@ public final class Skill {
         }
     }
 
-    /** Returns a copy of this skill backed by a custom {@link ContentLoader}. */
-    public Skill withContentLoader(ContentLoader nextLoader) {
+    Skill withContentLoader(ContentLoader nextLoader) {
         return new Skill(metadata, Objects.requireNonNull(nextLoader, "loader"));
     }
 
@@ -278,7 +260,7 @@ public final class Skill {
         private boolean disableModelInvocation;
         private String location = "";
         private String baseDir = "";
-        private String body = "";
+        private String body;
         private final Map<String, String> resources = new LinkedHashMap<>();
         private ContentLoader loader;
 
@@ -346,7 +328,7 @@ public final class Skill {
         }
 
         public Builder resource(String relativePath, String content) {
-            String normalized = normalizeResourcePath(relativePath);
+            String normalized = SkillFrontmatter.normalizeResourcePath(relativePath);
             resources.put(normalized, Objects.requireNonNull(content, "content"));
             return this;
         }
@@ -362,6 +344,10 @@ public final class Skill {
         }
 
         public Skill build() {
+            if (loader != null && ((body != null && !body.isEmpty()) || !resources.isEmpty())) {
+                throw new IllegalStateException(
+                        "Cannot combine contentLoader(...) with inline body(...) or resource(...)");
+            }
             Metadata meta = new Metadata(
                     name,
                     description,
@@ -372,19 +358,22 @@ public final class Skill {
                     disableModelInvocation,
                     location,
                     baseDir);
-            ContentLoader effectiveLoader =
-                    loader != null ? loader : new InMemoryContentLoader(body, Map.copyOf(resources));
+            ContentLoader effectiveLoader = loader != null
+                    ? loader
+                    : new InMemoryContentLoader(body, Collections.unmodifiableMap(new LinkedHashMap<>(resources)));
             return new Skill(meta, effectiveLoader);
         }
     }
 
-    private static final class InMemoryContentLoader implements ContentLoader {
+    static final class InMemoryContentLoader implements ContentLoader {
         private final String body;
         private final Map<String, String> resources;
 
         InMemoryContentLoader(String body, Map<String, String> resources) {
             this.body = body == null ? "" : body;
-            this.resources = resources == null ? Map.of() : resources;
+            this.resources = resources == null || resources.isEmpty()
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(resources));
         }
 
         @Override

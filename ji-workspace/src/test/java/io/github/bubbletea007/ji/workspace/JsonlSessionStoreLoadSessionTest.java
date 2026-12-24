@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.session.jsonl;
+package io.github.bubbletea007.ji.workspace;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

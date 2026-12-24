@@ -7,7 +7,11 @@
 ## 1. 项目定位与技术栈
 
 - **定位**：极简、纯 Java 21、零臃肿依赖的 AI Agent SDK（当前处于 `0.x` 演进期，目标 `1.0` 稳定）。
-- **核心原则**：能力完备的前提下追求短小精悍、原语最少、正交性最高、内核零后门、边界清晰、零三方泄漏；**不为了省行数破坏封装，也不为了假想需求过度抽象（YAGNI）**。
+- **核心原则（四项可裁决准入红线；不为了省行数破坏封装，也不为了假想需求过度抽象 YAGNI）**：
+  1. **概念最小化**：新增 `public` 类型前必须确认它代表无法由现有原语组合出的新语义。核心层收敛于少量正交原语（`ChatModel`、`Agent`、`AgentTool`、`AgentInterceptor`、`AgentPlugin`、`AgentSession`、`SessionStore`、`RunContext`、`CancellationToken`）；高层便捷入口（如 `ResumeInput.approve(...)`、`Agent.of(...)`）必须做到**零新概念**——只是现有原语的 1~3 行单向退化语法糖，不引入新状态、新生命周期或平行双轨抽象。
+  2. **能力正交化**：任意两个能力可自由组合且互不知晓，禁止在内核为某个具体能力开后门（`ji.middleware` 仅能使用 `ji.core` 的 `public` API，`ToolBatch` 不耦合 `Approval`）。若新需求迫使在 `Run` 或 `AgentSession` 中写入 `if (x instanceof Y)`，说明正交性已破，必须先修正原语或拒绝方案。
+  3. **模块内聚**：一起变化、共享同一依赖边界与使用场景的能力归入同一模块。仅在出现**新的三方/IO 依赖边界**（`ji-workspace`、`ji-skills`、`ji-codemode`、`ji-mcp`）或**独立部署形态**（`ji-acp`、`ji-eval`、`ji-spring-boot-starter`）时才拆分模块；禁止为了形式极简制造单类碎片模块，也禁止把重依赖塞入内核。
+  4. **对外接口现代化**：遵循 Java 21 / Spring Boot 4 习惯——领域和类型用 `sealed interface` + `record` 支持模式匹配，易演进配置与运行时用 `final class` + `Builder`/`with*`；虚拟线程原生、显式 `CancellationToken`、零三方类型泄漏；公开 API 宁缺毋滥，不保留语义重叠的冗余重载。
 - **固定基线**：
   - Java 21（`maven.compiler.release=21`）、虚拟线程友好
   - Jackson 3（`tools.jackson.*`）。禁止在源码或公开 API 中直接使用 Jackson 2 类型；Jackson 3 传递引入的 `com.fasterxml.jackson.core:jackson-annotations:2.x` 是官方既定坐标，不属于违规
@@ -21,15 +25,14 @@
 
 ## 2. 模块拓扑与不可违背的依赖铁律（ArchUnit 强制守护）
 
-### 2.1 发布模块与 JPMS 模块名（9 个实现模块纯星型拓扑 + 1 个零代码全家桶聚合模块 `ji-agent`，禁止制造 Split Package）
+### 2.1 发布模块与 JPMS 模块名（8 个实现模块纯星型拓扑 + 1 个零代码全家桶聚合模块 `ji-agent`，禁止制造 Split Package）
 
 | Maven Artifact | 包归属 | `Automatic-Module-Name` |
 |---|---|---|
 | `ji-agent-core` | `ji.ai`, `ji.core`, `ji.session`, `ji.middleware` | `io.github.bubbletea007.ji.core` |
 | `ji-workspace` | `ji.workspace` | `io.github.bubbletea007.ji.workspace` |
-| `ji-session-jsonl` | `ji.session.jsonl` | `io.github.bubbletea007.ji.session.jsonl` |
 | `ji-skills` | `ji.skills` | `io.github.bubbletea007.ji.skills` |
-| `ji-agent`（零源码全家桶聚合） | 无源码（聚合 `core` + `workspace` + `session-jsonl` + `skills`） | `io.github.bubbletea007.ji.agent` |
+| `ji-agent`（零源码全家桶聚合） | 无源码（聚合 `core` + `workspace` + `skills`） | `io.github.bubbletea007.ji.agent` |
 | `ji-codemode` | `ji.codemode` | `io.github.bubbletea007.ji.codemode` |
 | `ji-mcp` | `ji.mcp` | `io.github.bubbletea007.ji.mcp` |
 | `ji-acp` | `ji.acp` | `io.github.bubbletea007.ji.acp` |
@@ -47,10 +50,10 @@
    - `ji.ai` → `ji.core` → `ji.middleware`
    - 严禁反向依赖与循环依赖；`ji.core` **严禁**依赖 `ji.session` 或 `ji.middleware`；`ji.session` 与 `ji.middleware` 互相独立。
    - **零后门铁律**：`ji.middleware` 仅能使用 `ji.ai` 与 `ji.core` 的 `public` API，物理证明内置中间件与用户代码完全平权。
-2. **可选模块纯星型互相独立**：`ji-workspace`、`ji-session-jsonl`、`ji-skills`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval` 彼此零直接依赖，仅直接依赖 `ji-agent-core`；`ji-spring-boot-starter` 仅在各自独立 `@AutoConfiguration` 中通过 `@ConditionalOnClass` 按需集成。
+2. **可选模块纯星型互相独立**：`ji-workspace`、`ji-skills`、`ji-codemode`、`ji-mcp`、`ji-acp`、`ji-eval` 彼此零直接依赖，仅直接依赖 `ji-agent-core`；`ji-spring-boot-starter` 仅在各自独立 `@AutoConfiguration` 中通过 `@ConditionalOnClass` 按需集成。
 3. **核心零重依赖**：`ji-agent-core` 严禁依赖文件系统/子进程 I/O（含 `java.nio.file`、`File`、`FileInputStream/OutputStream/Reader/Writer`、`RandomAccessFile`、`FileDescriptor`、`ZipFile`、`JarFile`、`ProcessBuilder`、`Runtime`、`Process`、`ProcessHandle`）、GraalVM Polyglot、MCP SDK、SnakeYAML、Spring、SLF4J、OkHttp、Kotlin、三方 AI SDK、JSON Schema 校验库、嵌入式 HTTP Server、`System.out/err`。
 4. **公开 API 零三方泄漏**：所有 `public` 类/方法/构造器/字段的签名（含继承成员、泛型参数与边界、泛型数组、父类、接口、`throws` 与注解）中，禁止出现 `tools.jackson.*`、`com.fasterxml.jackson.*`、`io.modelcontextprotocol.*`、`org.graalvm.*`、`org.snakeyaml.*`、`org.springframework.*`（`ji.spring` 内标准 Spring 集成接口除外）。
-5. **反射严格受限**：`java.lang.reflect` 仅允许用于 `Schema`、`SchemaDeriver`、`TypeToken`、`JsonCodec`、`AgentTools`（用户显式 opt-in 的 `@Tool` 绑定）；7 个可选扩展模块严禁依赖反射或 `@Tool`。
+5. **反射严格受限**：`java.lang.reflect` 仅允许用于 `Schema`、`SchemaDeriver`、`TypeToken`、`JsonCodec`、`AgentTools`（用户显式 opt-in 的 `@Tool` 绑定）；6 个可选扩展模块严禁依赖反射或 `@Tool`。
 
 ---
 
@@ -69,15 +72,15 @@
    - **唯一控制条目 `SessionEntry.Checkpoint`**：彻底禁止 `Custom("ji.*")` 魔法控制字符串与 `details instanceof` 控制流；恢复三态为 `IDLE / SUSPENDED / INTERRUPTED`，由 `SessionLog` raw scanner 产出 `SessionCheckpoint.View`，`ji.core.RunRecovery` 做纯分类/续跑计划。持久化是 best-effort 前缀，工具执行恢复语义是 **at-least-once**（可能重跑未配对调用），绝不承诺 exactly-once 或跨主机 fencing。
 4. **基础设施归属**：
    - `Interceptors`、`Compactor`、`ToolSearch`、`Bm25Index`、`Subagents`、`SignalBus` 归属 `ji-agent-core` 的 `ji.middleware` 包（零新增依赖、零核心后门）；
-   - `Workspace`（只含文件工具/命令沙箱/`AGENTS.md`）归属 `ji-workspace`；`JsonlSessionStore` 归属 `ji-session-jsonl`；`Skill`/`Skills`/`SkillSources`（基于 `snakeyaml-engine`）归属 `ji-skills`；
+   - `Workspace`（文件工具/命令沙箱/`AGENTS.md`）与 `JsonlSessionStore` 归属 `ji-workspace`；`Skill`/`Skills`/`SkillSources`（基于 `snakeyaml-engine`）归属 `ji-skills`；
    - `BoundedRegex` 留在 `ji.ai`（超时统一抛出 `JiException(Code.TIMEOUT)`，被 `Schema`、`StandardTools`、`Grader` 跨模块复用）；
    - `AssistantStream.closeCompletedToolsBefore` 与 `AgentStream.onToolCall` 保持现有语义；
    - `AnnotatedToolRegistrar` 保持 `BeanDefinitionRegistryPostProcessor` + `Ordered.LOWEST_PRECEDENCE`，并保证 JDK/CGLIB AOP 代理安全与 `@RequestScope` / `@Lazy` 隔离告警。
 5. **双栈 MCP 与不信任边界**：
    - `SdkMcpConnection` 位于独立模块 `ji-mcp`，同时支持 `SESSION` 与 `STATELESS`（及 `AUTO` 精准协议协商回退），两套 HTTP 传输均强制 `Redirect.NEVER`，全部隐藏在 `McpConnection` 之后；
    - MCP 工具注解默认使用 `AgentTool.Annotations.UNTRUSTED`（`readOnly=false, destructive=true, idempotent=false, openWorld=true`），仅当调用方显式 `withTrustAnnotations(true)` 或提供 `withAnnotationsMapper(...)` 时才覆盖。
-6. **Spring Boot 4 六顶层 `@AutoConfiguration` 拓扑**：
-   - `JiModelsAutoConfiguration`、`JiWorkspaceAutoConfiguration`、`JiSessionJsonlAutoConfiguration`、`JiSkillsAutoConfiguration`、`JiMcpAutoConfiguration` 均声明 `before = JiAutoConfiguration.class`；
+6. **Spring Boot 4 五顶层 `@AutoConfiguration` 拓扑**：
+   - `JiModelsAutoConfiguration`、`JiWorkspaceAutoConfiguration`、`JiSkillsAutoConfiguration`、`JiMcpAutoConfiguration` 均声明 `before = JiAutoConfiguration.class`；
    - `JiAutoConfiguration` 声明 `after = TaskExecutionAutoConfiguration.class` 与 `afterName = "org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration"`，直接暴露线程安全不可变单例 `Agent` Bean（按请求派生使用 `agent.toBuilder()`）、支持 `TaskDecorator` 透传的虚拟线程执行器以及 `@Order(Ordered.HIGHEST_PRECEDENCE)` 的 Micrometer `Observation` 拦截器；其嵌套 `Missing*DependencyConfiguration` 必须保持常驻 fail-fast；
    - **`JiAutoConfiguration` 与 `JiProperties` 严禁 `import` 任何可选扩展模块类型**，缺依赖检查只能使用 `@ConditionalOnClass(name = "...")` 字符串，`JiProperties` 对可选模块枚举使用自有防腐枚举。
 
@@ -134,6 +137,7 @@
 
 - 提出任何“缺失项”或重构建议前，**必须先在当前源码树 grep/核实**。
 - 不允许以“顺手优化”名义夹带需求范围之外的风格改写或结构搬家。
+- **评审收敛门槛（只拦 P0/P1）**：架构/代码评审默认只报告并修复真实高危问题——数据损坏、安全/沙箱逃逸、死锁/资源泄漏、并发竞态、明确违背公开契约；默认拒绝 P3 风格洁癖、微调 helper 拆分、假设性防御校验等低收益返工。
 
 ### 5.2 测试规范
 
@@ -147,7 +151,7 @@
   `java|javax|jakarta` → `org` → `com` → `io.modelcontextprotocol` → `tools` → `io.github.bubbletea007` → `static`（语义排序、通配符置后、无未使用 import）。
 - **提交前必须通过**（Spotless 仅配置在发布模块；根 `ji-bom` 无该插件，使用全限定坐标）：
   ```bash
-  ./mvnw -pl ji-agent-core,ji-workspace,ji-session-jsonl,ji-skills,ji-agent,ji-codemode,ji-mcp,ji-acp,ji-eval,ji-spring-boot-starter,examples,arch-tests \
+  ./mvnw -pl ji-agent-core,ji-workspace,ji-skills,ji-agent,ji-codemode,ji-mcp,ji-acp,ji-eval,ji-spring-boot-starter,examples,arch-tests \
     com.diffplug.spotless:spotless-maven-plugin:3.12.0:apply
   ./mvnw verify
   ```

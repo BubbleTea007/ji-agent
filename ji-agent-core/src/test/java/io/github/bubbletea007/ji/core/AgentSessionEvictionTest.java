@@ -39,14 +39,10 @@ class AgentSessionEvictionTest {
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(session.isRunning()).isTrue();
 
-            assertThat(session.evictIfIdle()).isFalse();
-            assertThat(running.isDone()).isFalse();
-
             release.countDown();
             assertThat(running.get(5, TimeUnit.SECONDS).text()).isEqualTo("ok");
 
-            assertThat(session.evictIfIdle()).isTrue();
-            assertThat(session.evictIfIdle()).isFalse();
+            session.close();
             assertThatThrownBy(() -> session.run("again"))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("closed");

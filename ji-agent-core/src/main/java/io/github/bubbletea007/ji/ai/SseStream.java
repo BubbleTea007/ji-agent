@@ -18,7 +18,7 @@ import tools.jackson.databind.JsonNode;
 /** Package-private bounded SSE reader and virtual-thread-safe idle/total stream watchdog. */
 final class SseStream {
     private static final int READ_BUFFER_BYTES = 8 * 1024;
-    private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
+    static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
 
     private SseStream() {}
 
@@ -39,14 +39,21 @@ final class SseStream {
         if (contentType.contains("application/json")) {
             String raw = readBounded(body, MAX_ERROR_BODY_BYTES).trim();
             if (!raw.isEmpty()) {
-                JsonNode node = JsonCodec.parse(raw);
-                if (node.hasNonNull("error")) {
+                JsonNode node = null;
+                try {
+                    node = JsonCodec.parse(raw);
+                } catch (JiException ignored) {
+                    // Truncated or malformed error JSON falls through as a PROVIDER error below.
+                }
+                if (node != null && node.hasNonNull("error")) {
                     JsonNode errNode = node.path("error");
-                    String err = errNode.path("message").asString(raw);
+                    String err = errNode.isString()
+                            ? errNode.asString(raw)
+                            : errNode.path("message").asString(raw);
+                    String type = errNode.path("type").asString("");
+                    if (type.isEmpty()) type = errNode.path("status").asString("");
                     boolean retryable = ProtocolSupport.isRetryableStreamError(
-                            errNode.path("type").asString(""),
-                            errNode.path("code").asString(""),
-                            err);
+                            type, errNode.path("code").asString(""), err);
                     throw new JiException(JiException.Code.PROVIDER, "Provider error: " + err, null, retryable, null);
                 }
             }
@@ -61,10 +68,7 @@ final class SseStream {
         boolean firstLine = true;
         for (BoundedLineReader.Line next; (next = reader.readLine()) != null; ) {
             cancel.throwIfCancelled();
-            if (hasTotal && System.nanoTime() - totalDeadlineNanos >= 0) {
-                throw JiException.retryable(
-                        JiException.Code.TIMEOUT, "Total request timed out after " + totalBudget, null, null);
-            }
+            checkWatchdogAndDeadline(watchdog, hasTotal, totalDeadlineNanos, totalBudget);
             String line = next.text();
             int byteLen = next.byteLength();
             if (firstLine) {
@@ -101,7 +105,29 @@ final class SseStream {
                 data.append(chunk);
             }
         }
-        if (!data.isEmpty()) dispatchFrame(eventType, data.toString(), stream, protocol, sseObserver);
+        if (!data.isEmpty()) {
+            cancel.throwIfCancelled();
+            checkWatchdogAndDeadline(watchdog, hasTotal, totalDeadlineNanos, totalBudget);
+            dispatchFrame(eventType, data.toString(), stream, protocol, sseObserver);
+        }
+    }
+
+    private static void checkWatchdogAndDeadline(
+            Watchdog watchdog, boolean hasTotal, long totalDeadlineNanos, Duration totalBudget) {
+        if (watchdog != null) {
+            Watchdog.Reason reason = watchdog.reason();
+            if (reason == Watchdog.Reason.TOTAL) {
+                throw JiException.retryable(
+                        JiException.Code.TIMEOUT, "Total request timed out after " + totalBudget, null, null);
+            }
+            if (reason == Watchdog.Reason.IDLE) {
+                throw JiException.retryable(JiException.Code.TIMEOUT, "Response body idle timed out", null, null);
+            }
+        }
+        if (hasTotal && System.nanoTime() - totalDeadlineNanos >= 0) {
+            throw JiException.retryable(
+                    JiException.Code.TIMEOUT, "Total request timed out after " + totalBudget, null, null);
+        }
     }
 
     static String readBounded(InputStream in, int maxBytes) throws IOException {

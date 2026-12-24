@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Enforces single-dependency core purity, 9-module star topology + zero-split-package ownership,
+ * Enforces single-dependency core purity, 8-implementation-module star topology + zero-split-package ownership,
  * strict cycle-free 4-package core DAG ({@code ji.ai -> ji.core -> {ji.session, ji.middleware}}),
  * zero third-party API leakage (including inherited members, generics, type bounds, generic arrays,
  * throws, and annotations), and strict optional-addon isolation.
@@ -51,7 +51,6 @@ class ArchitectureTest {
             Map.entry(BASE + "session", "ji-agent-core"),
             Map.entry(BASE + "middleware", "ji-agent-core"),
             Map.entry(BASE + "workspace", "ji-workspace"),
-            Map.entry(BASE + "session.jsonl", "ji-session-jsonl"),
             Map.entry(BASE + "skills", "ji-skills"),
             Map.entry(BASE + "mcp", "ji-mcp"),
             Map.entry(BASE + "codemode", "ji-codemode"),
@@ -61,7 +60,6 @@ class ArchitectureTest {
 
     private static final List<String> OPTIONAL_ADDON_PACKAGES = List.of(
             BASE + "workspace..",
-            BASE + "session.jsonl..",
             BASE + "skills..",
             BASE + "codemode..",
             BASE + "mcp..",
@@ -145,7 +143,6 @@ class ArchitectureTest {
     void jiAutoConfigurationAndPropertiesNeverImportOptionalAddons() {
         String[] forbidden = {
             BASE + "workspace..",
-            BASE + "session.jsonl..",
             BASE + "skills..",
             BASE + "codemode..",
             BASE + "mcp..",
@@ -205,7 +202,6 @@ class ArchitectureTest {
                         "org.snakeyaml..",
                         "io.modelcontextprotocol..",
                         BASE + "workspace..",
-                        BASE + "session.jsonl..",
                         BASE + "skills..",
                         BASE + "mcp..",
                         BASE + "codemode..",

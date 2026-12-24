@@ -156,15 +156,14 @@ public final class DurableApprovalWorkflowExample {
             pendingToolCallId = tc.toolCallId();
             System.out.println("[Pod A] Run suspended cleanly! Pending approval: tool=" + tc.toolName() + ", args="
                     + tc.arguments() + ", refundsExecuted=" + billing.refundsExecuted());
-            podASessions.evictIfIdle(sessionId);
+            s.close();
         }
 
         // Hours later, Pod B handles POST /approve -> reloads from shared store -> executes tool & finishes turn
         try (SessionManager podBSessions =
                 SessionManager.builder(agent, sharedDbStore).build()) {
             AgentSession resumed = podBSessions.open(sessionId);
-            AgentResponse r2 = resumed.resume(new AgentSession.ResumeInput(
-                            List.of(), Map.of(pendingToolCallId, Approval.Decision.approved())))
+            AgentResponse r2 = resumed.resume(AgentSession.ResumeInput.approve(pendingToolCallId))
                     .complete();
             System.out.println("[Pod B] Resumed & completed: " + r2.text());
             System.out.println("[Pod B] Refunds executed: " + billing.refundsExecuted());

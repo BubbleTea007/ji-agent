@@ -45,23 +45,16 @@ public final class SessionManager implements AutoCloseable {
     private record ActiveSession(
             AgentSession session,
             SessionLog log,
-            Set<Consumer<AgentEvent>> openListeners,
             CopyOnWriteArrayList<AgentSession.Subscription> subscriptions,
-            AtomicReference<Instant> lastActivityAt) {
+            AtomicReference<Instant> lastActivityAt,
+            AtomicBoolean evicting) {
         void touch() {
             lastActivityAt.set(Instant.now());
-        }
-
-        void addOpenListener(Consumer<AgentEvent> listener) {
-            if (listener != null && openListeners.add(listener)) {
-                subscriptions.add(session.subscribe(listener));
-            }
         }
 
         void closeAll() {
             List<AgentSession.Subscription> toClose = List.copyOf(subscriptions);
             subscriptions.clear();
-            openListeners.clear();
             for (AgentSession.Subscription sub : toClose) sub.close();
             session.close();
         }
@@ -75,6 +68,7 @@ public final class SessionManager implements AutoCloseable {
     private final String cwd;
     private final int maxActiveSessions;
     private final ConcurrentHashMap<String, ActiveSession> active = new ConcurrentHashMap<>();
+    private final Set<String> deleting = ConcurrentHashMap.newKeySet();
     private final ReentrantLock[] lockStripes = createStripes();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -127,6 +121,7 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public Optional<SessionHeader> header(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
         ActiveSession hit = active.get(sessionId);
         if (hit != null) {
             Optional<SessionHeader> cached = hit.log().cachedHeader();
@@ -148,11 +143,7 @@ public final class SessionManager implements AutoCloseable {
         return open(sessionId, null);
     }
 
-    public AgentSession open(String sessionId, Consumer<AgentEvent> onAgentEvent) {
-        return open(sessionId, null, onAgentEvent);
-    }
-
-    public AgentSession open(String sessionId, String cwd, Consumer<AgentEvent> onAgentEvent) {
+    public AgentSession open(String sessionId, String cwd) {
         ensureOpen();
         String id =
                 (sessionId == null || sessionId.isBlank()) ? UUID.randomUUID().toString() : sessionId;
@@ -162,9 +153,9 @@ public final class SessionManager implements AutoCloseable {
         lock.lock();
         try {
             ensureOpen();
+            ensureNotDeleting(id);
             ActiveSession existing = active.get(id);
             if (existing != null) {
-                existing.addOpenListener(onAgentEvent);
                 existing.touch();
                 return existing.session();
             }
@@ -174,7 +165,7 @@ public final class SessionManager implements AutoCloseable {
             SessionHeader pendingHeader = data.exists() ? null : SessionHeader.create(id, effectiveCwd, null);
             SessionEvent.StartReason reason =
                     data.exists() ? SessionEvent.StartReason.RESUME : SessionEvent.StartReason.NEW;
-            activated = activate(id, existingHeader, pendingHeader, loaded, reason, onAgentEvent);
+            activated = activate(id, existingHeader, pendingHeader, loaded, reason);
         } finally {
             lock.unlock();
         }
@@ -192,6 +183,7 @@ public final class SessionManager implements AutoCloseable {
         lock.lock();
         try {
             ensureOpen();
+            if (deleting.contains(sessionId)) return Optional.empty();
             ActiveSession existing = active.get(sessionId);
             if (existing != null) {
                 existing.touch();
@@ -200,7 +192,7 @@ public final class SessionManager implements AutoCloseable {
             SessionStore.SessionData data = store.loadSession(sessionId);
             if (!data.exists()) return Optional.empty();
             activated = activate(
-                    sessionId, data.header().orElse(null), null, data.entries(), SessionEvent.StartReason.RESUME, null);
+                    sessionId, data.header().orElse(null), null, data.entries(), SessionEvent.StartReason.RESUME);
         } finally {
             lock.unlock();
         }
@@ -221,6 +213,9 @@ public final class SessionManager implements AutoCloseable {
                 : newSessionId;
         String srcId = source.id();
         ActiveSession live = active.get(srcId);
+        if (live != null && live.session() != source) {
+            throw new IllegalStateException("Source session handle does not match active session: " + srcId);
+        }
         Supplier<AgentSession> doFork = () -> {
             int firstIdx = Math.min(stripeIndex(targetId), stripeIndex(srcId));
             int secondIdx = Math.max(stripeIndex(targetId), stripeIndex(srcId));
@@ -231,40 +226,43 @@ public final class SessionManager implements AutoCloseable {
             if (secondLock != null) secondLock.lock();
             try {
                 ensureOpen();
-                if (live == null) {
-                    ActiveSession current = active.get(srcId);
-                    if (current != null && current.session().isRunning()) {
-                        throw new IllegalStateException("Cannot fork while source session is running: " + srcId);
-                    }
+                ensureNotDeleting(srcId);
+                ensureNotDeleting(targetId);
+                ActiveSession current = active.get(srcId);
+                if (current != null && current.session() != source) {
+                    throw new IllegalStateException("Source session handle does not match active session: " + srcId);
+                }
+                if (live == null && current != null && current.session().isRunning()) {
+                    throw new IllegalStateException("Cannot fork while source session is running: " + srcId);
                 }
                 if (active.containsKey(targetId) || store.loadSession(targetId).exists()) {
                     throw new IllegalArgumentException("Target session already exists: " + targetId);
                 }
                 SessionLog srcLog = resolveLog(srcId);
                 List<SessionEntry> prefix = srcLog.prefix(fromEntryId);
-                if (prefix.isEmpty()) {
+                if (fromEntryId != null && prefix.isEmpty()) {
                     throw new IllegalArgumentException("Entry not found: " + fromEntryId);
                 }
-                if (!RunRecovery.isForkSafe(
-                        SessionLog.recoveryView(prefix, prefix.getLast().id()))) {
+                String parentEntryId =
+                        prefix.isEmpty() ? null : prefix.getLast().id();
+                if (!prefix.isEmpty() && !RunRecovery.isForkSafe(SessionLog.recoveryView(prefix, parentEntryId))) {
                     throw new JiException(JiException.Code.SESSION, "Cannot fork at unstable boundary: " + fromEntryId);
                 }
                 String sourceCwd = header(srcId)
                         .map(SessionHeader::cwd)
                         .filter(c -> c != null && !c.isBlank())
                         .orElse(cwd);
-                SessionHeader forkHeader = SessionHeader.create(
-                        targetId, sourceCwd, srcId, prefix.getLast().id());
+                SessionHeader forkHeader = SessionHeader.create(targetId, sourceCwd, srcId, parentEntryId);
                 // Validate handoff target resolution before writing anything to the store.
                 resolveTarget(prefix, SessionState.fromAgent(agent));
                 store.writeHeader(targetId, forkHeader);
                 try {
-                    store.appendAll(targetId, prefix);
+                    if (!prefix.isEmpty()) store.appendAll(targetId, prefix);
                 } catch (RuntimeException e) {
                     store.delete(targetId);
                     throw e;
                 }
-                activated = activate(targetId, forkHeader, null, prefix, SessionEvent.StartReason.FORK, null);
+                activated = activate(targetId, forkHeader, null, prefix, SessionEvent.StartReason.FORK);
             } finally {
                 if (secondLock != null) secondLock.unlock();
                 firstLock.unlock();
@@ -293,11 +291,29 @@ public final class SessionManager implements AutoCloseable {
 
     /** Appends external usage while the session is idle. */
     public String appendUsage(String sessionId, String source, String provider, String modelId, Usage usage) {
+        Objects.requireNonNull(sessionId, "sessionId");
         Objects.requireNonNull(usage, "usage");
+        ensureOpen();
+        ActiveSession live = active.get(sessionId);
+        if (live != null) {
+            return live.session()
+                    .withExclusiveAccess(() -> withLog(sessionId, log -> {
+                        if (active.get(sessionId) != live) {
+                            throw new IllegalStateException("Session is no longer active: " + sessionId);
+                        }
+                        return log.appendEntry((id, parent, ts) ->
+                                new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage));
+                    }));
+        }
         return withLog(sessionId, log -> {
+            ensureNotDeleting(sessionId);
             ActiveSession hit = active.get(sessionId);
             if (hit != null && hit.session().isRunning()) {
                 throw new IllegalStateException("Cannot append external usage while session is running");
+            }
+            SessionStore.SessionData data = store.loadSession(sessionId);
+            if (hit == null && !data.exists()) {
+                throw new IllegalArgumentException("Session not found: " + sessionId);
             }
             return log.appendEntry(
                     (id, parent, ts) -> new SessionEntry.UsageRecord(id, parent, ts, source, provider, modelId, usage));
@@ -305,7 +321,9 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public Usage totalUsage(String sessionId) {
-        return resolveLog(sessionId).totalUsage();
+        Objects.requireNonNull(sessionId, "sessionId");
+        ActiveSession hit = active.get(sessionId);
+        return hit != null ? hit.log().totalUsage() : SessionLog.totalUsage(store.load(sessionId));
     }
 
     /** Updates the session's title directly in {@link SessionHeader} (O(1) for both active and inactive sessions). */
@@ -318,12 +336,15 @@ public final class SessionManager implements AutoCloseable {
         ReentrantLock lock = lockFor(id);
         lock.lock();
         try {
+            ensureOpen();
+            ensureNotDeleting(id);
             ActiveSession hit = active.get(id);
             if (hit != null) {
                 hit.log().updateTitle(finalName);
                 hit.touch();
             } else {
-                SessionHeader base = store.loadHeader(id).orElseGet(() -> SessionHeader.create(id, cwd, null));
+                SessionHeader base = store.loadHeader(id)
+                        .orElseThrow(() -> new IllegalArgumentException("Session not found: " + id));
                 store.updateHeader(id, base.withTitle(finalName));
             }
         } finally {
@@ -333,11 +354,13 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public List<SessionEntry> entries(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
         ActiveSession hit = active.get(sessionId);
         return hit != null ? hit.log().entries() : store.load(sessionId);
     }
 
     public String leafId(String sessionId) {
+        Objects.requireNonNull(sessionId, "sessionId");
         ActiveSession hit = active.get(sessionId);
         if (hit != null) return hit.log().leafId();
         List<SessionEntry> loaded = store.load(sessionId);
@@ -345,7 +368,9 @@ public final class SessionManager implements AutoCloseable {
     }
 
     public List<Message> projectContext(String sessionId) {
-        return resolveLog(sessionId).snapshot();
+        Objects.requireNonNull(sessionId, "sessionId");
+        ActiveSession hit = active.get(sessionId);
+        return hit != null ? hit.log().snapshot() : SessionLog.projectMessages(store.load(sessionId));
     }
 
     public Set<String> listIds() {
@@ -368,19 +393,31 @@ public final class SessionManager implements AutoCloseable {
         ActiveSession existing;
         lock.lock();
         try {
+            if (!deleting.add(sessionId)) {
+                throw new IllegalStateException("Session is already being deleted: " + sessionId);
+            }
             existing = active.remove(sessionId);
         } finally {
             lock.unlock();
         }
-        if (existing != null) {
-            existing.closeAll();
-            eventListener.accept(new SessionEvent.Closed(existing.session()));
-        }
-        lock.lock();
         try {
-            if (!active.containsKey(sessionId)) store.delete(sessionId);
+            if (existing != null) {
+                existing.closeAll();
+                eventListener.accept(new SessionEvent.Closed(existing.session()));
+            }
+            lock.lock();
+            try {
+                store.delete(sessionId);
+            } finally {
+                lock.unlock();
+            }
         } finally {
-            lock.unlock();
+            lock.lock();
+            try {
+                deleting.remove(sessionId);
+            } finally {
+                lock.unlock();
+            }
         }
     }
 
@@ -392,7 +429,7 @@ public final class SessionManager implements AutoCloseable {
         lock.lock();
         try {
             ActiveSession hit = active.get(sessionId);
-            if (hit != null && hit.session().evictIfIdle()) evicted = hit;
+            if (hit != null && tryEvictLocked(hit)) evicted = hit;
         } finally {
             lock.unlock();
         }
@@ -415,7 +452,7 @@ public final class SessionManager implements AutoCloseable {
                 if (hit == null || hit.session().isRunning()) continue;
                 Instant last = hit.lastActivityAt().get();
                 if (last == null || !last.isBefore(cutoff)) continue;
-                if (hit.session().evictIfIdle()) evictedSession = hit;
+                if (tryEvictLocked(hit)) evictedSession = hit;
             } finally {
                 lock.unlock();
             }
@@ -425,6 +462,19 @@ public final class SessionManager implements AutoCloseable {
             }
         }
         return evicted;
+    }
+
+    private static boolean tryEvictLocked(ActiveSession hit) {
+        try {
+            hit.session().withExclusiveAccess(() -> {
+                hit.evicting().set(true);
+                hit.closeAll();
+                return null;
+            });
+            return true;
+        } catch (IllegalStateException busyOrClosed) {
+            return false;
+        }
     }
 
     private void enforceCapacity(String protectedSessionId) {
@@ -455,16 +505,11 @@ public final class SessionManager implements AutoCloseable {
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        // Acquire each stripe briefly so any in-flight open() that passed ensureOpen() completes
-        // or sees closed=true before we drain active sessions.
+        // Stripe barrier so any in-flight open() that passed ensureOpen() completes or sees closed=true.
         List<ActiveSession> toClose = new ArrayList<>();
         for (ReentrantLock stripe : lockStripes) {
             stripe.lock();
-            try {
-                // Drain entries belonging to this stripe
-            } finally {
-                stripe.unlock();
-            }
+            stripe.unlock();
         }
         for (String id : List.copyOf(active.keySet())) {
             ActiveSession removed = active.remove(id);
@@ -480,6 +525,12 @@ public final class SessionManager implements AutoCloseable {
         if (closed.get()) throw new IllegalStateException("SessionManager is closed");
     }
 
+    private void ensureNotDeleting(String sessionId) {
+        if (deleting.contains(sessionId)) {
+            throw new IllegalStateException("Session is being deleted: " + sessionId);
+        }
+    }
+
     private record Activated(
             AgentSession session, SessionState defaultState, SessionState restored, SessionEvent.StartReason reason) {}
 
@@ -490,8 +541,7 @@ public final class SessionManager implements AutoCloseable {
             SessionHeader existingHeader,
             SessionHeader pendingHeader,
             List<SessionEntry> entries,
-            SessionEvent.StartReason reason,
-            Consumer<AgentEvent> onAgentEvent) {
+            SessionEvent.StartReason reason) {
         SessionState defaultState = SessionState.fromAgent(agent);
         AtomicReference<ActiveSession> holder = new AtomicReference<>();
         SessionLog log = newLog(id, existingHeader, pendingHeader, entries, holder);
@@ -511,9 +561,8 @@ public final class SessionManager implements AutoCloseable {
                 if (hit != null) hit.touch();
             }
         }));
-        ActiveSession entry = new ActiveSession(
-                session, log, ConcurrentHashMap.newKeySet(), subs, new AtomicReference<>(Instant.now()));
-        entry.addOpenListener(onAgentEvent);
+        ActiveSession entry =
+                new ActiveSession(session, log, subs, new AtomicReference<>(Instant.now()), new AtomicBoolean());
         active.put(id, entry);
         holder.set(entry);
         return new Activated(session, defaultState, restored, reason);
@@ -560,7 +609,7 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private ResolvedTarget resolveTarget(List<SessionEntry> entries, SessionState fallback) {
-        Optional<SessionState.Snapshot> snapOpt = SessionTape.restoredStateSnapshot(entries);
+        Optional<SessionState.Snapshot> snapOpt = SessionLog.restoredStateSnapshot(entries);
         if (snapOpt.isEmpty()) {
             return new ResolvedTarget(fallback, resolveAgentStrict(fallback.activeAgent(), "restored"));
         }
@@ -598,7 +647,9 @@ public final class SessionManager implements AutoCloseable {
                 },
                 () -> {
                     ActiveSession hit = holder.get();
-                    if (hit != null && active.remove(sessionId, hit)) {
+                    if (hit != null
+                            && active.remove(sessionId, hit)
+                            && !hit.evicting().get()) {
                         eventListener.accept(new SessionEvent.Closed(hit.session()));
                     }
                 },

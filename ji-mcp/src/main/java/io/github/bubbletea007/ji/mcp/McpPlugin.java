@@ -32,7 +32,9 @@ import io.github.bubbletea007.ji.middleware.Interceptors;
  */
 public final class McpPlugin implements AgentPlugin, AutoCloseable {
     public static final int DEFAULT_MAX_OUTPUT_CHARS = 20_000;
+    private static final Pattern DECLARABLE_TOOL_NAME = Pattern.compile("[A-Za-z0-9_-]{1,64}");
     private static final Pattern DECLARABLE_PROP_NAME = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
+    private static final Set<String> NON_SCHEMA_KEYS = Set.of("default", "examples", "enum", "const");
 
     private final List<McpConnection> connections;
     private final boolean prefixToolNames;
@@ -52,7 +54,7 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
         this.prefixToolNames = prefixToolNames;
         this.closeConnections = closeConnections;
         this.closed = closed;
-        this.maxOutputChars = maxOutputChars;
+        this.maxOutputChars = validateMaxOutputChars(maxOutputChars);
         this.annotationsMapper =
                 annotationsMapper == null ? ignored -> AgentTool.Annotations.UNTRUSTED : annotationsMapper;
     }
@@ -90,8 +92,21 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
         return new McpPlugin(connections, value, closeConnections, closed, maxOutputChars, annotationsMapper);
     }
 
+    private static int validateMaxOutputChars(int maxOutputChars) {
+        if (maxOutputChars != 0 && maxOutputChars < 32) {
+            throw new IllegalArgumentException("maxOutputChars must be 0 (unlimited) or >= 32");
+        }
+        return maxOutputChars;
+    }
+
     public McpPlugin withMaxOutputChars(int maxOutputChars) {
-        return new McpPlugin(connections, prefixToolNames, closeConnections, closed, maxOutputChars, annotationsMapper);
+        return new McpPlugin(
+                connections,
+                prefixToolNames,
+                closeConnections,
+                closed,
+                validateMaxOutputChars(maxOutputChars),
+                annotationsMapper);
     }
 
     /**
@@ -143,10 +158,11 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                             "MCP server '" + conn.serverName() + "' returned a blank tool name");
                 }
                 if (!seenNames.add(name)) {
+                    String hint = prefixToolNames
+                            ? "server returned duplicate tool names or configured server names collide"
+                            : "enable prefixToolNames(true) when connecting servers with overlapping tools";
                     throw new JiException(
-                            JiException.Code.INVALID_CONFIG,
-                            "Duplicate MCP tool name '" + name
-                                    + "'; enable prefixToolNames(true) when connecting servers with overlapping tools");
+                            JiException.Code.INVALID_CONFIG, "Duplicate MCP tool name '" + name + "'; " + hint);
                 }
                 AgentTool.Annotations annotations = annotationsMapper.apply(def);
                 tools.add(adapt(
@@ -187,7 +203,7 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
             String exposedName,
             int maxOutputChars,
             AgentTool.Annotations annotations) {
-        AgentTool.Exposure exposure = DECLARABLE_PROP_NAME.matcher(exposedName).matches()
+        AgentTool.Exposure exposure = DECLARABLE_TOOL_NAME.matcher(exposedName).matches()
                         && hasDeclarablePropertyNames(definition.inputSchema().toMap())
                 ? AgentTool.Exposure.DIRECT
                 : AgentTool.Exposure.DEFERRED;
@@ -222,7 +238,10 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                             Map<String, Object> structured = result == null ? null : result.structuredContent();
                             if (blocks.isEmpty()) {
                                 String fallback = structured != null
-                                        ? Interceptors.truncateMiddle(JsonCodec.write(structured), maxOutputChars)
+                                        ? (maxOutputChars > 0
+                                                ? Interceptors.truncateMiddle(
+                                                        JsonCodec.write(structured), maxOutputChars)
+                                                : JsonCodec.write(structured))
                                         : "";
                                 blocks.add(Content.text(fallback));
                             }
@@ -250,7 +269,8 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                 }
             }
             for (var entry : map.entrySet()) {
-                if ("properties".equals(entry.getKey())) continue;
+                Object key = entry.getKey();
+                if ("properties".equals(key) || (key instanceof String s && NON_SCHEMA_KEYS.contains(s))) continue;
                 if (!hasDeclarablePropertyNames(entry.getValue())) return false;
             }
         } else if (node instanceof List<?> list) {
@@ -287,7 +307,7 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
         }
 
         public Builder maxOutputChars(int maxOutputChars) {
-            this.maxOutputChars = maxOutputChars;
+            this.maxOutputChars = validateMaxOutputChars(maxOutputChars);
             return this;
         }
 

@@ -13,7 +13,7 @@
 
   <artifactId>ji-workspace</artifactId>
   <name>ji-workspace</name>
-  <description>Confined workspace file tools, AGENTS.md context discovery, and pluggable sandbox CommandRunner for ji-agent</description>
+  <description>Confined workspace file tools, AGENTS.md context discovery, pluggable sandbox CommandRunner, and JSONL session store for ji-agent</description>
 
   <dependencies>
     <dependency>

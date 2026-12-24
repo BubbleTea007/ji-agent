@@ -17,8 +17,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
@@ -226,8 +228,7 @@ public final class AcpServer {
                 AgentSession session,
                 AgentSession.Subscription stateSub,
                 AtomicBoolean promptInFlight,
-                java.util.concurrent.atomic.AtomicReference<io.github.bubbletea007.ji.ai.CancellationToken>
-                        activeCancel) {}
+                AtomicReference<CancellationToken> activeCancel) {}
 
         private final AcpServer server;
         private final AcpRpc rpc;
@@ -245,7 +246,20 @@ public final class AcpServer {
         }
 
         void run() throws IOException {
-            rpc.serveLoop(this::handleRequest, this::handleNotification);
+            rpc.serveLoop(this::handleRequest, this::handleNotification, this::prepareRequest);
+        }
+
+        private void prepareRequest(Object id, String method, Map<String, Object> params) {
+            if (!"session/prompt".equals(method) || !initialized.get()) return;
+            String sessionId = AcpCodec.str(params.get("sessionId"));
+            if (sessionId == null || sessionId.isBlank()) return;
+            ManagedSession managed = sessions.get(sessionId);
+            if (managed == null) return;
+            if (!managed.promptInFlight().compareAndSet(false, true)) {
+                throw new AcpRpc.RpcException(
+                        AcpRpc.ERR_INVALID_REQUEST, "Another prompt is already in flight for session: " + sessionId);
+            }
+            managed.activeCancel().set(new CancellationToken());
         }
 
         private Object handleRequest(String method, Map<String, Object> params) {
@@ -272,10 +286,11 @@ public final class AcpServer {
                 String sessionId = AcpCodec.str(params.get("sessionId"));
                 ManagedSession managed = sessionId != null ? sessions.get(sessionId) : null;
                 if (managed != null) {
-                    io.github.bubbletea007.ji.ai.CancellationToken token =
-                            managed.activeCancel().get();
-                    if (token != null) token.cancel();
-                    managed.session().abort();
+                    CancellationToken token = managed.activeCancel().get();
+                    Thread.ofVirtual().name("ji-acp-cancel").start(() -> {
+                        if (token != null) token.cancel();
+                        managed.session().abort();
+                    });
                 }
             }
         }
@@ -322,7 +337,7 @@ public final class AcpServer {
 
             AgentSession session;
             if (server.sessionManager != null) {
-                session = server.sessionManager.open(null, cwd, null);
+                session = server.sessionManager.open(null, cwd);
             } else {
                 session = server.sessionFactory.open(
                         new AcpSessionFactory.Context(null, cwd, additionalDirs, mcpServers, client));
@@ -348,22 +363,31 @@ public final class AcpServer {
             List<String> additionalDirs = AcpCodec.decodeStringList(params.get("additionalDirectories"));
             List<AcpClient.McpServerSpec> mcpServers = AcpCodec.decodeMcpServers(params.get("mcpServers"));
 
-            ManagedSession managed = sessions.computeIfAbsent(sessionId, id -> {
+            ManagedSession managed = sessions.get(sessionId);
+            if (managed == null) {
                 AgentSession opened;
                 if (server.sessionManager != null) {
                     opened = server.sessionManager
-                            .openExisting(id)
-                            .orElseThrow(() ->
-                                    new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + id));
+                            .openExisting(sessionId)
+                            .orElseThrow(() -> new AcpRpc.RpcException(
+                                    AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId));
                 } else {
                     opened = server.sessionFactory.open(
-                            new AcpSessionFactory.Context(id, cwd, additionalDirs, mcpServers, client));
+                            new AcpSessionFactory.Context(sessionId, cwd, additionalDirs, mcpServers, client));
                     if (opened == null) {
-                        throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + id);
+                        throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
                     }
                 }
-                return wrapManaged(opened);
-            });
+                ManagedSession candidate = wrapManaged(opened);
+                ManagedSession existing = sessions.putIfAbsent(sessionId, candidate);
+                if (existing != null) {
+                    candidate.stateSub().close();
+                    opened.close();
+                    managed = existing;
+                } else {
+                    managed = candidate;
+                }
+            }
             AgentSession session = managed.session();
 
             // Per ACP v1 spec, replay persisted history via session/update BEFORE returning LoadSessionResponse.
@@ -395,7 +419,7 @@ public final class AcpServer {
                                 "cwd",
                                 cwd,
                                 "title",
-                                server.sessionManager.sessionName(id).orElse(null),
+                                header.map(SessionHeader::title).orElse(null),
                                 "updatedAt",
                                 updatedAt != null ? updatedAt.toString() : null)));
             }
@@ -426,6 +450,8 @@ public final class AcpServer {
             String sessionId = requireString(params, "sessionId");
             ManagedSession removed = sessions.remove(sessionId);
             if (removed != null) {
+                CancellationToken active = removed.activeCancel().get();
+                if (active != null) active.cancel();
                 removed.stateSub().close();
                 client.clearSession(sessionId);
             }
@@ -440,21 +466,26 @@ public final class AcpServer {
                 throw new AcpRpc.RpcException(AcpRpc.ERR_RESOURCE_NOT_FOUND, "Session not found: " + sessionId);
             }
             if (!(params.get("prompt") instanceof List<?> rawPrompt)) {
+                releasePromptReservation(managed);
                 throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "prompt must be an array");
             }
             List<Content> content = AcpCodec.decodePromptBlocks(rawPrompt);
             if (content.isEmpty()) {
+                releasePromptReservation(managed);
                 throw new AcpRpc.RpcException(AcpRpc.ERR_INVALID_PARAMS, "prompt contains no supported content blocks");
             }
-            if (!managed.promptInFlight().compareAndSet(false, true)) {
-                throw new AcpRpc.RpcException(
-                        AcpRpc.ERR_INVALID_REQUEST, "Another prompt is already in flight for session: " + sessionId);
+            CancellationToken promptCancel = managed.activeCancel().get();
+            if (promptCancel == null) {
+                if (!managed.promptInFlight().compareAndSet(false, true)) {
+                    throw new AcpRpc.RpcException(
+                            AcpRpc.ERR_INVALID_REQUEST,
+                            "Another prompt is already in flight for session: " + sessionId);
+                }
+                promptCancel = new CancellationToken();
+                managed.activeCancel().set(promptCancel);
             }
 
             AgentSession session = managed.session();
-            io.github.bubbletea007.ji.ai.CancellationToken promptCancel =
-                    new io.github.bubbletea007.ji.ai.CancellationToken();
-            managed.activeCancel().set(promptCancel);
             try {
                 if (tryHandleSlashCommand(sessionId, session, content)) {
                     return Map.of("stopReason", "end_turn");
@@ -535,9 +566,14 @@ public final class AcpServer {
             return Map.of("configOptions", configOptions);
         }
 
+        private static void releasePromptReservation(ManagedSession managed) {
+            managed.activeCancel().set(null);
+            managed.promptInFlight().set(false);
+        }
+
         private void registerSession(AgentSession session) {
             ManagedSession prev = sessions.put(session.id(), wrapManaged(session));
-            if (prev != null) prev.stateSub().close();
+            if (prev != null && prev.session() != session) closeManaged(session.id(), prev);
         }
 
         private ManagedSession wrapManaged(AgentSession session) {
@@ -549,8 +585,7 @@ public final class AcpServer {
                     if (!opts.isEmpty()) sendUpdate(id, AcpCodec.configOptionUpdate(opts));
                 }
             });
-            return new ManagedSession(
-                    session, stateSub, new AtomicBoolean(), new java.util.concurrent.atomic.AtomicReference<>());
+            return new ManagedSession(session, stateSub, new AtomicBoolean(), new AtomicReference<>());
         }
 
         private void closeManaged(String sessionId, ManagedSession managed) {

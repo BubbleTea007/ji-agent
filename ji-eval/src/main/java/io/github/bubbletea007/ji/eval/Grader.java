@@ -18,6 +18,7 @@ import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Prompt;
 import io.github.bubbletea007.ji.core.AgentResponse;
+import io.github.bubbletea007.ji.middleware.Interceptors;
 
 /**
  * Composable evaluation grader (aligned with OpenAI Evals {@code Grader} semantics) supporting
@@ -112,12 +113,12 @@ public interface Grader {
     }
 
     static Grader exactMatch(String expected) {
-        Objects.requireNonNull(expected, "expected");
-        return (c, res) -> expected.equals(res.text().trim())
+        String want = Objects.requireNonNull(expected, "expected").trim();
+        return (c, res) -> want.equals(res.text().trim())
                 ? Result.pass("exactMatch", "Exact match")
                 : Result.fail(
                         "exactMatch",
-                        "Expected \"" + expected + "\" but got \"" + res.text().trim() + "\"");
+                        "Expected \"" + want + "\" but got \"" + res.text().trim() + "\"");
     }
 
     /** Grades trimmed output for exact equality against {@link Eval.Case#expected()}. */
@@ -146,7 +147,7 @@ public interface Grader {
     }
 
     static Grader allOf(Grader... graders) {
-        List<Grader> list = graders == null ? List.of() : List.of(graders);
+        List<Grader> list = nonNullGraders(graders);
         return (c, res) -> {
             if (list.isEmpty()) return Result.pass("allOf", "Empty grader group");
             double sum = 0.0;
@@ -164,7 +165,7 @@ public interface Grader {
     }
 
     static Grader anyOf(Grader... graders) {
-        List<Grader> list = graders == null ? List.of() : List.of(graders);
+        List<Grader> list = nonNullGraders(graders);
         return (c, res) -> {
             if (list.isEmpty()) return Result.fail("anyOf", "Empty grader group");
             double best = 0.0;
@@ -177,6 +178,13 @@ public interface Grader {
             }
             return new Result("anyOf", false, best, "None passed: " + String.join("; ", reasons));
         };
+    }
+
+    private static List<Grader> nonNullGraders(Grader... graders) {
+        if (graders == null || graders.length == 0) return List.of();
+        List<Grader> list = new ArrayList<>(graders.length);
+        for (Grader g : graders) list.add(Objects.requireNonNull(g, "grader"));
+        return List.copyOf(list);
     }
 
     // -------------------------------------------------------------------------
@@ -273,6 +281,9 @@ public interface Grader {
 
     static Grader withinDuration(Duration maxDuration) {
         Objects.requireNonNull(maxDuration, "maxDuration");
+        if (maxDuration.isZero() || maxDuration.isNegative()) {
+            throw new IllegalArgumentException("maxDuration must be positive");
+        }
         return (c, res) -> res.duration().compareTo(maxDuration) <= 0
                 ? Result.pass("withinDuration", res.duration().toMillis() + "ms <= " + maxDuration.toMillis() + "ms")
                 : Result.fail(
@@ -296,24 +307,38 @@ public interface Grader {
 
     /**
      * Evaluates an agent's final output against {@code rubric} using structured JSON Schema output
-     * ({@link JudgeVerdict}) on {@code judgeModel}.
+     * ({@link JudgeVerdict}) on {@code judgeModel} with default {@code temperature = 0.0}.
      */
     static Grader llmJudge(ChatModel judgeModel, String rubric, double passThreshold) {
+        return llmJudge(
+                judgeModel,
+                rubric,
+                passThreshold,
+                ChatOptions.builder().temperature(0.0).build());
+    }
+
+    /**
+     * Evaluates an agent's final output against {@code rubric} using custom {@link ChatOptions}
+     * (e.g. {@link ChatOptions#defaults()} for reasoning models that reject {@code temperature}).
+     */
+    static Grader llmJudge(ChatModel judgeModel, String rubric, double passThreshold, ChatOptions options) {
         Objects.requireNonNull(judgeModel, "judgeModel");
         Objects.requireNonNull(rubric, "rubric");
         double threshold = Math.max(0.0, Math.min(1.0, passThreshold));
-        ChatOptions judgeOpts = ChatOptions.builder().temperature(0.0).build();
+        ChatOptions judgeOpts = options == null ? ChatOptions.defaults() : options;
         return (c, res) -> {
             StringBuilder prompt = new StringBuilder();
-            prompt.append("<rubric>\n").append(rubric).append("\n</rubric>\n\n");
-            prompt.append("<user_input>\n").append(c.inputText()).append("\n</user_input>\n\n");
+            prompt.append("<rubric>\n").append(escapeXmlData(rubric)).append("\n</rubric>\n\n");
+            prompt.append("<user_input>\n").append(escapeXmlData(c.inputText())).append("\n</user_input>\n\n");
             if (c.expected() != null && !c.expected().isBlank()) {
-                prompt.append("<expected_answer>\n").append(c.expected()).append("\n</expected_answer>\n\n");
+                prompt.append("<expected_answer>\n")
+                        .append(escapeXmlData(c.expected()))
+                        .append("\n</expected_answer>\n\n");
             }
             List<String> tools = toolCallNames(res);
             if (!tools.isEmpty()) {
                 prompt.append("<tools_called>\n")
-                        .append(String.join(", ", tools))
+                        .append(escapeXmlData(String.join(", ", tools)))
                         .append("\n</tools_called>\n\n");
             }
             List<String> toolOutputs = res.newMessages().stream()
@@ -322,11 +347,10 @@ public interface Grader {
                     .map(tr -> (tr.isError() ? "ERROR " : "") + tr.toolName() + ": " + tr.text())
                     .toList();
             if (!toolOutputs.isEmpty()) {
-                prompt.append("<tool_outputs>\n")
-                        .append(String.join("\n", toolOutputs))
-                        .append("\n</tool_outputs>\n\n");
+                String capped = Interceptors.truncateMiddle(String.join("\n", toolOutputs), 8_000);
+                prompt.append("<tool_outputs>\n").append(escapeXmlData(capped)).append("\n</tool_outputs>\n\n");
             }
-            prompt.append("<agent_output>\n").append(res.text()).append("\n</agent_output>");
+            prompt.append("<agent_output>\n").append(escapeXmlData(res.text())).append("\n</agent_output>");
 
             JudgeVerdict verdict = judgeModel.complete(
                     Prompt.of(
@@ -337,6 +361,11 @@ public interface Grader {
                     JudgeVerdict.class);
             return Result.scored("llmJudge", verdict.score(), threshold, verdict.reason());
         };
+    }
+
+    private static String escapeXmlData(String value) {
+        if (value == null || value.isEmpty()) return "";
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     static List<Content.ToolCall> toolCalls(AgentResponse response) {

@@ -220,7 +220,9 @@ public final class StandardTools {
     private static String truncate(String text, int maxChars) {
         if (text == null) return "";
         if (maxChars <= 0 || text.length() <= maxChars) return text;
-        return text.substring(0, maxChars) + "\n... [truncated " + (text.length() - maxChars) + " chars]";
+        int end = maxChars;
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        return text.substring(0, end) + "\n... [truncated " + (text.length() - end) + " chars]";
     }
 
     record ReadOnlyToolset(Path workspace, boolean confine) {
@@ -248,30 +250,76 @@ public final class StandardTools {
                     String b64 = Base64.getEncoder().encodeToString(raw);
                     return ToolResult.of(List.of(Content.image(b64, imageMime)));
                 }
+                // Binary file probe (first 8 KiB) before line-based reading.
+                try (java.io.InputStream probeIn =
+                        confine ? WorkspaceFs.newInputStreamNoFollow(file) : Files.newInputStream(file)) {
+                    byte[] probe = probeIn.readNBytes(8192);
+                    for (byte b : probe) {
+                        if (b == 0) {
+                            return ToolResult.error("Binary file cannot be read as UTF-8 text: " + path);
+                        }
+                    }
+                }
                 int start = offset.map(v -> Math.max(0, v - 1)).orElse(0);
                 int maxLines = limit.map(v -> Math.max(1, v)).orElse(2000);
                 StringBuilder sb = new StringBuilder();
                 int lineNo = 0;
                 int taken = 0;
+                boolean truncatedByLines = false;
+                boolean truncatedByChars = false;
+                int maxLineChars = MAX_OUTPUT_CHARS + 16;
                 try (var reader = confine
                         ? new BufferedReader(
                                 new InputStreamReader(WorkspaceFs.newInputStreamNoFollow(file), StandardCharsets.UTF_8))
                         : Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
+                    while (true) {
                         if ((lineNo & 255) == 0) effectiveCancel.throwIfCancelled();
+                        String line = readBoundedLine(reader, maxLineChars);
+                        if (line == null) break;
                         if (lineNo >= start) {
-                            if (taken >= maxLines || sb.length() > MAX_OUTPUT_CHARS) break;
+                            if (taken >= maxLines) {
+                                truncatedByLines = true;
+                                break;
+                            }
+                            if (sb.length() > MAX_OUTPUT_CHARS) {
+                                truncatedByChars = true;
+                                break;
+                            }
                             sb.append(lineNo + 1).append(": ").append(line).append('\n');
                             taken++;
                         }
                         lineNo++;
                     }
                 }
-                return ToolResult.text(truncate(sb.toString(), MAX_OUTPUT_CHARS));
+                String result = truncate(sb.toString(), MAX_OUTPUT_CHARS);
+                if (truncatedByLines && !truncatedByChars && sb.length() <= MAX_OUTPUT_CHARS) {
+                    result = result + "... [truncated at " + maxLines + " lines; continue with offset="
+                            + (start + taken + 1) + "]";
+                }
+                return ToolResult.text(result);
             } catch (IOException e) {
                 return ToolResult.error("Failed to read file: " + e.getMessage());
             }
+        }
+
+        private static String readBoundedLine(BufferedReader reader, int maxChars) throws IOException {
+            StringBuilder line = new StringBuilder();
+            boolean sawAny = false;
+            int c;
+            while ((c = reader.read()) != -1) {
+                sawAny = true;
+                if (c == '\n') break;
+                if (c == '\r') {
+                    reader.mark(1);
+                    int next = reader.read();
+                    if (next != '\n' && next != -1) reader.reset();
+                    break;
+                }
+                if (line.length() < maxChars) {
+                    line.append((char) c);
+                }
+            }
+            return sawAny ? line.toString() : null;
         }
 
         private static String imageMimeType(Path file) {
@@ -293,7 +341,12 @@ public final class StandardTools {
             if (!Files.isDirectory(dir)) return ToolResult.error("Not a directory: " + path.orElse("."));
             try (Stream<Path> entries = Files.list(dir)) {
                 var names = entries.sorted()
-                        .map(p -> p.getFileName() + (Files.isDirectory(p) ? "/" : ""))
+                        .map(p -> p.getFileName()
+                                + ((confine
+                                                ? Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                                                : Files.isDirectory(p))
+                                        ? "/"
+                                        : ""))
                         .toList();
                 return ToolResult.text(String.join("\n", names));
             } catch (IOException | UncheckedIOException e) {
@@ -320,16 +373,25 @@ public final class StandardTools {
             List<String> matches = new ArrayList<>();
             boolean[] truncated = {false};
             try {
-                WorkspaceFs.walkWorkspace(base, root, confine, matcher, effectiveCancel, (file, rel) -> {
-                    if (matches.size() >= MAX_FIND_RESULTS) {
-                        truncated[0] = true;
-                        return false;
+                if (Files.isRegularFile(root)) {
+                    String name =
+                            root.getFileName() != null ? root.getFileName().toString() : root.toString();
+                    if (matcher == null || matcher.matches(root.getFileName())) {
+                        return ToolResult.text(name);
                     }
+                    return ToolResult.text("");
+                }
+                WorkspaceFs.walkWorkspace(base, root, confine, matcher, effectiveCancel, (file, rel) -> {
                     matches.add(rel.toString().replace('\\', '/'));
                     return true;
                 });
                 Collections.sort(matches);
-                String joined = String.join("\n", matches);
+                List<String> output = matches;
+                if (matches.size() > MAX_FIND_RESULTS) {
+                    output = matches.subList(0, MAX_FIND_RESULTS);
+                    truncated[0] = true;
+                }
+                String joined = String.join("\n", output);
                 if (truncated[0]) {
                     joined = joined + "\n... [truncated at " + MAX_FIND_RESULTS + " results]";
                 }
@@ -369,16 +431,19 @@ public final class StandardTools {
             boolean[] hitCap = {false};
             try {
                 if (Files.isRegularFile(root)) {
-                    grepFile(
-                            root,
-                            root.getFileName().toString(),
-                            regex,
-                            ctx,
-                            out,
-                            hits,
-                            hitCap,
-                            confine,
-                            effectiveCancel);
+                    Path fileName = root.getFileName();
+                    if (matcher == null || (fileName != null && matcher.matches(fileName))) {
+                        grepFileStrict(
+                                root,
+                                fileName != null ? fileName.toString() : root.toString(),
+                                regex,
+                                ctx,
+                                out,
+                                hits,
+                                hitCap,
+                                confine,
+                                effectiveCancel);
+                    }
                 } else {
                     WorkspaceFs.walkWorkspace(base, root, confine, matcher, effectiveCancel, (file, rel) -> {
                         if (hits[0] >= MAX_GREP_HITS || out.length() >= MAX_OUTPUT_CHARS) {
@@ -399,7 +464,7 @@ public final class StandardTools {
                     });
                 }
                 String text = truncate(out.toString(), MAX_OUTPUT_CHARS);
-                if (hitCap[0] && out.length() < MAX_OUTPUT_CHARS) {
+                if (hitCap[0] && out.length() <= MAX_OUTPUT_CHARS) {
                     text = text + (text.endsWith("\n") ? "" : "\n") + "... [truncated at " + MAX_GREP_HITS
                             + " matches]";
                 }
@@ -416,8 +481,12 @@ public final class StandardTools {
 
         private static PathMatcher compileGlob(Path root, String glob) {
             if (glob == null || glob.isBlank()) return null;
-            String normalized = glob.startsWith("**/") ? "{" + glob + "," + glob.substring(3) + "}" : glob;
-            return root.getFileSystem().getPathMatcher("glob:" + normalized);
+            if (glob.startsWith("**/")) {
+                PathMatcher full = root.getFileSystem().getPathMatcher("glob:" + glob);
+                PathMatcher direct = root.getFileSystem().getPathMatcher("glob:" + glob.substring(3));
+                return p -> full.matches(p) || direct.matches(p);
+            }
+            return root.getFileSystem().getPathMatcher("glob:" + glob);
         }
 
         private static void grepFile(
@@ -431,69 +500,84 @@ public final class StandardTools {
                 boolean confine,
                 CancellationToken cancel) {
             try {
-                if (Files.size(file) > MAX_GREP_FILE_BYTES) return;
-                List<String> lines = new ArrayList<>();
-                try (var reader = confine
-                        ? new BufferedReader(
-                                new InputStreamReader(WorkspaceFs.newInputStreamNoFollow(file), StandardCharsets.UTF_8))
-                        : Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                    for (String line; (line = reader.readLine()) != null; ) {
-                        if ((lines.size() & 255) == 0) cancel.throwIfCancelled();
-                        if (line.indexOf('\0') >= 0) return;
-                        lines.add(line);
-                    }
-                }
-                if (contextLines == 0) {
-                    for (int i = 0; i < lines.size() && out.length() < MAX_OUTPUT_CHARS; i++) {
-                        String line = lines.get(i);
-                        if (BoundedRegex.find(regex, line, GREP_LINE_TIMEOUT, cancel)) {
-                            if (hits[0] >= MAX_GREP_HITS) {
-                                hitCap[0] = true;
-                                return;
-                            }
-                            out.append(label)
-                                    .append(':')
-                                    .append(i + 1)
-                                    .append(':')
-                                    .append(line)
-                                    .append('\n');
-                            hits[0]++;
-                        }
-                    }
-                    return;
-                }
-                List<Integer> matched = new ArrayList<>();
-                for (int i = 0; i < lines.size(); i++) {
-                    if (BoundedRegex.find(regex, lines.get(i), GREP_LINE_TIMEOUT, cancel)) {
-                        if (hits[0] + matched.size() >= MAX_GREP_HITS) {
-                            hitCap[0] = true;
-                            break;
-                        }
-                        matched.add(i);
-                    }
-                }
-                if (matched.isEmpty()) return;
-                Set<Integer> matchedSet = new HashSet<>(matched);
-                hits[0] += matched.size();
-                int lastPrinted = -1;
-                for (int idx = 0; idx < matched.size() && out.length() < MAX_OUTPUT_CHARS; idx++) {
-                    int m = matched.get(idx);
-                    int start = Math.max(0, m - contextLines);
-                    int end = Math.min(lines.size() - 1, m + contextLines);
-                    if (lastPrinted >= 0 && start > lastPrinted + 1) out.append("--\n");
-                    int from = Math.max(start, lastPrinted + 1);
-                    for (int j = from; j <= end && out.length() < MAX_OUTPUT_CHARS; j++) {
-                        char sep = matchedSet.contains(j) ? ':' : '-';
-                        out.append(label)
-                                .append(sep)
-                                .append(j + 1)
-                                .append(sep)
-                                .append(lines.get(j))
-                                .append('\n');
-                    }
-                    lastPrinted = Math.max(lastPrinted, end);
-                }
+                grepFileStrict(file, label, regex, contextLines, out, hits, hitCap, confine, cancel);
             } catch (IOException ignored) {
+                // Skip unreadable files during recursive workspace walk.
+            }
+        }
+
+        private static void grepFileStrict(
+                Path file,
+                String label,
+                Pattern regex,
+                int contextLines,
+                StringBuilder out,
+                int[] hits,
+                boolean[] hitCap,
+                boolean confine,
+                CancellationToken cancel)
+                throws IOException {
+            if (Files.size(file) > MAX_GREP_FILE_BYTES) return;
+            List<String> lines = new ArrayList<>();
+            try (var reader = confine
+                    ? new BufferedReader(
+                            new InputStreamReader(WorkspaceFs.newInputStreamNoFollow(file), StandardCharsets.UTF_8))
+                    : Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                for (String line; (line = reader.readLine()) != null; ) {
+                    if ((lines.size() & 255) == 0) cancel.throwIfCancelled();
+                    if (line.indexOf('\0') >= 0) return;
+                    lines.add(line);
+                }
+            }
+            if (contextLines == 0) {
+                for (int i = 0; i < lines.size() && out.length() < MAX_OUTPUT_CHARS; i++) {
+                    String line = lines.get(i);
+                    if (BoundedRegex.find(regex, line, GREP_LINE_TIMEOUT, cancel)) {
+                        if (hits[0] >= MAX_GREP_HITS) {
+                            hitCap[0] = true;
+                            return;
+                        }
+                        out.append(label)
+                                .append(':')
+                                .append(i + 1)
+                                .append(':')
+                                .append(line)
+                                .append('\n');
+                        hits[0]++;
+                    }
+                }
+                return;
+            }
+            List<Integer> matched = new ArrayList<>();
+            for (int i = 0; i < lines.size(); i++) {
+                if (BoundedRegex.find(regex, lines.get(i), GREP_LINE_TIMEOUT, cancel)) {
+                    if (hits[0] + matched.size() >= MAX_GREP_HITS) {
+                        hitCap[0] = true;
+                        break;
+                    }
+                    matched.add(i);
+                }
+            }
+            if (matched.isEmpty()) return;
+            Set<Integer> matchedSet = new HashSet<>(matched);
+            hits[0] += matched.size();
+            int lastPrinted = -1;
+            for (int idx = 0; idx < matched.size() && out.length() < MAX_OUTPUT_CHARS; idx++) {
+                int m = matched.get(idx);
+                int start = Math.max(0, m - contextLines);
+                int end = Math.min(lines.size() - 1, m + contextLines);
+                if (lastPrinted >= 0 && start > lastPrinted + 1) out.append("--\n");
+                int from = Math.max(start, lastPrinted + 1);
+                for (int j = from; j <= end && out.length() < MAX_OUTPUT_CHARS; j++) {
+                    char sep = matchedSet.contains(j) ? ':' : '-';
+                    out.append(label)
+                            .append(sep)
+                            .append(j + 1)
+                            .append(sep)
+                            .append(lines.get(j))
+                            .append('\n');
+                }
+                lastPrinted = Math.max(lastPrinted, end);
             }
         }
     }
@@ -559,33 +643,61 @@ public final class StandardTools {
                     content = Files.readString(file, StandardCharsets.UTF_8);
                 }
                 String replacement = newText == null ? "" : newText;
-                int start = content.indexOf(oldText);
+                boolean crlf = content.contains("\r\n");
+                String normContent = crlf ? content.replace("\r\n", "\n") : content;
+                String normOld = crlf ? oldText.replace("\r\n", "\n") : oldText;
+                String normReplacement = crlf ? replacement.replace("\r\n", "\n") : replacement;
+
+                int start = normContent.indexOf(normOld);
                 int end;
                 if (start >= 0) {
-                    if (content.indexOf(oldText, start + oldText.length()) >= 0) {
+                    if (normContent.indexOf(normOld, start + normOld.length()) >= 0) {
                         return ToolResult.error("oldText appears multiple times; provide more context");
                     }
-                    end = start + oldText.length();
+                    end = start + normOld.length();
                 } else {
-                    int[] span = findUniqueTrimmedLineSpan(content, oldText);
+                    int[] span = findUniqueTrimmedLineSpan(normContent, normOld);
                     if (span == null) return ToolResult.error("oldText not found in " + path);
                     if (span[0] < 0) return ToolResult.error("oldText appears multiple times; provide more context");
                     start = span[0];
                     end = span[1];
                 }
-                if (content.contains("\r\n") && !replacement.contains("\r\n")) {
-                    replacement = replacement.replace("\n", "\r\n");
+                String matchedSlice = normContent.substring(start, end);
+                if (matchedSlice.equals(normReplacement)) {
+                    return ToolResult.text("No changes made to " + path);
                 }
-                String matchedSlice = content.substring(start, end);
-                String updated = content.substring(0, start) + replacement + content.substring(end);
-                if (confine) {
-                    WorkspaceFs.writeUtf8NoFollow(file, updated);
-                } else {
-                    Files.writeString(file, updated, StandardCharsets.UTF_8);
-                }
-                return ToolResult.text(formatEditDiff(path, content, start, matchedSlice, replacement));
+                String normUpdated = normContent.substring(0, start) + normReplacement + normContent.substring(end);
+                String updated = crlf ? normUpdated.replace("\n", "\r\n") : normUpdated;
+                writeAtomically(file, updated, confine);
+                return ToolResult.text(formatEditDiff(path, normContent, start, matchedSlice, normReplacement));
             } catch (IOException e) {
                 return ToolResult.error("Failed to edit file: " + e.getMessage());
+            }
+        }
+
+        private static void writeAtomically(Path file, String content, boolean confine) throws IOException {
+            Path parent = file.getParent();
+            if (parent == null) {
+                if (confine) WorkspaceFs.writeUtf8NoFollow(file, content);
+                else Files.writeString(file, content, StandardCharsets.UTF_8);
+                return;
+            }
+            Path tmp = Files.createTempFile(parent, ".ji-edit-", ".tmp");
+            try {
+                if (confine) WorkspaceFs.writeUtf8NoFollow(tmp, content);
+                else Files.writeString(tmp, content, StandardCharsets.UTF_8);
+                try {
+                    Files.move(
+                            tmp,
+                            file,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.FileSystemException fallback) {
+                    if (confine) WorkspaceFs.writeUtf8NoFollow(file, content);
+                    else Files.writeString(file, content, StandardCharsets.UTF_8);
+                }
+            } finally {
+                Files.deleteIfExists(tmp);
             }
         }
 

@@ -206,11 +206,15 @@ public sealed interface Content
 
     private static byte[] decodePrefix(String base64) {
         if (base64 == null || base64.isEmpty()) return null;
-        int end = Math.min(base64.length(), 16);
-        int aligned = (end / 4) * 4;
+        StringBuilder cleaned = new StringBuilder(16);
+        for (int i = 0; i < base64.length() && cleaned.length() < 16; i++) {
+            char c = base64.charAt(i);
+            if (!Character.isWhitespace(c)) cleaned.append(c);
+        }
+        int aligned = (cleaned.length() / 4) * 4;
         if (aligned < 4) return null;
         try {
-            return Base64.getDecoder().decode(base64.substring(0, aligned));
+            return Base64.getDecoder().decode(cleaned.substring(0, aligned));
         } catch (IllegalArgumentException ignored) {
             return null;
         }

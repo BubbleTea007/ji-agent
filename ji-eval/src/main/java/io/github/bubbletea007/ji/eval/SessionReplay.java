@@ -24,6 +24,7 @@ import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentSession;
+import io.github.bubbletea007.ji.core.AgentStream;
 import io.github.bubbletea007.ji.core.Compaction;
 import io.github.bubbletea007.ji.core.RunContext;
 import io.github.bubbletea007.ji.core.ToolResult;
@@ -68,6 +69,20 @@ public final class SessionReplay {
         }
 
         /**
+         * Returns a lazy {@link AgentStream} running this slice against a fresh session on
+         * {@code agent}; callers must close the returned session indirectly via stream completion.
+         */
+        public AgentStream stream(Agent agent) {
+            Objects.requireNonNull(agent, "agent");
+            AgentSession session = agent.newSession("replay-" + UUID.randomUUID(), history);
+            return session.stream(List.of(userMessage)).onEvent(e -> {
+                if (e instanceof io.github.bubbletea007.ji.core.AgentEvent.AgentEnd) {
+                    session.close();
+                }
+            });
+        }
+
+        /**
          * Strict offline tool replay interceptor backed by paired tool calls recorded in
          * {@link #originalTurnMessages()}. Fails fast on unrecorded calls to prevent side effects.
          */
@@ -106,15 +121,19 @@ public final class SessionReplay {
         Objects.requireNonNull(jsonl, "jsonl");
         SessionHeader header = null;
         List<SessionEntry> entries = new ArrayList<>();
+        boolean checkedHeader = false;
         for (String line : jsonl.split("\\R")) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
-            Map<String, Object> raw = JsonCodec.readMap(trimmed);
-            if (header == null && SessionHeader.TYPE.equals(raw.get("type"))) {
-                header = SessionHeader.fromJson(trimmed);
-            } else {
-                entries.add(SessionEntry.fromJson(trimmed));
+            if (!checkedHeader) {
+                checkedHeader = true;
+                Map<String, Object> first = JsonCodec.readMap(trimmed);
+                if (SessionHeader.TYPE.equals(first.get("type"))) {
+                    header = SessionHeader.fromJson(trimmed);
+                    continue;
+                }
             }
+            entries.add(SessionEntry.fromJson(trimmed));
         }
         return new SessionReplay(header, entries);
     }

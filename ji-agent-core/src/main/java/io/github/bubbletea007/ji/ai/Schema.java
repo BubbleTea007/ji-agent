@@ -23,12 +23,13 @@ public final class Schema {
     static final Map<String, Object> NULL_SCHEMA = Map.of("type", "null");
     private static final Map<String, Object> EMPTY_OBJ =
             Map.of("type", "object", "properties", Map.of(), "required", List.of(), "additionalProperties", false);
-    private static final Schema EMPTY = new Schema(Map.of());
+    private static final Schema EMPTY_OBJECT = new Schema(EMPTY_OBJ);
+    private static final Schema ANY = new Schema(Map.of());
 
     private final Map<String, Object> map;
 
     public Schema(Map<String, Object> map) {
-        this.map = map == null || map.isEmpty() ? EMPTY_OBJ : JsonCodec.deepCopyMap(map);
+        this.map = map == null || map.isEmpty() ? Map.of() : JsonCodec.deepCopyMap(map);
     }
 
     /** Returns the immutable JSON Schema map representation. */
@@ -95,7 +96,8 @@ public final class Schema {
 
     private Schema withKeyword(String key, Object value) {
         Map<String, Object> copy = new LinkedHashMap<>(map);
-        copy.put(key, value);
+        if (value == null) copy.remove(key);
+        else copy.put(key, value);
         return new Schema(copy);
     }
 
@@ -119,7 +121,7 @@ public final class Schema {
     }
 
     public static Schema emptyObject() {
-        return EMPTY;
+        return EMPTY_OBJECT;
     }
 
     public static Schema string() {
@@ -177,7 +179,7 @@ public final class Schema {
     }
 
     public static Schema fromMap(Map<String, Object> raw) {
-        return raw == null || raw.isEmpty() ? EMPTY : new Schema(raw);
+        return raw == null || raw.isEmpty() ? ANY : new Schema(raw);
     }
 
     public static Schema fromType(Type type) {
@@ -185,7 +187,7 @@ public final class Schema {
     }
 
     public static Schema fromType(Type type, String desc) {
-        return type == null ? EMPTY : SchemaDeriver.derive(type, desc);
+        return type == null ? EMPTY_OBJECT : SchemaDeriver.derive(type, desc);
     }
 
     static Map<String, Object> nullableMap(Map<String, Object> src) {
@@ -229,16 +231,6 @@ public final class Schema {
 
         public ObjectBuilder additionalProperties(Schema schema) {
             additionalProperties = schema == null ? null : schema.toMap();
-            return this;
-        }
-
-        public ObjectBuilder keyword(String k, Object v) {
-            if ("additionalProperties".equals(k)) {
-                additionalProperties = v;
-                return this;
-            }
-            if (v == null) extra.remove(k);
-            else extra.put(k, v);
             return this;
         }
 

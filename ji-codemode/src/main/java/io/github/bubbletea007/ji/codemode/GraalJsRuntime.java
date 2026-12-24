@@ -51,9 +51,19 @@ final class GraalJsRuntime implements AutoCloseable {
     }
 
     private static final HostEvent.Cancelled CANCEL_EVENT = new HostEvent.Cancelled();
+    private static final int MAX_TOOL_META_CACHE = 256;
+
+    private record ToolMetaKey(String name, String description, Map<String, Object> schema) {}
 
     private final Engine engine;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Map<ToolMetaKey, Map<String, Object>> toolMetaCache =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ToolMetaKey, Map<String, Object>> eldest) {
+                    return size() > MAX_TOOL_META_CACHE;
+                }
+            });
 
     GraalJsRuntime() {
         this.engine = Engine.newBuilder("js")
@@ -88,12 +98,18 @@ final class GraalJsRuntime implements AutoCloseable {
         List<Map<String, Object>> toolDescriptors = new ArrayList<>(tools.size());
         for (CodeSandbox.ToolSpec spec : tools) {
             toolsByName.put(spec.name(), spec);
-            toolDescriptors.add(JsonCodec.obj(
-                    "name", spec.name(),
-                    "jsName", SchemaToTypeScript.toJsIdentifier(spec.name()),
-                    "description", spec.description(),
-                    "signature",
-                            SchemaToTypeScript.renderSignature(spec, SchemaToTypeScript.DEFAULT_MAX_SCHEMA_CHARS)));
+            ToolMetaKey metaKey = new ToolMetaKey(
+                    spec.name(), spec.description(), spec.parameters().toMap());
+            Map<String, Object> desc = toolMetaCache.computeIfAbsent(
+                    metaKey,
+                    k -> JsonCodec.obj(
+                            "name", k.name(),
+                            "jsName", SchemaToTypeScript.toJsIdentifier(k.name()),
+                            "description", k.description(),
+                            "signature",
+                                    SchemaToTypeScript.renderSignature(
+                                            spec, SchemaToTypeScript.DEFAULT_MAX_SCHEMA_CHARS)));
+            toolDescriptors.add(desc);
         }
 
         String toolsJson = JsonCodec.write(toolDescriptors);
@@ -231,6 +247,8 @@ final class GraalJsRuntime implements AutoCloseable {
                         return cancelledResult(parentCancel, outputs, invocations, startedNanos);
                     }
                     if (event instanceof HostEvent.ToolSettled settled) {
+                        JiException settledTerm = terminalToolError.get();
+                        if (settledTerm != null) throw settledTerm;
                         if (runCancel.isCancelled()) {
                             return cancelledResult(parentCancel, outputs, invocations, startedNanos);
                         }
@@ -238,6 +256,8 @@ final class GraalJsRuntime implements AutoCloseable {
                     }
                 }
             } catch (PolyglotException e) {
+                JiException term = terminalToolError.get();
+                if (term != null) throw term;
                 if (e.isCancelled() || e.isResourceExhausted()) {
                     if (parentCancel.isCancelled()) {
                         return cancelledResult(parentCancel, outputs, invocations, startedNanos);
@@ -373,9 +393,8 @@ final class GraalJsRuntime implements AutoCloseable {
         }
 
         inFlightTools.incrementAndGet();
-        Thread.ofVirtual().name("ji-codemode-tool-" + callId).start(() -> {
+        Thread worker = Thread.ofVirtual().name("ji-codemode-tool-" + callId).unstarted(() -> {
             Thread self = Thread.currentThread();
-            toolThreads.add(self);
             long toolStart = System.nanoTime();
             boolean acquired = false;
             try {
@@ -394,9 +413,7 @@ final class GraalJsRuntime implements AutoCloseable {
                     runCancel.cancel();
                     return;
                 }
-                boolean cancelled = runCancel.isCancelled()
-                        || (t instanceof JiException je && je.code() == JiException.Code.ABORTED);
-                if (!cancelled) {
+                if (!runCancel.isCancelled()) {
                     invocations.add(new CodeSandbox.ToolInvocation(toolName, parsedArgs, true, elapsedMs(toolStart)));
                     String msg = t.getMessage() != null && !t.getMessage().isBlank()
                             ? t.getMessage()
@@ -410,6 +427,8 @@ final class GraalJsRuntime implements AutoCloseable {
                 inFlightTools.decrementAndGet();
             }
         });
+        toolThreads.add(worker);
+        worker.start();
     }
 
     private static boolean isTerminalToolError(JiException e) {

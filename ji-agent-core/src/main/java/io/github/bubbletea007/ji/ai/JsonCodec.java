@@ -64,7 +64,7 @@ public final class JsonCodec {
     public static <T> T read(String json, Class<T> type) {
         try {
             return MAPPER.readValue(json, type);
-        } catch (JacksonException e) {
+        } catch (JacksonException | IllegalArgumentException e) {
             throw new JiException(JiException.Code.INVALID_JSON, "Invalid JSON: " + e.getMessage(), e);
         }
     }
@@ -371,11 +371,6 @@ public final class JsonCodec {
         }
     }
 
-    static Map<String, Object> parseArguments(String rawJson) {
-        Map<String, Object> parsed = tryParseObject(rawJson);
-        return parsed != null ? parsed : Map.of();
-    }
-
     @SuppressWarnings("unchecked")
     static Map<String, Object> tryParseObject(String rawJson) {
         if (rawJson == null || rawJson.isBlank()) return null;
@@ -416,16 +411,10 @@ public final class JsonCodec {
         mod.addSerializer(Message.Assistant.class, msgSer);
         mod.addSerializer(Message.ToolResult.class, msgSer);
         mod.addDeserializer(Message.class, objectDeserializer(JsonCodec::decodeMessage));
-        mod.addDeserializer(
-                Message.System.class, objectDeserializer(raw -> decodeSystem(requireObject(raw, "Message.System"))));
-        mod.addDeserializer(
-                Message.User.class, objectDeserializer(raw -> decodeUser(requireObject(raw, "Message.User"))));
-        mod.addDeserializer(
-                Message.Assistant.class,
-                objectDeserializer(raw -> decodeAssistant(requireObject(raw, "Message.Assistant"))));
-        mod.addDeserializer(
-                Message.ToolResult.class,
-                objectDeserializer(raw -> decodeToolResult(requireObject(raw, "Message.ToolResult"))));
+        addObjDeserializer(mod, Message.System.class, "Message.System", JsonCodec::decodeSystem);
+        addObjDeserializer(mod, Message.User.class, "Message.User", JsonCodec::decodeUser);
+        addObjDeserializer(mod, Message.Assistant.class, "Message.Assistant", JsonCodec::decodeAssistant);
+        addObjDeserializer(mod, Message.ToolResult.class, "Message.ToolResult", JsonCodec::decodeToolResult);
 
         ValueSerializer<Content> contentSer = mapSerializer(JsonCodec::encodeContent);
         mod.addSerializer(Content.class, contentSer);
@@ -435,48 +424,17 @@ public final class JsonCodec {
         mod.addSerializer(Content.Document.class, contentSer);
         mod.addSerializer(Content.ToolCall.class, contentSer);
         mod.addDeserializer(Content.class, objectDeserializer(JsonCodec::decodeContent));
-        mod.addDeserializer(
-                Content.Text.class, objectDeserializer(raw -> decodeText(requireObject(raw, "Content.Text"))));
-        mod.addDeserializer(
-                Content.Thinking.class,
-                objectDeserializer(raw -> decodeThinking(requireObject(raw, "Content.Thinking"))));
-        mod.addDeserializer(
-                Content.Image.class, objectDeserializer(raw -> decodeImage(requireObject(raw, "Content.Image"))));
-        mod.addDeserializer(
-                Content.Document.class,
-                objectDeserializer(raw -> decodeDocument(requireObject(raw, "Content.Document"))));
-        mod.addDeserializer(
-                Content.ToolCall.class,
-                objectDeserializer(raw -> decodeToolCall(requireObject(raw, "Content.ToolCall"))));
+        addObjDeserializer(mod, Content.Text.class, "Content.Text", JsonCodec::decodeText);
+        addObjDeserializer(mod, Content.Thinking.class, "Content.Thinking", JsonCodec::decodeThinking);
+        addObjDeserializer(mod, Content.Image.class, "Content.Image", JsonCodec::decodeImage);
+        addObjDeserializer(mod, Content.Document.class, "Content.Document", JsonCodec::decodeDocument);
+        addObjDeserializer(mod, Content.ToolCall.class, "Content.ToolCall", JsonCodec::decodeToolCall);
 
         mod.addSerializer(Usage.class, mapSerializer(JsonCodec::encodeUsage));
         mod.addDeserializer(Usage.class, objectDeserializer(JsonCodec::decodeUsage));
 
-        mod.addSerializer(StopReason.class, new ValueSerializer<>() {
-            @Override
-            public void serialize(StopReason value, JsonGenerator gen, SerializationContext ctxt) {
-                gen.writeString(value.json());
-            }
-        });
-        mod.addDeserializer(StopReason.class, new ValueDeserializer<>() {
-            @Override
-            public StopReason deserialize(JsonParser p, DeserializationContext ctxt) {
-                return StopReason.from(p.getValueAsString());
-            }
-        });
-
-        mod.addSerializer(ThinkingLevel.class, new ValueSerializer<>() {
-            @Override
-            public void serialize(ThinkingLevel value, JsonGenerator gen, SerializationContext ctxt) {
-                gen.writeString(value.json());
-            }
-        });
-        mod.addDeserializer(ThinkingLevel.class, new ValueDeserializer<>() {
-            @Override
-            public ThinkingLevel deserialize(JsonParser p, DeserializationContext ctxt) {
-                return ThinkingLevel.from(p.getValueAsString());
-            }
-        });
+        addEnumCodec(mod, StopReason.class, StopReason::json, StopReason::from);
+        addEnumCodec(mod, ThinkingLevel.class, ThinkingLevel::json, ThinkingLevel::from);
 
         mod.addSerializer(Schema.class, mapSerializer(Schema::toMap));
         mod.addDeserializer(Schema.class, objectDeserializer(raw -> {
@@ -485,6 +443,30 @@ public final class JsonCodec {
         }));
 
         return mod;
+    }
+
+    private static <T> void addObjDeserializer(
+            SimpleModule mod, Class<T> type, String name, java.util.function.Function<Map<String, Object>, T> decoder) {
+        mod.addDeserializer(type, objectDeserializer(raw -> decoder.apply(requireObject(raw, name))));
+    }
+
+    private static <T> void addEnumCodec(
+            SimpleModule mod,
+            Class<T> type,
+            java.util.function.Function<T, String> toJson,
+            java.util.function.Function<String, T> fromJson) {
+        mod.addSerializer(type, new ValueSerializer<>() {
+            @Override
+            public void serialize(T value, JsonGenerator gen, SerializationContext ctxt) {
+                gen.writeString(toJson.apply(value));
+            }
+        });
+        mod.addDeserializer(type, new ValueDeserializer<>() {
+            @Override
+            public T deserialize(JsonParser p, DeserializationContext ctxt) {
+                return fromJson.apply(p.getValueAsString());
+            }
+        });
     }
 
     private static <T> ValueSerializer<T> mapSerializer(java.util.function.Function<T, Map<String, Object>> encoder) {

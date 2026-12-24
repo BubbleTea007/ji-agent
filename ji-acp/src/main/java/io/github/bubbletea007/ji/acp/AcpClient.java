@@ -181,17 +181,19 @@ public final class AcpClient {
             cancel.throwIfCancelled();
 
             String sessionId = request.sessionId();
+            if (sessionId == null || sessionId.isBlank()) {
+                throw new JiException(
+                        JiException.Code.INVALID_CONFIG,
+                        "ACP session/request_permission requires a non-blank sessionId");
+            }
             String kind = AcpCodec.inferToolKind(request.toolName(), request.annotations());
             PermissionScope scope = resolveScope(request, kind);
-            if (sessionId != null) {
-                Map<String, Boolean> sessionCache = rememberedDecisions.get(sessionId);
-                if (sessionCache != null) {
-                    Boolean remembered = sessionCache.get(scope.cacheKey());
-                    if (Boolean.TRUE.equals(remembered)) return Approval.Decision.approved();
-                    if (Boolean.FALSE.equals(remembered)) {
-                        return Approval.Decision.denied(
-                                "Rejected by user policy for tool \"" + request.toolName() + "\"");
-                    }
+            Map<String, Boolean> sessionCache = rememberedDecisions.get(sessionId);
+            if (sessionCache != null) {
+                Boolean remembered = sessionCache.get(scope.cacheKey());
+                if (Boolean.TRUE.equals(remembered)) return Approval.Decision.approved();
+                if (Boolean.FALSE.equals(remembered)) {
+                    return Approval.Decision.denied("Rejected by user policy for tool \"" + request.toolName() + "\"");
                 }
             }
 
@@ -241,8 +243,9 @@ public final class AcpClient {
         Map<String, Object> args = request.arguments();
         if ("execute".equals(kind) || args.get("command") instanceof String) {
             String cmd = args.get("command") instanceof String s ? s.trim() : JsonCodec.write(args);
-            return new PermissionScope(
-                    toolName + "|cmd:" + cmd, "Always allow this command", "Always reject this command");
+            String cwd = args.get("cwd") instanceof String c && !c.isBlank() ? c.trim() : "";
+            String key = cwd.isEmpty() ? toolName + "|cmd:" + cmd : toolName + "|cwd:" + cwd + "|cmd:" + cmd;
+            return new PermissionScope(key, "Always allow this command", "Always reject this command");
         }
         for (String targetKey : List.of("path", "file", "url")) {
             if (args.get(targetKey) instanceof String s && !s.isBlank()) {
@@ -294,7 +297,7 @@ public final class AcpClient {
                         opt.kind().wire()))
                 .toList();
 
-        Object result = rpc.sendRequest(
+        Object result = callRpc(
                 "session/request_permission",
                 JsonCodec.obj("sessionId", sessionId, "toolCall", toolCall, "options", encodedOptions),
                 cancellation);
@@ -321,7 +324,7 @@ public final class AcpClient {
         if (!capabilities.readTextFile()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "ACP client does not support fs/read_text_file");
         }
-        Object result = rpc.sendRequest(
+        Object result = callRpc(
                 "fs/read_text_file",
                 JsonCodec.obj(
                         "sessionId",
@@ -352,7 +355,7 @@ public final class AcpClient {
         if (!capabilities.writeTextFile()) {
             throw new JiException(JiException.Code.INVALID_CONFIG, "ACP client does not support fs/write_text_file");
         }
-        rpc.sendRequest(
+        callRpc(
                 "fs/write_text_file",
                 JsonCodec.obj(
                         "sessionId", Objects.requireNonNull(sessionId, "sessionId"),
@@ -368,6 +371,14 @@ public final class AcpClient {
                 "session/update",
                 JsonCodec.obj(
                         "sessionId", sessionId, "update", AcpCodec.planUpdate(entries == null ? List.of() : entries)));
+    }
+
+    private Object callRpc(String method, Map<String, Object> params, CancellationToken cancellation) {
+        try {
+            return rpc.sendRequest(method, params, cancellation);
+        } catch (AcpRpc.RpcException e) {
+            throw new JiException(JiException.Code.TOOL, e.getMessage(), e);
+        }
     }
 
     private void remember(String sessionId, String scopeKey, boolean allow) {

@@ -1,8 +1,7 @@
 package io.github.bubbletea007.ji.mcp;
 
+import java.net.URI;
 import java.time.Duration;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -10,6 +9,7 @@ import java.util.function.Supplier;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.ai.SecretRedactor;
 import io.github.bubbletea007.ji.core.AgentTool;
@@ -99,6 +99,19 @@ public interface McpConnection extends AutoCloseable {
             public Http {
                 if (name == null || name.isBlank()) throw new IllegalArgumentException("name must not be blank");
                 if (url == null || url.isBlank()) throw new IllegalArgumentException("url must not be blank");
+                URI parsed;
+                try {
+                    parsed = URI.create(url.trim());
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("Invalid MCP HTTP url: " + SecretRedactor.redactUrl(url), e);
+                }
+                String scheme = parsed.getScheme();
+                if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)
+                        || parsed.getHost() == null
+                        || parsed.getHost().isBlank()) {
+                    throw new IllegalArgumentException(
+                            "MCP HTTP url must use http/https with a host: " + SecretRedactor.redactUrl(url));
+                }
                 headers = headers == null ? Map.of() : Map.copyOf(headers);
                 timeout = timeout == null ? DEFAULT_TIMEOUT : timeout;
                 if (timeout.isZero() || timeout.isNegative()) {
@@ -174,9 +187,7 @@ public interface McpConnection extends AutoCloseable {
     record CallResult(List<Content> content, Map<String, Object> structuredContent, boolean isError) {
         public CallResult {
             content = content == null ? List.of() : List.copyOf(content);
-            structuredContent = structuredContent == null
-                    ? null
-                    : Collections.unmodifiableMap(new LinkedHashMap<>(structuredContent));
+            structuredContent = structuredContent == null ? null : JsonCodec.immutableMap(structuredContent);
         }
 
         public static CallResult text(String text) {

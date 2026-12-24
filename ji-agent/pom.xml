@@ -13,7 +13,7 @@
 
   <artifactId>ji-agent</artifactId>
   <name>ji-agent</name>
-  <description>All-in-one umbrella bundle aggregating ji-agent-core, ji-workspace, ji-session-jsonl, and ji-skills</description>
+  <description>All-in-one umbrella bundle aggregating ji-agent-core, ji-workspace, and ji-skills</description>
 
   <properties>
     <!-- Zero-source umbrella artifact: attach a valid placeholder javadoc JAR for Maven Central validation. -->
@@ -28,10 +28,6 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-workspace</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>io.github.bubbletea007</groupId>
-      <artifactId>ji-session-jsonl</artifactId>
     </dependency>
     <dependency>
       <groupId>io.github.bubbletea007</groupId>

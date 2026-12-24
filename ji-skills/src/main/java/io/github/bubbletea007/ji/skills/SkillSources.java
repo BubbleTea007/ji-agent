@@ -1,9 +1,11 @@
 package io.github.bubbletea007.ji.skills;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.JarURLConnection;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -16,9 +18,12 @@ import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -48,7 +53,6 @@ public final class SkillSources {
     static final long MAX_SKILL_BYTES = 512 * 1024;
     private static final int MAX_SCAN_DEPTH = 6;
     private static final int MAX_RESOURCE_DEPTH = 5;
-    private static final Set<String> SKIPPED_DIRS = Set.of(".git", ".ji", "node_modules", "target", "build");
 
     /**
      * Minimal stream-based descriptor for bridging external resource systems (such as Spring
@@ -56,20 +60,16 @@ public final class SkillSources {
      * duplicating parsing, nesting, or security logic.
      */
     public interface ResourceEntry {
-        /** Canonical URL/URI string ending in {@code /SKILL.md} or a relative resource path. */
         String uri();
 
-        /** Optional local filesystem path when backed by a real file (used for confinement checks). */
         default Path localFile() {
             return null;
         }
 
-        /** Content length in bytes, or {@code -1} if unknown. */
         default long contentLength() {
             return -1;
         }
 
-        /** Opens a fresh stream to read the resource bytes. */
         InputStream openStream() throws IOException;
     }
 
@@ -109,13 +109,7 @@ public final class SkillSources {
         return directory(directory, true);
     }
 
-    /**
-     * Discovers skills recursively under {@code directory}.
-     *
-     * <p>When {@code confine} is {@code true}, symlinks pointing outside {@code directory} are
-     * rejected. Regardless of {@code confine}, Tier 3 {@code read_skill_resource} reads are always
-     * confined inside each individual skill's own real root directory.
-     */
+    /** Discovers skills recursively under {@code directory}. */
     public static Skill.Source directory(Path directory, boolean confine) {
         Path root =
                 Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
@@ -162,10 +156,9 @@ public final class SkillSources {
             return new Skill.LoadResult(skills, diagnostics);
         }
 
-        // Depth-first sort (fewest path segments, then lexicographic) so parent SKILL.md always beats nested SKILL.md.
         List<ResourceEntry> sorted = new ArrayList<>(skillMdEntries);
         sorted.sort(Comparator.<ResourceEntry>comparingInt(e -> segmentDepth(e.uri()))
-                .thenComparing(ResourceEntry::uri));
+                .thenComparing(ResourceEntry::uri, Comparator.nullsLast(Comparator.naturalOrder())));
 
         Set<String> seenUris = new HashSet<>();
         List<String> discoveredSkillDirs = new ArrayList<>();
@@ -175,17 +168,17 @@ public final class SkillSources {
             if (!uri.endsWith("/" + SKILL_FILE) && !uri.equals(SKILL_FILE)) continue;
 
             String skillDirUri = uri.substring(0, uri.length() - SKILL_FILE.length());
-            if (discoveredSkillDirs.stream().anyMatch(skillDirUri::startsWith)) continue;
-            discoveredSkillDirs.add(skillDirUri);
+            if (!skillDirUri.isEmpty() && discoveredSkillDirs.stream().anyMatch(skillDirUri::startsWith)) continue;
+            if (!skillDirUri.isEmpty()) discoveredSkillDirs.add(skillDirUri);
 
-            byte[] bytes;
-            try (InputStream in = entry.openStream()) {
-                bytes = readStreamBounded(in, MAX_SKILL_BYTES);
+            String raw;
+            try {
+                raw = readBoundedUtf8(entry, MAX_SKILL_BYTES);
             } catch (IOException e) {
                 diagnostics.add(Skill.Diagnostic.error("", uri, "Failed to read SKILL.md: " + e.getMessage()));
                 continue;
             }
-            if (bytes == null) {
+            if (raw == null) {
                 diagnostics.add(Skill.Diagnostic.error(
                         "", uri, "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
                 continue;
@@ -194,15 +187,11 @@ public final class SkillSources {
             Path localSkillDir = resolveRealParentDir(entry.localFile());
             String baseDir = localSkillDir != null ? localSkillDir.toString() : "";
             String dirName = extractParentDirName(skillDirUri);
-            String raw = new String(bytes, StandardCharsets.UTF_8);
-
-            Skill.ParseResult parsed = Skill.parseInternal(raw, dirName, dirName, uri, baseDir);
+            Map<String, ResourceEntry> bundled = discoverBundledEntries(skillDirUri, localSkillDir, bundledResolver);
+            Skill.ContentLoader loader = new ResourceEntryContentLoader(entry, localSkillDir, bundled);
+            Skill.ParseResult parsed = SkillFrontmatter.parse(raw, dirName, dirName, uri, baseDir, loader);
             diagnostics.addAll(parsed.diagnostics());
-            parsed.skill().ifPresent(skill -> {
-                Map<String, ResourceEntry> bundled =
-                        discoverBundledEntries(skillDirUri, localSkillDir, bundledResolver);
-                skills.add(skill.withContentLoader(new ResourceEntryContentLoader(entry, localSkillDir, bundled)));
-            });
+            parsed.skill().ifPresent(skills::add);
         }
         return new Skill.LoadResult(skills, diagnostics);
     }
@@ -215,18 +204,17 @@ public final class SkillSources {
             List<ResourceEntry> candidates = resolver.listUnder(skillDirUri);
             if (candidates == null || candidates.isEmpty()) return Map.of();
             List<ResourceEntry> sorted = new ArrayList<>(candidates);
-            sorted.sort(Comparator.comparing(ResourceEntry::uri));
+            sorted.sort(Comparator.comparing(ResourceEntry::uri, Comparator.nullsLast(Comparator.naturalOrder())));
             for (ResourceEntry candidate : sorted) {
                 String cUri = candidate.uri();
                 if (cUri == null || !cUri.startsWith(skillDirUri) || cUri.endsWith("/")) continue;
-                String rawRel = cUri.substring(skillDirUri.length());
-                String decodedRel = decodeUriPath(rawRel);
+                String decodedRel = decodeUriPath(cUri.substring(skillDirUri.length()));
                 if (SKILL_FILE.equals(decodedRel) || hasHiddenOrSkippedSegment(decodedRel)) continue;
                 if (localSkillDir != null && verifyConfinedLocalFile(localSkillDir, candidate.localFile()) == null) {
                     continue;
                 }
                 try {
-                    out.put(Skill.normalizeResourcePath(decodedRel), candidate);
+                    out.put(SkillFrontmatter.normalizeResourcePath(decodedRel), candidate);
                 } catch (IllegalArgumentException ignored) {
                 }
             }
@@ -289,29 +277,18 @@ public final class SkillSources {
                             skills,
                             diagnostics);
                 }
-                // Stop descending once a directory is itself a skill root.
-                return;
-            } else {
-                diagnostics.add(Skill.Diagnostic.warning(
-                        "", skillFile.toString(), "Skipped SKILL.md outside confined root: " + skillFile));
                 return;
             }
+            diagnostics.add(Skill.Diagnostic.warning(
+                    "", skillFile.toString(), "Skipped SKILL.md outside confined root: " + skillFile));
+            return;
         }
 
         Set<String> ignoredNames = readSimpleGitignore(dir);
-        List<Path> children = new ArrayList<>();
-        try (Stream<Path> s = Files.list(dir)) {
-            s.forEach(children::add);
-        } catch (IOException e) {
-            diagnostics.add(
-                    Skill.Diagnostic.warning("", dir.toString(), "Failed to scan skill directory: " + e.getMessage()));
-            return;
-        }
-        children.sort(Comparator.comparing(p -> p.getFileName().toString()));
+        List<Path> children = listSortedChildren(dir, diagnostics);
         for (Path child : children) {
             String name = child.getFileName().toString();
-            if (name.startsWith(".") || SKIPPED_DIRS.contains(name) || ignoredNames.contains(name)) continue;
-            if (!Files.isDirectory(child)) continue;
+            if (isHiddenOrSkipped(name) || ignoredNames.contains(name) || !Files.isDirectory(child)) continue;
             Path resolved = realOrNormalized(child);
             if (confine && !resolved.startsWith(confineRoot)) {
                 diagnostics.add(Skill.Diagnostic.warning(
@@ -331,6 +308,21 @@ public final class SkillSources {
                     skills,
                     diagnostics);
         }
+    }
+
+    private static List<Path> listSortedChildren(Path dir, List<Skill.Diagnostic> diagnostics) {
+        List<Path> children = new ArrayList<>();
+        try (Stream<Path> s = Files.list(dir)) {
+            s.forEach(children::add);
+        } catch (IOException e) {
+            if (diagnostics != null) {
+                diagnostics.add(Skill.Diagnostic.warning(
+                        "", dir.toString(), "Failed to scan skill directory: " + e.getMessage()));
+            }
+            return List.of();
+        }
+        children.sort(Comparator.comparing(p -> p.getFileName().toString()));
+        return children;
     }
 
     private static void loadDiskSkill(
@@ -369,9 +361,10 @@ public final class SkillSources {
                     "", location, "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
             return;
         }
-        Skill.ParseResult parsed = Skill.parseInternal(raw, dirName, dirName, location, baseDir);
+        Skill.ParseResult parsed = SkillFrontmatter.parse(
+                raw, dirName, dirName, location, baseDir, new DiskContentLoader(realFile, realDir));
         diagnostics.addAll(parsed.diagnostics());
-        parsed.skill().ifPresent(s -> skills.add(s.withContentLoader(new DiskContentLoader(realFile, realDir))));
+        parsed.skill().ifPresent(skills::add);
     }
 
     private static Skill.LoadResult loadFromClasspath(ClassLoader loader, String prefix) {
@@ -379,25 +372,29 @@ public final class SkillSources {
         List<Skill.Diagnostic> diagnostics = new ArrayList<>();
         Set<String> seenRoots = new HashSet<>();
         try {
-            Enumeration<URL> urls = loader.getResources(prefix);
-            List<URL> list = new ArrayList<>();
-            while (urls.hasMoreElements()) list.add(urls.nextElement());
+            List<URL> urls = new ArrayList<>();
+            Enumeration<URL> primary = loader.getResources(prefix);
+            while (primary.hasMoreElements()) urls.add(primary.nextElement());
             if (prefix.endsWith("/")) {
                 Enumeration<URL> fallback = loader.getResources(prefix.substring(0, prefix.length() - 1));
-                while (fallback.hasMoreElements()) list.add(fallback.nextElement());
+                while (fallback.hasMoreElements()) urls.add(fallback.nextElement());
             }
             if (loader instanceof URLClassLoader ucl) {
                 for (URL cpUrl : ucl.getURLs()) {
-                    String s = cpUrl.toString();
-                    if (s.endsWith(".jar")) {
-                        try (JarFile jar = new JarFile(Path.of(cpUrl.toURI()).toFile())) {
-                            loadFromJar(jar, prefix, cpUrl.toString(), loader, seenRoots, skills, diagnostics);
+                    if (cpUrl.toString().endsWith(".jar")) {
+                        try {
+                            Path jarPath = Path.of(cpUrl.toURI());
+                            if (seenRoots.add("jar:" + jarPath)) {
+                                try (JarFile jar = new JarFile(jarPath.toFile())) {
+                                    collectFromJar(jar, prefix, jarPath.toUri(), skills, diagnostics);
+                                }
+                            }
                         } catch (Exception ignored) {
                         }
                     }
                 }
             }
-            for (URL url : list) {
+            for (URL url : urls) {
                 String protocol = url.getProtocol();
                 if ("file".equals(protocol)) {
                     try {
@@ -417,10 +414,12 @@ public final class SkillSources {
                 } else if ("jar".equals(protocol)) {
                     try {
                         JarURLConnection conn = (JarURLConnection) url.openConnection();
-                        JarFile jar = conn.getJarFile();
-                        String jarKey = conn.getJarFileURL().toString();
-                        loadFromJar(jar, prefix, jarKey, loader, seenRoots, skills, diagnostics);
-                    } catch (IOException e) {
+                        URI jarUri = conn.getJarFileURL().toURI();
+                        String key = "file".equals(jarUri.getScheme()) ? "jar:" + Path.of(jarUri) : "jar:" + jarUri;
+                        if (seenRoots.add(key)) {
+                            collectFromJar(conn.getJarFile(), prefix, jarUri, skills, diagnostics);
+                        }
+                    } catch (IOException | URISyntaxException e) {
                         diagnostics.add(Skill.Diagnostic.warning(
                                 "", url.toString(), "Failed to inspect JAR skills: " + e.getMessage()));
                     }
@@ -433,65 +432,57 @@ public final class SkillSources {
         return new Skill.LoadResult(skills, diagnostics);
     }
 
-    private static void loadFromJar(
-            JarFile jar,
-            String prefix,
-            String jarKey,
-            ClassLoader loader,
-            Set<String> seenRoots,
-            List<Skill> skills,
-            List<Skill.Diagnostic> diagnostics) {
-        List<String> allEntries = new ArrayList<>();
+    private static void collectFromJar(
+            JarFile jar, String prefix, URI jarFileUri, List<Skill> skills, List<Skill.Diagnostic> diagnostics) {
+        List<ResourceEntry> skillMdEntries = new ArrayList<>();
+        Map<String, List<ResourceEntry>> allByDir = new LinkedHashMap<>();
         Enumeration<JarEntry> entries = jar.entries();
         while (entries.hasMoreElements()) {
             JarEntry entry = entries.nextElement();
-            if (!entry.isDirectory() && entry.getName().startsWith(prefix)) {
-                allEntries.add(entry.getName());
-            }
-        }
-        // Depth-first sort so parent SKILL.md is always discovered before nested SKILL.md.
-        allEntries.sort(Comparator.comparingInt(SkillSources::segmentDepth).thenComparing(Comparator.naturalOrder()));
-
-        List<String> discoveredSkillDirs = new ArrayList<>();
-        for (String name : allEntries) {
-            if (!name.endsWith("/" + SKILL_FILE) && !name.equals(prefix + SKILL_FILE)) continue;
+            String name = entry.getName();
+            if (entry.isDirectory() || !name.startsWith(prefix)) continue;
             String relToPrefix = name.substring(prefix.length());
-            if (hasSkippedSegment(relToPrefix)) continue;
-            String skillDirPrefix = name.substring(0, name.length() - SKILL_FILE.length());
-            if (discoveredSkillDirs.stream().anyMatch(skillDirPrefix::startsWith)) continue;
-            if (!seenRoots.add(jarKey + "!/" + name)) continue;
-            discoveredSkillDirs.add(skillDirPrefix);
+            if (hasHiddenOrSkippedSegment(relToPrefix)) continue;
+            String uri = "classpath:" + name;
+            ResourceEntry re = new JarResourceEntry(jarFileUri, name, uri, entry.getSize());
+            if (name.endsWith("/" + SKILL_FILE) || name.equals(prefix + SKILL_FILE)) {
+                skillMdEntries.add(re);
+            }
+            String dir = name.substring(0, name.lastIndexOf('/') + 1);
+            allByDir.computeIfAbsent("classpath:" + dir, ignored -> new ArrayList<>())
+                    .add(re);
+        }
+        if (skillMdEntries.isEmpty()) return;
+        Skill.LoadResult loaded = loadResourceEntries(
+                skillMdEntries,
+                skillDirUri -> {
+                    List<ResourceEntry> under = new ArrayList<>();
+                    allByDir.forEach((dirUri, items) -> {
+                        if (dirUri.startsWith(skillDirUri)) under.addAll(items);
+                    });
+                    return under;
+                },
+                List.of());
+        skills.addAll(loaded.skills());
+        diagnostics.addAll(loaded.diagnostics());
+    }
 
-            String location = "classpath:" + name;
-            String dirName = extractParentDirName(skillDirPrefix);
-            byte[] bytes;
-            try (InputStream in = jar.getInputStream(jar.getJarEntry(name))) {
-                bytes = readStreamBounded(in, MAX_SKILL_BYTES);
-            } catch (IOException e) {
-                diagnostics.add(Skill.Diagnostic.error("", location, "Failed to read JAR SKILL.md: " + e.getMessage()));
-                continue;
-            }
-            if (bytes == null) {
-                diagnostics.add(Skill.Diagnostic.error(
-                        "", location, "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes)"));
-                continue;
-            }
-            String raw = new String(bytes, StandardCharsets.UTF_8);
-            Skill.ParseResult parsed = Skill.parseInternal(raw, dirName, dirName, location, "");
-            diagnostics.addAll(parsed.diagnostics());
-            parsed.skill().ifPresent(skill -> {
-                Map<String, String> bundled = new LinkedHashMap<>();
-                for (String candidate : allEntries) {
-                    if (!candidate.startsWith(skillDirPrefix) || candidate.equals(name)) continue;
-                    String rel = candidate.substring(skillDirPrefix.length());
-                    if (hasHiddenOrSkippedSegment(rel)) continue;
-                    try {
-                        bundled.put(Skill.normalizeResourcePath(rel), candidate);
-                    } catch (IllegalArgumentException ignored) {
+    private record JarResourceEntry(URI jarFileUri, String entryName, String uri, long contentLength)
+            implements ResourceEntry {
+        @Override
+        public InputStream openStream() throws IOException {
+            if ("file".equals(jarFileUri.getScheme())) {
+                byte[] bytes;
+                try (JarFile jar = new JarFile(Path.of(jarFileUri).toFile())) {
+                    JarEntry je = jar.getJarEntry(entryName);
+                    if (je == null) throw new IOException("JAR entry not found: " + entryName);
+                    try (InputStream in = jar.getInputStream(je)) {
+                        bytes = in.readAllBytes();
                     }
                 }
-                skills.add(skill.withContentLoader(new ClasspathContentLoader(loader, name, bundled)));
-            });
+                return new ByteArrayInputStream(bytes);
+            }
+            return URI.create("jar:" + jarFileUri + "!/" + entryName).toURL().openStream();
         }
     }
 
@@ -515,8 +506,7 @@ public final class SkillSources {
     private static String extractParentDirName(String skillDirPath) {
         String s = skillDirPath.endsWith("/") ? skillDirPath.substring(0, skillDirPath.length() - 1) : skillDirPath;
         int slash = s.lastIndexOf('/');
-        String name = slash >= 0 ? s.substring(slash + 1) : s;
-        return decodeUriPath(name);
+        return decodeUriPath(slash >= 0 ? s.substring(slash + 1) : s);
     }
 
     private static String decodeUriPath(String segment) {
@@ -527,16 +517,13 @@ public final class SkillSources {
         }
     }
 
-    private static boolean hasSkippedSegment(String path) {
-        for (String seg : path.split("/")) {
-            if (SKIPPED_DIRS.contains(seg)) return true;
-        }
-        return false;
+    private static boolean isHiddenOrSkipped(String seg) {
+        return seg.isEmpty() || seg.startsWith(".") || SkillFrontmatter.SKIPPED_DIRS.contains(seg);
     }
 
     private static boolean hasHiddenOrSkippedSegment(String rel) {
         for (String seg : rel.split("/")) {
-            if (seg.isEmpty() || seg.startsWith(".") || SKIPPED_DIRS.contains(seg)) return true;
+            if (isHiddenOrSkipped(seg)) return true;
         }
         return false;
     }
@@ -587,18 +574,28 @@ public final class SkillSources {
     }
 
     private static Path realOrNormalized(Path path) {
-        Path normalized = path.toAbsolutePath().normalize();
-        try {
-            return normalized.toRealPath();
-        } catch (IOException e) {
-            Path parent = normalized.getParent();
-            if (parent != null && Files.exists(parent)) {
-                try {
-                    return parent.toRealPath().resolve(normalized.getFileName());
-                } catch (IOException ignored) {
-                }
+        Path abs = path.toAbsolutePath().normalize();
+        if (Files.exists(abs)) {
+            try {
+                return abs.toRealPath();
+            } catch (IOException e) {
+                return abs;
             }
-            return normalized;
+        }
+        Deque<Path> suffix = new ArrayDeque<>();
+        Path cur = abs;
+        while (cur != null && !Files.exists(cur)) {
+            Path name = cur.getFileName();
+            if (name != null) suffix.push(name);
+            cur = cur.getParent();
+        }
+        if (cur == null) return abs;
+        try {
+            Path real = cur.toRealPath();
+            while (!suffix.isEmpty()) real = real.resolve(suffix.pop());
+            return real;
+        } catch (IOException e) {
+            return abs;
         }
     }
 
@@ -609,6 +606,13 @@ public final class SkillSources {
             return Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS) ? real : null;
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    private static String readBoundedUtf8(ResourceEntry entry, long maxBytes) throws IOException {
+        try (InputStream in = entry.openStream()) {
+            byte[] bytes = readStreamBounded(in, maxBytes);
+            return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
         }
     }
 
@@ -674,65 +678,49 @@ public final class SkillSources {
                         JiException.Code.TOOL,
                         "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes): " + realSkillFile);
             }
-            return Skill.stripFrontmatter(raw);
+            return SkillFrontmatter.extract(raw).body();
         }
 
         @Override
         public boolean supportsResources() {
-            return hasDiskResources(realSkillDir, realSkillDir, 0);
-        }
-
-        private static boolean hasDiskResources(Path root, Path current, int depth) {
-            if (depth > MAX_RESOURCE_DEPTH) return false;
-            try (Stream<Path> s = Files.list(current)) {
-                for (Path child : s.toList()) {
-                    String name = child.getFileName().toString();
-                    if (name.startsWith(".") || SKIPPED_DIRS.contains(name)) continue;
-                    Path real = realOrNormalized(child);
-                    if (!real.startsWith(root)) continue;
-                    if (Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) {
-                        if (hasDiskResources(root, real, depth + 1)) return true;
-                    } else if (Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) {
-                        String rel = root.relativize(real).toString().replace('\\', '/');
-                        if (!SKILL_FILE.equals(rel)) return true;
-                    }
-                }
-            } catch (IOException ignored) {
-            }
-            return false;
+            List<Skill.Resource> found = new ArrayList<>(1);
+            walkResources(realSkillDir, realSkillDir, 0, new HashSet<>(), CancellationToken.none(), found, true);
+            return !found.isEmpty();
         }
 
         @Override
-        public List<Skill.Resource> listResources(CancellationToken cancel) throws IOException {
+        public List<Skill.Resource> listResources(CancellationToken cancel) {
             cancel.throwIfCancelled();
             List<Skill.Resource> out = new ArrayList<>();
-            walkSkillResources(realSkillDir, realSkillDir, 0, cancel, out);
+            walkResources(realSkillDir, realSkillDir, 0, new HashSet<>(), cancel, out, false);
             out.sort(Comparator.comparing(Skill.Resource::path));
             return List.copyOf(out);
         }
 
-        private static void walkSkillResources(
-                Path root, Path current, int depth, CancellationToken cancel, List<Skill.Resource> out)
-                throws IOException {
-            if (depth > MAX_RESOURCE_DEPTH) return;
+        private static void walkResources(
+                Path root,
+                Path current,
+                int depth,
+                Set<Path> visitedDirs,
+                CancellationToken cancel,
+                List<Skill.Resource> out,
+                boolean stopOnFirst) {
+            if (depth > MAX_RESOURCE_DEPTH || (stopOnFirst && !out.isEmpty())) return;
             cancel.throwIfCancelled();
-            List<Path> children = new ArrayList<>();
-            try (Stream<Path> s = Files.list(current)) {
-                s.forEach(children::add);
-            }
-            children.sort(Comparator.comparing(p -> p.getFileName().toString()));
-            for (Path child : children) {
+            if (!visitedDirs.add(current)) return;
+            for (Path child : listSortedChildren(current, null)) {
+                if (stopOnFirst && !out.isEmpty()) return;
                 String name = child.getFileName().toString();
-                if (name.startsWith(".") || SKIPPED_DIRS.contains(name)) continue;
+                if (isHiddenOrSkipped(name)) continue;
                 Path real = realOrNormalized(child);
                 if (!real.startsWith(root)) continue;
+                String rel = root.relativize(real).toString().replace('\\', '/');
+                if (hasHiddenOrSkippedSegment(rel)) continue;
                 if (Files.isDirectory(real, LinkOption.NOFOLLOW_LINKS)) {
-                    walkSkillResources(root, real, depth + 1, cancel, out);
-                } else if (Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)) {
-                    String rel = root.relativize(real).toString().replace('\\', '/');
-                    if (SKILL_FILE.equals(rel)) continue;
+                    walkResources(root, real, depth + 1, visitedDirs, cancel, out, stopOnFirst);
+                } else if (Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS) && !SKILL_FILE.equals(rel)) {
                     try {
-                        out.add(new Skill.Resource(Skill.normalizeResourcePath(rel), Files.size(real)));
+                        out.add(new Skill.Resource(SkillFrontmatter.normalizeResourcePath(rel), Files.size(real)));
                     } catch (IllegalArgumentException | IOException ignored) {
                     }
                 }
@@ -743,7 +731,7 @@ public final class SkillSources {
         public Optional<String> readResource(String relativePath, long maxBytes, CancellationToken cancel)
                 throws IOException {
             cancel.throwIfCancelled();
-            String normalized = Skill.normalizeResourcePath(relativePath);
+            String normalized = SkillFrontmatter.normalizeResourcePath(relativePath);
             Path resolved = realSkillDir.resolve(normalized).normalize();
             if (!resolved.startsWith(realSkillDir)) {
                 throw new JiException(JiException.Code.TOOL, "Resource escapes skill directory: " + relativePath);
@@ -763,67 +751,6 @@ public final class SkillSources {
         }
     }
 
-    private static final class ClasspathContentLoader implements Skill.ContentLoader {
-        private final ClassLoader loader;
-        private final String skillEntry;
-        private final Map<String, String> resourceEntries;
-
-        ClasspathContentLoader(ClassLoader loader, String skillEntry, Map<String, String> resourceEntries) {
-            this.loader = loader;
-            this.skillEntry = skillEntry;
-            this.resourceEntries = Map.copyOf(resourceEntries);
-        }
-
-        @Override
-        public String loadBody(CancellationToken cancel) throws IOException {
-            cancel.throwIfCancelled();
-            try (InputStream in = loader.getResourceAsStream(skillEntry)) {
-                if (in == null) {
-                    throw new JiException(
-                            JiException.Code.TOOL, "Classpath SKILL.md no longer available: " + skillEntry);
-                }
-                byte[] bytes = readStreamBounded(in, MAX_SKILL_BYTES);
-                if (bytes == null) {
-                    throw new JiException(
-                            JiException.Code.TOOL,
-                            "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes): " + skillEntry);
-                }
-                return Skill.stripFrontmatter(new String(bytes, StandardCharsets.UTF_8));
-            }
-        }
-
-        @Override
-        public boolean supportsResources() {
-            return !resourceEntries.isEmpty();
-        }
-
-        @Override
-        public List<Skill.Resource> listResources(CancellationToken cancel) {
-            cancel.throwIfCancelled();
-            return resourceEntries.keySet().stream()
-                    .map(path -> new Skill.Resource(path, -1L))
-                    .toList();
-        }
-
-        @Override
-        public Optional<String> readResource(String relativePath, long maxBytes, CancellationToken cancel)
-                throws IOException {
-            cancel.throwIfCancelled();
-            String entryName = resourceEntries.get(relativePath);
-            if (entryName == null) return Optional.empty();
-            try (InputStream in = loader.getResourceAsStream(entryName)) {
-                if (in == null) return Optional.empty();
-                byte[] bytes = readStreamBounded(in, maxBytes);
-                if (bytes == null) {
-                    throw new JiException(
-                            JiException.Code.TOOL,
-                            "Skill resource '" + relativePath + "' exceeds maximum size (" + maxBytes + " bytes)");
-                }
-                return Optional.of(Skill.decodeTextResource(bytes, relativePath));
-            }
-        }
-    }
-
     private static final class ResourceEntryContentLoader implements Skill.ContentLoader {
         private final ResourceEntry skillMd;
         private final Path localSkillDir;
@@ -832,21 +759,21 @@ public final class SkillSources {
         ResourceEntryContentLoader(ResourceEntry skillMd, Path localSkillDir, Map<String, ResourceEntry> resources) {
             this.skillMd = skillMd;
             this.localSkillDir = localSkillDir;
-            this.resources = Map.copyOf(resources);
+            this.resources = resources == null || resources.isEmpty()
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(resources));
         }
 
         @Override
         public String loadBody(CancellationToken cancel) throws IOException {
             cancel.throwIfCancelled();
-            try (InputStream in = skillMd.openStream()) {
-                byte[] bytes = readStreamBounded(in, MAX_SKILL_BYTES);
-                if (bytes == null) {
-                    throw new JiException(
-                            JiException.Code.TOOL,
-                            "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes): " + skillMd.uri());
-                }
-                return Skill.stripFrontmatter(new String(bytes, StandardCharsets.UTF_8));
+            String raw = readBoundedUtf8(skillMd, MAX_SKILL_BYTES);
+            if (raw == null) {
+                throw new JiException(
+                        JiException.Code.TOOL,
+                        "SKILL.md exceeds maximum size (" + MAX_SKILL_BYTES + " bytes): " + skillMd.uri());
             }
+            return SkillFrontmatter.extract(raw).body();
         }
 
         @Override
@@ -868,18 +795,25 @@ public final class SkillSources {
             cancel.throwIfCancelled();
             ResourceEntry target = resources.get(relativePath);
             if (target == null) return Optional.empty();
-            if (localSkillDir != null && verifyConfinedLocalFile(localSkillDir, target.localFile()) == null) {
-                throw new JiException(JiException.Code.TOOL, "Resource escapes skill root directory: " + relativePath);
-            }
-            try (InputStream in = target.openStream()) {
-                byte[] bytes = readStreamBounded(in, maxBytes);
-                if (bytes == null) {
+            byte[] bytes;
+            if (localSkillDir != null) {
+                Path verified = verifyConfinedLocalFile(localSkillDir, target.localFile());
+                if (verified == null) {
                     throw new JiException(
-                            JiException.Code.TOOL,
-                            "Skill resource '" + relativePath + "' exceeds maximum size (" + maxBytes + " bytes)");
+                            JiException.Code.TOOL, "Resource escapes skill root directory: " + relativePath);
                 }
-                return Optional.of(Skill.decodeTextResource(bytes, relativePath));
+                bytes = readBytesNoFollowBounded(verified, maxBytes);
+            } else {
+                try (InputStream in = target.openStream()) {
+                    bytes = readStreamBounded(in, maxBytes);
+                }
             }
+            if (bytes == null) {
+                throw new JiException(
+                        JiException.Code.TOOL,
+                        "Skill resource '" + relativePath + "' exceeds maximum size (" + maxBytes + " bytes)");
+            }
+            return Optional.of(Skill.decodeTextResource(bytes, relativePath));
         }
     }
 }

@@ -41,6 +41,7 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
                 "top_p", opts.topP(),
                 "max_tokens", opts.maxTokens(),
                 "stop", opts.stopSequences().isEmpty() ? null : opts.stopSequences(),
+                "reasoning_effort", mapReasoningEffort(opts.thinkingLevel()),
                 "stream_options", Map.of("include_usage", true));
         if (!ctx.tools().isEmpty()) {
             body.put(
@@ -106,7 +107,7 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
                 stream.toolDelta(idx, args);
             }
             if (ch.hasNonNull("finish_reason")) {
-                stream.stopStatus(ch.get("finish_reason").asString());
+                stream.stopStatus(ch.get("finish_reason").asString(""));
             }
         }
     }
@@ -120,24 +121,31 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
                 "strict", strict ? Boolean.TRUE : null);
     }
 
+    private static String mapReasoningEffort(ThinkingLevel level) {
+        if (level == null) return null;
+        return switch (level) {
+            case OFF -> "none";
+            case MINIMAL -> "minimal";
+            case LOW -> "low";
+            case MEDIUM -> "medium";
+            case HIGH -> "high";
+            case XHIGH, MAX -> "xhigh";
+        };
+    }
+
     private static void applyResponseFormat(Map<String, Object> body, ResponseFormat fmt) {
         if (fmt == null || fmt instanceof ResponseFormat.Text) return;
         if (fmt instanceof ResponseFormat.JsonObject) {
             body.put("response_format", Map.of("type", "json_object"));
             return;
         }
-        ResponseFormat.JsonSchema js = (ResponseFormat.JsonSchema) fmt;
-        boolean strict = js.strict() && js.schema().strictCompatible();
-        Map<String, Object> inner = obj(
-                "name",
-                js.name(),
-                "description",
-                js.description() == null || js.description().isBlank() ? null : js.description(),
-                "schema",
-                js.schema().toMap(),
-                "strict",
-                strict);
-        body.put("response_format", Map.of("type", "json_schema", "json_schema", inner));
+        body.put(
+                "response_format",
+                Map.of(
+                        "type",
+                        "json_schema",
+                        "json_schema",
+                        ProtocolSupport.openAiJsonSchemaSpec((ResponseFormat.JsonSchema) fmt, false)));
     }
 
     private static List<Map<String, Object>> mapMessages(Prompt ctx, String provider) {
@@ -150,11 +158,12 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
         for (int i = 0; i < messages.size(); i++) {
             switch (messages.get(i)) {
                 case Message.System ignored -> {}
-                case Message.User u -> out.add(mapUser(u));
+                case Message.User u -> out.add(ProtocolSupport.mapOpenAiUser(u, OpenAiChatProtocol::mapParts));
                 case Message.Assistant a -> {
                     String text = a.text();
+                    List<Content.ToolCall> toolCalls = a.toolCalls();
                     String reasoning = Objects.equals(provider, a.provider()) ? extractReasoningContent(a) : null;
-                    if (text.isEmpty() && a.toolCalls().isEmpty() && reasoning == null) break;
+                    if (text.isEmpty() && toolCalls.isEmpty() && reasoning == null) break;
                     out.add(obj(
                             "role",
                             "assistant",
@@ -163,9 +172,9 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
                             "reasoning_content",
                             reasoning,
                             "tool_calls",
-                            a.toolCalls().isEmpty()
+                            toolCalls.isEmpty()
                                     ? null
-                                    : a.toolCalls().stream()
+                                    : toolCalls.stream()
                                             .map(c -> Map.of(
                                                     "id",
                                                     c.id(),
@@ -202,13 +211,6 @@ final class OpenAiChatProtocol implements HttpChatModel.Protocol {
             }
         }
         return out;
-    }
-
-    private static Map<String, Object> mapUser(Message.User u) {
-        if (u.content().stream().allMatch(Content.Text.class::isInstance)) {
-            return Map.of("role", "user", "content", sanitize(u.text()));
-        }
-        return Map.of("role", "user", "content", mapParts(u.content()));
     }
 
     private static List<Map<String, Object>> mapParts(List<Content> content) {

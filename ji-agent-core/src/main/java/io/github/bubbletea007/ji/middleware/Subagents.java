@@ -3,7 +3,6 @@ package io.github.bubbletea007.ji.middleware;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -12,13 +11,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -178,33 +176,29 @@ public final class Subagents implements AgentPlugin {
     public void configure(Agent.Builder builder) {
         Objects.requireNonNull(builder, "builder");
         if (specs.isEmpty()) return;
-        builder.interceptor(lifecycleInterceptor())
+        builder.interceptor(new AgentInterceptor() {
+                    @Override
+                    public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
+                        RunScope scope = new RunScope(
+                                call.agent().executor(),
+                                call.cancellation(),
+                                maxConcurrent,
+                                maxTotalSpawns,
+                                maxResultChars,
+                                defaultSubagentTimeout,
+                                eventListener);
+                        call.context().set(SCOPE_KEY, scope);
+                        try {
+                            return next.proceed(call);
+                        } finally {
+                            scope.shutdownAll();
+                        }
+                    }
+                })
                 .tool(spawnTool())
                 .tool(awaitTool())
                 .tool(cancelTool())
                 .appendSystemPrompt(renderSystemPromptSection());
-    }
-
-    private AgentInterceptor lifecycleInterceptor() {
-        return new AgentInterceptor() {
-            @Override
-            public AgentResponse interceptRun(RunCall call, Chain<RunCall, AgentResponse> next) {
-                RunScope scope = new RunScope(
-                        call.agent().executor(),
-                        call.cancellation(),
-                        maxConcurrent,
-                        maxTotalSpawns,
-                        maxResultChars,
-                        defaultSubagentTimeout,
-                        eventListener);
-                call.context().set(SCOPE_KEY, scope);
-                try {
-                    return next.proceed(call);
-                } finally {
-                    scope.shutdownAll();
-                }
-            }
-        };
     }
 
     private AgentTool<Map<String, Object>> spawnTool() {
@@ -227,9 +221,7 @@ public final class Subagents implements AgentPlugin {
                         return ToolResult.error(
                                 "Unknown subagent '" + agentName + "'. Available: " + String.join(", ", valid));
                     }
-                    return existingId.isEmpty()
-                            ? scope.spawnTask(spec, taskPrompt, ctx.runContext(), ctx.usageReporter())
-                            : scope.continueTask(existingId, spec, taskPrompt, ctx.runContext(), ctx.usageReporter());
+                    return scope.startTask(existingId, spec, taskPrompt, ctx.runContext(), ctx.usageReporter());
                 });
     }
 
@@ -296,11 +288,11 @@ public final class Subagents implements AgentPlugin {
         private final Duration defaultSubagentTimeout;
         private final Consumer<TaskEvent> eventListener;
 
+        private final ReentrantLock lock = new ReentrantLock();
+        private final LinkedHashMap<String, SubagentTask> tasks = new LinkedHashMap<>();
         private final AtomicInteger idSeq = new AtomicInteger();
-        private final AtomicInteger totalSpawns = new AtomicInteger();
-        private final AtomicBoolean closed = new AtomicBoolean();
-        private final Map<String, SubagentTask> tasks = new ConcurrentHashMap<>();
-        private final List<String> taskOrder = Collections.synchronizedList(new ArrayList<>());
+        private int totalSpawns;
+        private boolean closed;
 
         RunScope(
                 Executor executor,
@@ -319,52 +311,43 @@ public final class Subagents implements AgentPlugin {
             this.eventListener = eventListener;
         }
 
-        ToolResult spawnTask(Spec spec, String prompt, RunContext parentContext, UsageReporter parentUsage) {
-            checkOpen();
-            if (totalSpawns.incrementAndGet() > maxTotalSpawns) {
-                totalSpawns.decrementAndGet();
-                return ToolResult.error("Subagent spawn limit reached (max " + maxTotalSpawns + " per run).");
-            }
-            String taskId = "sub-" + idSeq.incrementAndGet();
-            SubagentTask task = new SubagentTask(taskId, spec, spec.agent().newSession(taskId));
-            tasks.put(taskId, task);
-            taskOrder.add(taskId);
-            launch(task, prompt, parentContext, parentUsage);
-            return ToolResult.text(JsonCodec.write(
-                    JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
-        }
-
-        ToolResult continueTask(
-                String taskId, Spec spec, String prompt, RunContext parentContext, UsageReporter parentUsage) {
-            checkOpen();
-            SubagentTask task = tasks.get(taskId);
-            if (task == null) return ToolResult.error("Unknown subagent task_id: " + taskId);
-            if (!task.spec.name().equals(spec.name())) {
-                return ToolResult.error("Task '" + taskId + "' belongs to subagent '" + task.spec.name() + "', not '"
-                        + spec.name() + "'.");
-            }
-            if (totalSpawns.incrementAndGet() > maxTotalSpawns) {
-                totalSpawns.decrementAndGet();
-                return ToolResult.error("Subagent spawn limit reached (max " + maxTotalSpawns + " per run).");
-            }
-            CancellationToken taskCancel = newTaskToken();
+        ToolResult startTask(
+                String existingId, Spec spec, String prompt, RunContext parentContext, UsageReporter parentUsage) {
+            SubagentTask task;
+            CancellationToken taskCancel;
             CompletableFuture<TaskSnapshot> completion = new CompletableFuture<>();
-            if (!task.tryStartTurn(taskCancel, completion, System.nanoTime())) {
-                taskCancel.close();
-                totalSpawns.decrementAndGet();
-                return ToolResult.error("Subagent '" + taskId + "' cannot be continued in status " + task.status()
-                        + " (await or spawn a new task instead).");
+            long startedNanos = System.nanoTime();
+            lock.lock();
+            try {
+                checkOpenLocked();
+                if (totalSpawns >= maxTotalSpawns) {
+                    return ToolResult.error("Subagent spawn limit reached (max " + maxTotalSpawns + " per run).");
+                }
+                if (existingId.isEmpty()) {
+                    String taskId = "sub-" + idSeq.incrementAndGet();
+                    task = new SubagentTask(taskId, spec, spec.agent().newSession(taskId));
+                    tasks.put(taskId, task);
+                } else {
+                    task = tasks.get(existingId);
+                    if (task == null) return ToolResult.error("Unknown subagent task_id: " + existingId);
+                    if (!task.spec.name().equals(spec.name())) {
+                        return ToolResult.error("Task '" + existingId + "' belongs to subagent '" + task.spec.name()
+                                + "', not '" + spec.name() + "'.");
+                    }
+                    if (task.status != Status.COMPLETED) {
+                        return ToolResult.error("Subagent '" + existingId + "' cannot be continued in status "
+                                + task.status + " (await or spawn a new task instead).");
+                    }
+                }
+                totalSpawns++;
+                taskCancel = newTaskToken();
+                task.startTurn(taskCancel, completion, startedNanos);
+            } finally {
+                lock.unlock();
             }
-            dispatch(task, prompt, parentContext, taskCancel, completion, parentUsage);
+            dispatch(task, prompt, parentContext, taskCancel, startedNanos, parentUsage);
             return ToolResult.text(JsonCodec.write(
-                    JsonCodec.obj("task_id", taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
-        }
-
-        private void launch(SubagentTask task, String prompt, RunContext parentContext, UsageReporter parentUsage) {
-            CancellationToken taskCancel = newTaskToken();
-            CompletableFuture<TaskSnapshot> completion = new CompletableFuture<>();
-            task.forceStartInitial(taskCancel, completion, System.nanoTime());
-            dispatch(task, prompt, parentContext, taskCancel, completion, parentUsage);
+                    JsonCodec.obj("task_id", task.taskId, "agent", spec.name(), "status", Status.RUNNING.name())));
         }
 
         private void dispatch(
@@ -372,11 +355,17 @@ public final class Subagents implements AgentPlugin {
                 String prompt,
                 RunContext parentContext,
                 CancellationToken taskCancel,
-                CompletableFuture<TaskSnapshot> completion,
+                long startedNanos,
                 UsageReporter parentUsage) {
-            long startedNanos = System.nanoTime();
             UsageReporter taskReporter = (source, provider, modelId, usage) -> {
-                task.recordReportedUsage(usage);
+                if (usage != null && usage.totalTokens() > 0) {
+                    lock.lock();
+                    try {
+                        task.cumulativeUsage = task.cumulativeUsage.plus(usage);
+                    } finally {
+                        lock.unlock();
+                    }
+                }
                 if (parentUsage != null) parentUsage.record(source, provider, modelId, usage);
             };
             var childStream = task.session.stream(prompt)
@@ -386,38 +375,38 @@ public final class Subagents implements AgentPlugin {
             emitEvent(new TaskEvent(task.taskId, task.spec.name(), Status.RUNNING, 0L, ""));
 
             Runnable work = () -> {
-                boolean acquired = false;
+                boolean[] acquired = {false};
                 try {
                     taskCancel.runInterruptibly(() -> {
                         concurrencyPermits.acquire();
+                        acquired[0] = true;
                         return null;
                     });
-                    acquired = true;
                     taskCancel.throwIfCancelled();
                     AgentResponse res = childStream.complete();
                     long elapsed = elapsedMs(startedNanos);
                     Status st = res.isError() ? Status.FAILED : Status.COMPLETED;
                     String out = res.isError() ? "" : Interceptors.truncateMiddle(res.text(), maxResultChars);
                     String err = res.isError() ? res.errorMessage().orElse("Subagent failed") : "";
-                    TaskSnapshot snap = new TaskSnapshot(
-                            task.taskId, task.spec.name(), st, out, err, res.turns(), elapsed, Usage.ZERO);
-                    task.finishTurn(snap);
+                    TaskSnapshot snap = finishTask(task, st, out, err, res.turns(), elapsed);
                     emitEvent(new TaskEvent(
-                            task.taskId, task.spec.name(), st, elapsed, res.isError() ? err : previewOf(snap)));
-                } catch (Throwable t) {
+                            task.taskId,
+                            task.spec.name(),
+                            st,
+                            snap.elapsedMs(),
+                            res.isError() ? err : previewOf(snap)));
+                } catch (Exception e) {
                     long elapsed = elapsedMs(startedNanos);
                     boolean cancelled = taskCancel.isCancelled()
-                            || (t instanceof JiException je && je.code() == JiException.Code.ABORTED);
+                            || (e instanceof JiException je && je.code() == JiException.Code.ABORTED);
                     Status st = cancelled ? Status.CANCELLED : Status.FAILED;
-                    String msg = (t.getMessage() != null && !t.getMessage().isBlank())
-                            ? t.getMessage()
-                            : t.getClass().getSimpleName();
-                    TaskSnapshot snap =
-                            new TaskSnapshot(task.taskId, task.spec.name(), st, "", msg, 0, elapsed, Usage.ZERO);
-                    task.finishTurn(snap);
-                    emitEvent(new TaskEvent(task.taskId, task.spec.name(), st, elapsed, msg));
+                    String msg = (e.getMessage() != null && !e.getMessage().isBlank())
+                            ? e.getMessage()
+                            : e.getClass().getSimpleName();
+                    TaskSnapshot snap = finishTask(task, st, "", msg, 0, elapsed);
+                    emitEvent(new TaskEvent(task.taskId, task.spec.name(), st, snap.elapsedMs(), msg));
                 } finally {
-                    if (acquired) concurrencyPermits.release();
+                    if (acquired[0]) concurrencyPermits.release();
                     taskCancel.close();
                 }
             };
@@ -426,34 +415,63 @@ public final class Subagents implements AgentPlugin {
                 executor.execute(work);
             } catch (RejectedExecutionException rejected) {
                 taskCancel.close();
-                TaskSnapshot snap = new TaskSnapshot(
-                        task.taskId,
-                        task.spec.name(),
-                        Status.FAILED,
-                        "",
-                        "Executor rejected subagent task: " + rejected.getMessage(),
-                        0,
-                        0L,
-                        Usage.ZERO);
-                task.finishTurn(snap);
+                String msg = "Executor rejected subagent task: " + rejected.getMessage();
+                TaskSnapshot snap = finishTask(task, Status.FAILED, "", msg, 0, 0L);
+                emitEvent(new TaskEvent(task.taskId, task.spec.name(), Status.FAILED, snap.elapsedMs(), msg));
             }
+        }
+
+        private TaskSnapshot finishTask(
+                SubagentTask task, Status status, String output, String error, int turns, long turnElapsedMs) {
+            CompletableFuture<TaskSnapshot> toComplete;
+            TaskSnapshot merged;
+            lock.lock();
+            try {
+                task.cumulativeTurns += turns;
+                task.cumulativeElapsedMs += turnElapsedMs;
+                task.status = status;
+                task.output = output;
+                task.error = error;
+                task.activeCancel = null;
+                merged = task.snapshotLocked();
+                toComplete = task.completion;
+            } finally {
+                lock.unlock();
+            }
+            if (toComplete != null) toComplete.complete(merged);
+            return merged;
         }
 
         ToolResult awaitTasks(
                 List<String> requestedIds, boolean anyMode, Long timeoutSeconds, CancellationToken toolCancel) {
-            List<SubagentTask> targets = resolveTargets(requestedIds);
-            if (targets == null) {
-                Set<String> unknown = new LinkedHashSet<>();
-                for (String id : requestedIds) if (!tasks.containsKey(id)) unknown.add(id);
-                return ToolResult.error("Unknown subagent task_id(s): " + String.join(", ", unknown));
+            List<SubagentTask> targets;
+            List<CompletableFuture<TaskSnapshot>> futures;
+            lock.lock();
+            try {
+                if (requestedIds.isEmpty()) {
+                    targets = List.copyOf(tasks.values());
+                } else {
+                    List<SubagentTask> found = new ArrayList<>(requestedIds.size());
+                    Set<String> unknown = new LinkedHashSet<>();
+                    for (String id : requestedIds) {
+                        SubagentTask t = tasks.get(id);
+                        if (t == null) unknown.add(id);
+                        else found.add(t);
+                    }
+                    if (!unknown.isEmpty()) {
+                        return ToolResult.error("Unknown subagent task_id(s): " + String.join(", ", unknown));
+                    }
+                    targets = found;
+                }
+                futures = targets.stream().map(t -> t.completion).toList();
+            } finally {
+                lock.unlock();
             }
             if (targets.isEmpty()) return ToolResult.text("No background subagents to wait for.");
 
             boolean pollOnly = timeoutSeconds != null && timeoutSeconds <= 0;
             boolean timedOut = false;
             if (!pollOnly) {
-                List<CompletableFuture<TaskSnapshot>> futures =
-                        targets.stream().map(SubagentTask::completion).toList();
                 CompletableFuture<?> barrier = anyMode
                         ? CompletableFuture.anyOf(futures.toArray(CompletableFuture[]::new))
                         : CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
@@ -468,56 +486,80 @@ public final class Subagents implements AgentPlugin {
                 }
             }
 
+            List<TaskSnapshot> allSnaps;
             List<Map<String, Object>> results = new ArrayList<>(targets.size());
-            for (SubagentTask task : targets) {
-                TaskSnapshot snap = task.snapshot();
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("task_id", snap.taskId());
-                item.put("agent", snap.agentName());
-                item.put("status", snap.status().name());
-                item.put("turns", snap.turns());
-                item.put("elapsed_ms", snap.elapsedMs());
-                if (snap.status() == Status.COMPLETED) item.put("output", snap.output());
-                else if (!snap.error().isEmpty()) item.put("error", snap.error());
-                results.add(item);
+            lock.lock();
+            try {
+                for (SubagentTask task : targets) {
+                    TaskSnapshot snap = task.snapshotLocked();
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("task_id", snap.taskId());
+                    item.put("agent", snap.agentName());
+                    item.put("status", snap.status().name());
+                    item.put("turns", snap.turns());
+                    item.put("elapsed_ms", snap.elapsedMs());
+                    if (snap.status() == Status.COMPLETED) item.put("output", snap.output());
+                    else if (!snap.error().isEmpty()) item.put("error", snap.error());
+                    results.add(item);
+                }
+                allSnaps = snapshotsLocked();
+            } finally {
+                lock.unlock();
             }
-            Map<String, Object> envelope = JsonCodec.obj("timed_out", timedOut, "tasks", results);
-            return ToolResult.text(JsonCodec.write(envelope)).withDetails(snapshots());
+            return ToolResult.text(JsonCodec.write(JsonCodec.obj("timed_out", timedOut, "tasks", results)))
+                    .withDetails(allSnaps);
         }
 
         ToolResult cancelTask(String taskId) {
-            SubagentTask task = tasks.get(taskId);
-            if (task == null) return ToolResult.error("Unknown subagent task_id: " + taskId);
-            boolean cancelled = task.cancel();
-            return ToolResult.text(JsonCodec.write(JsonCodec.obj(
-                    "task_id",
-                    taskId,
-                    "cancelled",
-                    cancelled,
-                    "status",
-                    task.status().name())));
+            CancellationToken toCancel;
+            Status status;
+            lock.lock();
+            try {
+                SubagentTask task = tasks.get(taskId);
+                if (task == null) return ToolResult.error("Unknown subagent task_id: " + taskId);
+                toCancel = task.activeCancel;
+                status = task.status;
+            } finally {
+                lock.unlock();
+            }
+            if (toCancel != null) toCancel.cancel();
+            return ToolResult.text(JsonCodec.write(
+                    JsonCodec.obj("task_id", taskId, "cancelled", toCancel != null, "status", status.name())));
         }
 
         List<TaskSnapshot> snapshots() {
-            List<TaskSnapshot> out = new ArrayList<>();
-            synchronized (taskOrder) {
-                for (String id : taskOrder) {
-                    SubagentTask t = tasks.get(id);
-                    if (t != null) out.add(t.snapshot());
-                }
+            lock.lock();
+            try {
+                return snapshotsLocked();
+            } finally {
+                lock.unlock();
             }
+        }
+
+        private List<TaskSnapshot> snapshotsLocked() {
+            List<TaskSnapshot> out = new ArrayList<>(tasks.size());
+            for (SubagentTask t : tasks.values()) out.add(t.snapshotLocked());
             return List.copyOf(out);
         }
 
-        /** Structured teardown: cancel all running subagents, join their completions, then close sessions. */
+        /** Structured teardown: cancel all running subagents, bounded-join completions, and close sessions. */
         void shutdownAll() {
-            if (!closed.compareAndSet(false, true)) return;
+            List<CancellationToken> toCancel = new ArrayList<>();
             List<CompletableFuture<TaskSnapshot>> running = new ArrayList<>();
-            for (SubagentTask task : tasks.values()) {
-                task.cancel();
-                CompletableFuture<TaskSnapshot> cf = task.completion();
-                if (!cf.isDone()) running.add(cf);
+            List<SubagentTask> allTasks;
+            lock.lock();
+            try {
+                if (closed) return;
+                closed = true;
+                allTasks = List.copyOf(tasks.values());
+                for (SubagentTask task : allTasks) {
+                    if (task.activeCancel != null) toCancel.add(task.activeCancel);
+                    if (task.completion != null && !task.completion.isDone()) running.add(task.completion);
+                }
+            } finally {
+                lock.unlock();
             }
+            for (CancellationToken token : toCancel) token.cancel();
             if (!running.isEmpty()) {
                 try {
                     CompletableFuture.allOf(running.toArray(CompletableFuture[]::new))
@@ -527,29 +569,37 @@ public final class Subagents implements AgentPlugin {
                 } catch (RuntimeException ignored) {
                 }
             }
-            for (SubagentTask task : tasks.values()) {
-                task.closeSession();
+            for (SubagentTask task : allTasks) {
+                CompletableFuture<TaskSnapshot> pending;
+                TaskSnapshot snap;
+                boolean stillRunning;
+                lock.lock();
+                try {
+                    pending = task.completion;
+                    stillRunning = pending != null && !pending.isDone();
+                    if (stillRunning) {
+                        task.status = Status.CANCELLED;
+                        task.error = "Subagent shutdown timed out";
+                        task.activeCancel = null;
+                    }
+                    snap = task.snapshotLocked();
+                } finally {
+                    lock.unlock();
+                }
+                if (stillRunning) {
+                    pending.complete(snap);
+                    Thread.ofVirtual().name("ji-subagent-close").start(() -> closeQuietly(task.session));
+                } else {
+                    closeQuietly(task.session);
+                }
             }
         }
 
-        private List<SubagentTask> resolveTargets(List<String> requestedIds) {
-            if (requestedIds.isEmpty()) {
-                List<SubagentTask> all = new ArrayList<>();
-                synchronized (taskOrder) {
-                    for (String id : taskOrder) {
-                        SubagentTask t = tasks.get(id);
-                        if (t != null) all.add(t);
-                    }
-                }
-                return all;
+        private static void closeQuietly(AgentSession session) {
+            try {
+                session.close();
+            } catch (RuntimeException ignored) {
             }
-            List<SubagentTask> out = new ArrayList<>(requestedIds.size());
-            for (String id : requestedIds) {
-                SubagentTask t = tasks.get(id);
-                if (t == null) return null;
-                out.add(t);
-            }
-            return out;
         }
 
         private CancellationToken newTaskToken() {
@@ -558,8 +608,8 @@ public final class Subagents implements AgentPlugin {
                     : CancellationToken.linked(parentCancel);
         }
 
-        private void checkOpen() {
-            if (closed.get() || parentCancel.isCancelled()) {
+        private void checkOpenLocked() {
+            if (closed || parentCancel.isCancelled()) {
                 throw new JiException(JiException.Code.ABORTED, "Parent run is cancelled.");
             }
         }
@@ -577,142 +627,42 @@ public final class Subagents implements AgentPlugin {
         }
     }
 
-    private sealed interface TaskState permits TaskState.Running, TaskState.Idle, TaskState.Closed {
-        record Running(CancellationToken cancel, CompletableFuture<TaskSnapshot> completion, long startedNanos)
-                implements TaskState {}
-
-        record Idle(TaskSnapshot lastSnapshot, CompletableFuture<TaskSnapshot> completedFuture) implements TaskState {}
-
-        record Closed(TaskSnapshot lastSnapshot, CompletableFuture<TaskSnapshot> completedFuture)
-                implements TaskState {}
-    }
-
     private static final class SubagentTask {
         final String taskId;
         final Spec spec;
         final AgentSession session;
 
-        private final Object lock = new Object();
-        private TaskState state;
-        private Usage cumulativeUsage = Usage.ZERO;
-        private int cumulativeTurns;
+        Status status = Status.RUNNING;
+        String output = "";
+        String error = "";
+        int cumulativeTurns;
+        long cumulativeElapsedMs;
+        Usage cumulativeUsage = Usage.ZERO;
+        long currentStartedNanos;
+        CancellationToken activeCancel;
+        CompletableFuture<TaskSnapshot> completion;
 
         SubagentTask(String taskId, Spec spec, AgentSession session) {
             this.taskId = taskId;
             this.spec = spec;
             this.session = session;
-            TaskSnapshot init = new TaskSnapshot(taskId, spec.name(), Status.RUNNING, "", "", 0, 0L, Usage.ZERO);
-            this.state = new TaskState.Idle(init, CompletableFuture.completedFuture(init));
         }
 
-        void forceStartInitial(
-                CancellationToken cancel, CompletableFuture<TaskSnapshot> completion, long startedNanos) {
-            synchronized (lock) {
-                this.state = new TaskState.Running(cancel, completion, startedNanos);
-            }
+        void startTurn(CancellationToken cancel, CompletableFuture<TaskSnapshot> future, long startedNanos) {
+            this.status = Status.RUNNING;
+            this.output = "";
+            this.error = "";
+            this.activeCancel = cancel;
+            this.completion = future;
+            this.currentStartedNanos = startedNanos;
         }
 
-        boolean tryStartTurn(CancellationToken cancel, CompletableFuture<TaskSnapshot> completion, long startedNanos) {
-            synchronized (lock) {
-                if (!(state instanceof TaskState.Idle idle)
-                        || idle.lastSnapshot().status() != Status.COMPLETED) {
-                    return false;
-                }
-                this.state = new TaskState.Running(cancel, completion, startedNanos);
-                return true;
-            }
-        }
-
-        void finishTurn(TaskSnapshot turnSnap) {
-            CompletableFuture<TaskSnapshot> toComplete = null;
-            TaskSnapshot merged;
-            synchronized (lock) {
-                cumulativeTurns += turnSnap.turns();
-                merged = new TaskSnapshot(
-                        taskId,
-                        spec.name(),
-                        turnSnap.status(),
-                        turnSnap.output(),
-                        turnSnap.error(),
-                        cumulativeTurns,
-                        turnSnap.elapsedMs(),
-                        cumulativeUsage);
-                if (state instanceof TaskState.Running running) {
-                    toComplete = running.completion();
-                    state = new TaskState.Idle(merged, running.completion());
-                } else if (state instanceof TaskState.Closed) {
-                    state = new TaskState.Closed(merged, CompletableFuture.completedFuture(merged));
-                }
-            }
-            if (toComplete != null) toComplete.complete(merged);
-        }
-
-        void recordReportedUsage(Usage usage) {
-            if (usage == null || usage.totalTokens() <= 0) return;
-            synchronized (lock) {
-                cumulativeUsage = cumulativeUsage.plus(usage);
-            }
-        }
-
-        boolean cancel() {
-            CancellationToken toCancel;
-            synchronized (lock) {
-                if (!(state instanceof TaskState.Running running)) return false;
-                toCancel = running.cancel();
-            }
-            toCancel.cancel();
-            return true;
-        }
-
-        void closeSession() {
-            synchronized (lock) {
-                if (state instanceof TaskState.Closed) return;
-                TaskSnapshot snap = snapshotLocked();
-                state = new TaskState.Closed(snap, CompletableFuture.completedFuture(snap));
-            }
-            try {
-                session.close();
-            } catch (RuntimeException ignored) {
-            }
-        }
-
-        Status status() {
-            synchronized (lock) {
-                return snapshotLocked().status();
-            }
-        }
-
-        CompletableFuture<TaskSnapshot> completion() {
-            synchronized (lock) {
-                return switch (state) {
-                    case TaskState.Running r -> r.completion();
-                    case TaskState.Idle i -> i.completedFuture();
-                    case TaskState.Closed c -> c.completedFuture();
-                };
-            }
-        }
-
-        TaskSnapshot snapshot() {
-            synchronized (lock) {
-                return snapshotLocked();
-            }
-        }
-
-        private TaskSnapshot snapshotLocked() {
-            return switch (state) {
-                case TaskState.Running r ->
-                    new TaskSnapshot(
-                            taskId,
-                            spec.name(),
-                            Status.RUNNING,
-                            "",
-                            "",
-                            cumulativeTurns,
-                            Math.max(0L, (System.nanoTime() - r.startedNanos()) / 1_000_000L),
-                            cumulativeUsage);
-                case TaskState.Idle i -> i.lastSnapshot();
-                case TaskState.Closed c -> c.lastSnapshot();
-            };
+        TaskSnapshot snapshotLocked() {
+            long elapsed = status == Status.RUNNING
+                    ? cumulativeElapsedMs + Math.max(0L, (System.nanoTime() - currentStartedNanos) / 1_000_000L)
+                    : cumulativeElapsedMs;
+            return new TaskSnapshot(
+                    taskId, spec.name(), status, output, error, cumulativeTurns, elapsed, cumulativeUsage);
         }
     }
 

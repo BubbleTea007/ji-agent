@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.acp;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -296,16 +297,16 @@ final class AcpCodec {
         return "other";
     }
 
-    private static java.util.Set<String> splitNameTokens(String name) {
-        if (name == null || name.isBlank()) return java.util.Set.of();
+    private static Set<String> splitNameTokens(String name) {
+        if (name == null || name.isBlank()) return Set.of();
         String spaced = name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase(Locale.ROOT);
         String[] parts = spaced.split("[^a-z0-9]+");
-        java.util.Set<String> set = new java.util.HashSet<>();
+        Set<String> set = new HashSet<>();
         for (String p : parts) if (!p.isEmpty()) set.add(p);
         return set;
     }
 
-    private static boolean containsAny(java.util.Set<String> tokens, String... candidates) {
+    private static boolean containsAny(Set<String> tokens, String... candidates) {
         for (String c : candidates) {
             if (tokens.contains(c)) return true;
         }
@@ -374,6 +375,7 @@ final class AcpCodec {
     private static Object safeRawOutput(ToolResult result) {
         Object details = result.details();
         if (details == null) return result.text();
+        if (details instanceof String || details instanceof Number || details instanceof Boolean) return details;
         try {
             JsonCodec.write(details);
             return details;

@@ -4,6 +4,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -45,10 +46,6 @@ public final class SecretRedactor {
             "cache_read_input_tokens",
             "cache_creation_input_tokens",
             "reasoning_tokens",
-            "thoughts_token_count",
-            "prompt_token_count",
-            "candidates_token_count",
-            "total_token_count",
             "budget_tokens",
             "max_total_tokens",
             "default_max_tokens",
@@ -78,8 +75,9 @@ public final class SecretRedactor {
 
     private static boolean isNonSecretTokenKey(String lower) {
         String normalized = lower.replace('-', '_');
-        if (NON_SECRET_TOKEN_KEYS.contains(normalized)) return true;
-        return normalized.endsWith("_tokens") || normalized.endsWith("tokens") || normalized.startsWith("tokenizer");
+        return NON_SECRET_TOKEN_KEYS.contains(normalized)
+                || normalized.endsWith("_token_count")
+                || normalized.startsWith("tokenizer");
     }
 
     /** Returns an unmodifiable copy with sensitive values replaced by {@code ***}. */
@@ -91,11 +89,10 @@ public final class SecretRedactor {
     }
 
     /** Returns an unmodifiable deep copy with sensitive values replaced by {@code ***}. */
+    @SuppressWarnings("unchecked")
     public static Map<String, Object> redactObjectMap(Map<String, Object> raw) {
         if (raw == null || raw.isEmpty()) return Map.of();
-        Map<String, Object> out = new LinkedHashMap<>(raw.size());
-        raw.forEach((k, v) -> out.put(k, isSensitiveKey(k) ? "***" : redactValue(v)));
-        return Collections.unmodifiableMap(out);
+        return (Map<String, Object>) redactValue(raw);
     }
 
     /** Redacts embedded userinfo and sensitive query parameter values from a URL string. */
@@ -149,7 +146,7 @@ public final class SecretRedactor {
      */
     public static void scrubEnvironment(Map<String, String> env, Collection<String> allowlist) {
         Objects.requireNonNull(env, "env");
-        List<String> allowed = new ArrayList<>();
+        Set<String> allowed = new HashSet<>();
         if (allowlist != null) {
             for (String item : allowlist) {
                 if (item != null && !item.isBlank()) allowed.add(item.trim().toLowerCase(Locale.ROOT));

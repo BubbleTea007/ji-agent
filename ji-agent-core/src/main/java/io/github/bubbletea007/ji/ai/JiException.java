@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.time.Duration;
+import java.util.Objects;
 
 /** Unchecked exception for {@code ji-agent} runtime failures with optional structured retry hints. */
 public final class JiException extends RuntimeException {
@@ -33,7 +34,7 @@ public final class JiException extends RuntimeException {
 
     public JiException(Code code, String message, Throwable cause, boolean retryable, Duration retryAfter) {
         super(message, cause);
-        this.code = code;
+        this.code = Objects.requireNonNull(code, "code");
         this.retryable = retryable;
         this.retryAfter = retryAfter;
     }

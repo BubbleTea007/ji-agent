@@ -155,10 +155,9 @@ Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
 | 模块 | Artifact | 运行时依赖 | 什么时候需要引入 |
 |---|---|---|---|
 | **Core** | `ji-agent-core` | 仅 Jackson 3 | **必选**：多模型协议、`Agent`、`AgentSession`、`Approval`、`Interceptors`、`Compactor`、`ToolSearch`、异步 `Subagents` |
-| **Workspace** | `ji-workspace` | `ji-agent-core` | 本地受限文件工具（`read`/`write`/`edit`/`grep`）、`CommandRunner` + `SandboxPolicy`、`AGENTS.md` 自动加载 |
-| **JSONL 会话存储** | `ji-session-jsonl` | `ji-agent-core` | 带崩溃尾行自愈与跨进程锁的本地 `JsonlSessionStore` |
+| **Workspace** | `ji-workspace` | `ji-agent-core` | 本地受限文件工具（`read`/`write`/`edit`/`grep`）、`CommandRunner` + `SandboxPolicy`、`AGENTS.md` 与带崩溃尾行自愈的本地 `JsonlSessionStore` |
 | **Agent Skills** | `ji-skills` | `ji-agent-core` + `snakeyaml-engine` 3.0+ | `agentskills.io` `SKILL.md` 三层渐进式披露（`Skills`、`SkillSources`、BM25 `search_skills`） |
-| **全家桶聚合包** | `ji-agent` | 零源码聚合 | 一键聚合 `ji-agent-core` + `ji-workspace` + `ji-session-jsonl` + `ji-skills` |
+| **全家桶聚合包** | `ji-agent` | 零源码聚合 | 一键聚合 `ji-agent-core` + `ji-workspace` + `ji-skills` |
 | **Code Mode** | `ji-codemode` | `ji-agent-core` + GraalJS 25.6+ | 需要沙箱 ES2024 脚本编排工具（`Promise.all` 并发过滤，中间数据不挤占 LLM 上下文） |
 | **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | 需要连接外部 MCP Server（支持 `Stdio` / `Streamable HTTP`，`Session` + `Stateless`） |
 | **ACP** | `ji-acp` | `ji-agent-core` | 需要将你的 Java `Agent` 通过 ACP v1 接入 JetBrains IDE 或 Zed |

@@ -33,7 +33,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
     @Override
     public URI endpoint(String baseUrl) {
         String id = info.id().startsWith("models/") ? info.id().substring("models/".length()) : info.id();
-        String encodedId = URLEncoder.encode(id, StandardCharsets.UTF_8);
+        String encodedId = URLEncoder.encode(id, StandardCharsets.UTF_8).replace("+", "%20");
         return URI.create(baseUrl + "/models/" + encodedId + ":streamGenerateContent?alt=sse");
     }
 
@@ -98,7 +98,7 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
             if (feedback.hasNonNull("blockReason")) {
                 stream.stopStatus("refusal");
                 stream.error(
-                        "Gemini blocked prompt: " + feedback.get("blockReason").asString());
+                        "Gemini blocked prompt: " + feedback.get("blockReason").asString(""));
             }
             return;
         }
@@ -258,30 +258,33 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
 
     private static List<Map<String, Object>> mapAssistantBlocks(List<Content> blocks, boolean includeThinking) {
         List<Map<String, Object>> parts = new ArrayList<>();
-        String pendingToolSig = null;
+        String pendingSig = null;
         for (int i = 0; i < blocks.size(); i++) {
             Content c = blocks.get(i);
             switch (c) {
                 case Content.Thinking th -> {
                     if (!includeThinking) break;
-                    boolean nextIsToolCall = i + 1 < blocks.size() && blocks.get(i + 1) instanceof Content.ToolCall;
-                    if (th.redacted()
-                            && th.signature() != null
-                            && !th.signature().isEmpty()
-                            && nextIsToolCall) {
-                        pendingToolSig = th.signature();
-                    } else if (th.signature() != null && !th.signature().isEmpty()) {
+                    boolean hasSig = th.signature() != null && !th.signature().isEmpty();
+                    boolean nextTakesSig = i + 1 < blocks.size()
+                            && (blocks.get(i + 1) instanceof Content.ToolCall
+                                    || blocks.get(i + 1) instanceof Content.Text);
+                    if (th.redacted() && hasSig && nextTakesSig) {
+                        pendingSig = th.signature();
+                    } else if (hasSig) {
                         parts.add(obj(
                                 "thought",
                                 true,
                                 "text",
-                                th.thinking().isEmpty() ? null : sanitize(th.thinking()),
+                                th.redacted() || th.thinking().isEmpty() ? null : sanitize(th.thinking()),
                                 "thoughtSignature",
                                 th.signature()));
                     }
                 }
                 case Content.Text t -> {
-                    if (!t.text().isEmpty()) parts.add(Map.of("text", sanitize(t.text())));
+                    if (!t.text().isEmpty()) {
+                        parts.add(obj("text", sanitize(t.text()), "thoughtSignature", pendingSig));
+                        pendingSig = null;
+                    }
                 }
                 case Content.Image img -> parts.add(mediaPart(img));
                 case Content.Document doc -> parts.add(documentPart(doc));
@@ -290,8 +293,8 @@ final class GeminiProtocol implements HttpChatModel.Protocol {
                             "id", tc.id().isBlank() ? null : tc.id(),
                             "name", tc.name(),
                             "args", tc.arguments());
-                    parts.add(obj("functionCall", fc, "thoughtSignature", pendingToolSig));
-                    pendingToolSig = null;
+                    parts.add(obj("functionCall", fc, "thoughtSignature", pendingSig));
+                    pendingSig = null;
                 }
             }
         }

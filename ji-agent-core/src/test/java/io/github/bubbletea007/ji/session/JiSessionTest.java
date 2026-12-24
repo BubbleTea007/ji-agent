@@ -435,7 +435,7 @@ class JiSessionTest {
                         .handoffAgent("transfer_to_billing", billing)
                         .cwd("/manager/default")
                         .build();
-                AgentSession s = mgr.open("reset-1", "/custom/session/cwd", null)) {
+                AgentSession s = mgr.open("reset-1", "/custom/session/cwd")) {
             s.onStateChange((prev, next) -> observedStates.add(next));
             s.run("refund please");
             assertThat(s.agent()).isSameAs(billing);
@@ -514,16 +514,17 @@ class JiSessionTest {
     }
 
     @Test
-    void sessionManagerDeduplicatesOpenListenersAndTracksLastUpdatedAt() {
+    void sessionManagerTracksLastUpdatedAtAndSubscribeSupportsUnsubscribe() {
         FauxChatModel model = new FauxChatModel(ModelInfo.of("test", "m")).enqueueText("hello");
         SessionStore store = SessionStore.inMemory();
         List<AgentEvent> events = new ArrayList<>();
-        java.util.function.Consumer<AgentEvent> listener = events::add;
         try (SessionManager mgr = SessionManager.of(Agent.of(model), store)) {
-            AgentSession s1 = mgr.open("dedup-1", listener);
-            AgentSession s2 = mgr.open("dedup-1", listener);
+            AgentSession s1 = mgr.open("dedup-1");
+            AgentSession s2 = mgr.open("dedup-1");
             assertThat(s2).isSameAs(s1);
-            s1.run("hi");
+            try (AgentSession.Subscription ignored = s1.subscribe(events::add)) {
+                s1.run("hi");
+            }
             long startCount = events.stream()
                     .filter(AgentEvent.AgentStart.class::isInstance)
                     .count();

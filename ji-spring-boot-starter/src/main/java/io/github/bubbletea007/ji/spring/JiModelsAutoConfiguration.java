@@ -98,12 +98,9 @@ public class JiModelsAutoConfiguration {
         Models.Builder builder = switch (props.type()) {
             case ANTHROPIC -> Models.anthropic(props.model());
             case GEMINI -> Models.gemini(props.model());
-            case OPENAI -> {
-                Models.Builder oai = Models.openai(props.model());
-                if (props.apiMode() != null) oai.apiMode(props.apiMode());
-                yield oai;
-            }
+            case OPENAI -> Models.openai(props.model());
         };
+        if (props.apiMode() != null) builder.apiMode(props.apiMode());
         builder.interceptors(interceptors.orderedStream().toList());
         if (!props.headers().isEmpty()) builder.headers(props.headers());
         if (!props.extraBody().isEmpty()) builder.extraBody(props.extraBody());

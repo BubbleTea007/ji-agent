@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -49,6 +50,7 @@ public final class SignalBus implements AutoCloseable {
 
     private static final int MAX_BUFFERED_SIGNALS = 1024;
 
+    private final ReentrantLock lock = new ReentrantLock();
     private final Map<EntryKey, CompletableFuture<Object>> waiters = new HashMap<>();
     private final Map<EntryKey, Object> buffered = new LinkedHashMap<>(16, 0.75f, false) {
         private static final long serialVersionUID = 1L;
@@ -81,15 +83,18 @@ public final class SignalBus implements AutoCloseable {
         Objects.requireNonNull(id, "id");
         signal.type().cast(Objects.requireNonNull(payload, "payload"));
         EntryKey k = new EntryKey(signal, id);
-        synchronized (this) {
+        lock.lock();
+        try {
             if (closed) return DeliveryStatus.CLOSED;
             CompletableFuture<Object> waiter = waiters.remove(k);
-            if (waiter != null && waiter.complete(payload)) {
-                return DeliveryStatus.DELIVERED;
+            if (waiter != null) {
+                return waiter.complete(payload) ? DeliveryStatus.DELIVERED : DeliveryStatus.CLOSED;
             }
             if (buffered.containsKey(k)) return DeliveryStatus.DUPLICATE;
             buffered.put(k, payload);
             return DeliveryStatus.DELIVERED;
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -97,27 +102,42 @@ public final class SignalBus implements AutoCloseable {
     public <T> Optional<T> await(Key<T> signal, String id, Duration timeout, CancellationToken cancel) {
         Objects.requireNonNull(signal, "signal");
         Objects.requireNonNull(id, "id");
+        if (timeout != null && timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be >= 0");
+        }
         CancellationToken tok = cancel == null ? CancellationToken.none() : cancel;
         tok.throwIfCancelled();
         EntryKey k = new EntryKey(signal, id);
         CompletableFuture<Object> future;
-        synchronized (this) {
+        lock.lock();
+        try {
             if (closed) throw new JiException(JiException.Code.ABORTED, "SignalBus closed");
             if (buffered.containsKey(k)) return Optional.of(signal.type().cast(buffered.remove(k)));
             future = new CompletableFuture<>();
             if (waiters.putIfAbsent(k, future) != null) throw new IllegalStateException("Duplicate waiter: " + id);
+        } finally {
+            lock.unlock();
         }
         try (CancellationToken.Subscription ignored = tok.onCancel(() -> future.cancel(false))) {
-            Object raw =
-                    timeout == null ? future.get() : future.get(Math.max(0, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            Object raw;
+            if (timeout == null) {
+                raw = future.get();
+            } else if (timeout.getSeconds() >= Long.MAX_VALUE / 1_000_000_000L) {
+                raw = future.get(timeout.getSeconds(), TimeUnit.SECONDS);
+            } else {
+                raw = future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            }
             return Optional.of(signal.type().cast(raw));
         } catch (TimeoutException e) {
-            synchronized (this) {
+            lock.lock();
+            try {
                 waiters.remove(k, future);
                 if (future.isDone() && !future.isCancelled() && !future.isCompletedExceptionally()) {
                     return Optional.of(signal.type().cast(future.join()));
                 }
                 future.cancel(false);
+            } finally {
+                lock.unlock();
             }
             return Optional.empty();
         } catch (CancellationException | InterruptedException e) {
@@ -126,8 +146,11 @@ public final class SignalBus implements AutoCloseable {
         } catch (ExecutionException e) {
             throw new JiException(JiException.Code.INTERNAL, "Signal wait failed", e.getCause());
         } finally {
-            synchronized (this) {
+            lock.lock();
+            try {
                 waiters.remove(k, future);
+            } finally {
+                lock.unlock();
             }
         }
     }
@@ -135,12 +158,15 @@ public final class SignalBus implements AutoCloseable {
     @Override
     public void close() {
         List<CompletableFuture<Object>> pending;
-        synchronized (this) {
+        lock.lock();
+        try {
             if (closed) return;
             closed = true;
             pending = List.copyOf(waiters.values());
             waiters.clear();
             buffered.clear();
+        } finally {
+            lock.unlock();
         }
         pending.forEach(f -> f.cancel(false));
     }

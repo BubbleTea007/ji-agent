@@ -31,7 +31,7 @@ public class JiSkillsAutoConfiguration {
 
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE)
-    @Conditional(JiAutoConfiguration.OnWorkspacePathCondition.class)
+    @Conditional(JiConditions.OnWorkspacePath.class)
     @ConditionalOnProperty(prefix = "ji.skills", name = "enabled", havingValue = "true", matchIfMissing = true)
     Skill.Source jiWorkspaceSkillSource(JiProperties properties) {
         if (!properties.workspace().loadResources()) {

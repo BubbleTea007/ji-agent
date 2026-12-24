@@ -8,7 +8,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-import io.github.bubbletea007.ji.ai.Description;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Schema;
 import io.github.bubbletea007.ji.core.Agent;
@@ -37,14 +36,10 @@ public final class ToolSearch implements AgentPlugin {
         List<AgentTool<?>> search(String query, List<AgentTool<?>> catalog, int limit);
     }
 
-    public record SearchInput(
-            @Description("Keywords describing the capability or tool needed.")
-            String query,
-
-            @Description("Maximum number of matching tools to return (1..20, default 5).")
-            Optional<Integer> limit) {}
+    private record SearchInput(String query, Optional<Integer> limit) {}
 
     private final List<AgentTool<?>> catalog;
+    private final Map<String, AgentTool<?>> catalogByName;
     private final Retriever retriever;
     private final int defaultLimit;
 
@@ -53,6 +48,7 @@ public final class ToolSearch implements AgentPlugin {
         for (AgentTool<?> tool : catalog) {
             if (tool != null) dedup.put(tool.name(), tool.withExposure(AgentTool.Exposure.DEFERRED));
         }
+        this.catalogByName = Map.copyOf(dedup);
         this.catalog = List.copyOf(dedup.values());
         this.retriever = retriever != null
                 ? retriever
@@ -87,14 +83,13 @@ public final class ToolSearch implements AgentPlugin {
     @Override
     public void configure(Agent.Builder builder) {
         Objects.requireNonNull(builder, "builder");
+        if (catalog.isEmpty()) return;
         builder.tools(catalog);
         builder.tool(searchTool());
         builder.tool(invokeTool());
-        if (!catalog.isEmpty()) {
-            builder.appendSystemPrompt("Additional deferred tools ("
-                    + catalog.size()
-                    + " total) are available via `search_tools` and executed via `invoke_tool`.");
-        }
+        builder.appendSystemPrompt("Additional deferred tools ("
+                + catalog.size()
+                + " total) are available via `search_tools` and executed via `invoke_tool`.");
     }
 
     private AgentTool<SearchInput> searchTool() {
@@ -141,6 +136,9 @@ public final class ToolSearch implements AgentPlugin {
                 (args, ctx) -> {
                     String name = args.get("name") instanceof String s ? s : null;
                     if (name == null || name.isBlank()) return ToolResult.error("Tool name is required.");
+                    if (!catalogByName.containsKey(name)) {
+                        return ToolResult.error("Unknown deferred tool: " + name);
+                    }
                     @SuppressWarnings("unchecked")
                     Map<String, Object> toolArgs =
                             args.get("arguments") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
@@ -192,9 +190,5 @@ public final class ToolSearch implements AgentPlugin {
 
     private static Retriever defaultRetriever(Bm25Index<AgentTool<?>> index) {
         return (query, catalog, limit) -> index.search(query, limit);
-    }
-
-    static List<String> tokenize(String text) {
-        return Bm25Index.tokenize(text);
     }
 }

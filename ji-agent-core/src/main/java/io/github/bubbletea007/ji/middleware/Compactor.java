@@ -1,8 +1,10 @@
 package io.github.bubbletea007.ji.middleware;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.WeakHashMap;
 import java.util.regex.Pattern;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -40,6 +42,7 @@ public final class Compactor implements AgentInterceptor {
     private final int keepRecentTokens;
     private final int contextWindowOverride;
     private final ChatOptions summarizerOptions;
+    private final Map<ToolDefinition, Integer> toolTokenCache = new WeakHashMap<>();
 
     private Compactor(
             ChatModel summarizer,
@@ -64,6 +67,7 @@ public final class Compactor implements AgentInterceptor {
     }
 
     public Compactor withContextWindow(int contextWindow) {
+        if (contextWindow < 0) throw new IllegalArgumentException("contextWindow must be >= 0");
         return new Compactor(summarizer, reserveTokens, keepRecentTokens, contextWindow, summarizerOptions);
     }
 
@@ -83,11 +87,24 @@ public final class Compactor implements AgentInterceptor {
         String sys = prompt.effectiveSystemPrompt();
         if (!sys.isEmpty()) total += estimateTextTokens(sys) + 4;
         for (ToolDefinition td : prompt.tools()) {
-            total += estimateTextTokens(td.name())
-                    + estimateTextTokens(td.description())
-                    + estimateTextTokens(JsonCodec.write(td.parameters().toMap()));
+            total += estimateToolTokens(td);
         }
         return total;
+    }
+
+    private int estimateToolTokens(ToolDefinition td) {
+        synchronized (toolTokenCache) {
+            Integer cached = toolTokenCache.get(td);
+            if (cached != null) return cached;
+        }
+        int tokens = estimateTextTokens(td.name())
+                + estimateTextTokens(td.description())
+                + estimateTextTokens(JsonCodec.write(td.parameters().toMap()));
+        synchronized (toolTokenCache) {
+            if (toolTokenCache.size() > 256) toolTokenCache.clear();
+            toolTokenCache.put(td, tokens);
+        }
+        return tokens;
     }
 
     public boolean shouldCompact(List<Message> messages, int contextWindow) {
@@ -97,9 +114,11 @@ public final class Compactor implements AgentInterceptor {
     }
 
     public boolean shouldCompact(Prompt prompt, int contextWindow) {
-        if (contextWindow <= 0 || prompt == null) return false;
+        if (contextWindow <= 0 || prompt == null || prompt.messages().size() <= 1) return false;
         int threshold = Math.max(1, contextWindow - reserveTokens);
-        return estimateTokens(prompt) >= threshold;
+        int msgTokens = estimateTokens(prompt.messages());
+        if (msgTokens <= 0) return false;
+        return estimateTokens(prompt) >= threshold && msgTokens > keepRecentTokens;
     }
 
     public List<Message> compact(List<Message> messages) {
@@ -259,21 +278,51 @@ public final class Compactor implements AgentInterceptor {
             }
             switch (m) {
                 case Message.System s -> appendCapped(sb, "SYSTEM: ", s.text());
-                case Message.User u -> appendCapped(sb, "USER: ", u.text());
+                case Message.User u -> appendContentSummary(sb, "USER: ", u.content());
                 case Message.Assistant a -> {
-                    if (!a.text().isEmpty()) appendCapped(sb, "ASSISTANT: ", a.text());
+                    String text = summarizeBlocks(a.content(), false);
+                    if (!text.isEmpty()) appendCapped(sb, "ASSISTANT: ", text);
                     for (Content.ToolCall tc : a.toolCalls()) {
                         appendCapped(sb, "TOOL_CALL " + tc.name() + " ", JsonCodec.write(tc.arguments()));
                     }
                 }
                 case Message.ToolResult tr ->
-                    appendCapped(sb, (tr.isError() ? "TOOL_ERROR " : "TOOL_RESULT ") + tr.toolName() + ": ", tr.text());
+                    appendContentSummary(
+                            sb, (tr.isError() ? "TOOL_ERROR " : "TOOL_RESULT ") + tr.toolName() + ": ", tr.content());
             }
         }
         if (customInstructions != null && !customInstructions.isBlank()) {
             sb.append("\nAdditional instructions: ").append(customInstructions);
         }
         return sb.toString();
+    }
+
+    private static void appendContentSummary(StringBuilder sb, String prefix, List<Content> blocks) {
+        appendCapped(sb, prefix, summarizeBlocks(blocks, true));
+    }
+
+    private static String summarizeBlocks(List<Content> blocks, boolean includePlaceholders) {
+        StringBuilder out = new StringBuilder();
+        for (Content block : blocks) {
+            String part = switch (block) {
+                case Content.Text t -> t.text();
+                case Content.Image img ->
+                    includePlaceholders
+                            ? "[image: " + (img.mimeType().isBlank() ? "unknown" : img.mimeType()) + "]"
+                            : "";
+                case Content.Document doc ->
+                    includePlaceholders
+                            ? "[document: " + (doc.filename().isBlank() ? doc.mimeType() : doc.filename()) + "]"
+                            : "";
+                case Content.Thinking ignored -> "";
+                case Content.ToolCall ignored -> "";
+            };
+            if (!part.isEmpty()) {
+                if (!out.isEmpty()) out.append('\n');
+                out.append(part);
+            }
+        }
+        return out.toString();
     }
 
     private static void appendCapped(StringBuilder sb, String prefix, String body) {

@@ -107,11 +107,15 @@ final class SchemaValidator {
                 yield value;
             }
             case "object" -> {
-                if (value instanceof Map<?, ?> map && schema.get("properties") instanceof Map<?, ?> props) {
+                if (value instanceof Map<?, ?> map) {
+                    Map<?, ?> props = schema.get("properties") instanceof Map<?, ?> pm ? pm : Map.of();
+                    Map<?, ?> addSchema = schema.get("additionalProperties") instanceof Map<?, ?> am ? am : null;
+                    if (props.isEmpty() && addSchema == null) yield value;
                     Map<String, Object> out = null;
                     for (var e : map.entrySet()) {
                         String key = String.valueOf(e.getKey());
-                        if (props.get(key) instanceof Map<?, ?> ps) {
+                        Map<?, ?> ps = props.get(key) instanceof Map<?, ?> m ? m : addSchema;
+                        if (ps != null) {
                             Object orig = e.getValue(), next = coerceNode(ps, orig);
                             if (next != orig && out == null) {
                                 out = new LinkedHashMap<>();
@@ -145,7 +149,46 @@ final class SchemaValidator {
         if (s.get("enum") instanceof List<?> allowed && allowed.stream().noneMatch(a -> jsonEquals(a, v))) {
             err.add(p + ": " + v + " is not in enum");
         }
-        switch (s.get("type") instanceof String t ? t : "") {
+        Object rawType = s.get("type");
+        if (rawType instanceof List<?> typeList) {
+            boolean matchedType = false;
+            for (Object item : typeList) {
+                if (item instanceof String t && matchesType(s, t, v)) {
+                    matchedType = true;
+                    break;
+                }
+            }
+            if (!matchedType) {
+                err.add(p + ": value does not match any type in " + typeList);
+            } else if (v != null && typeList.size() > 1) {
+                // Validate constraints for the matching concrete type (e.g. pattern, bounds, items, properties).
+                for (Object item : typeList) {
+                    if (item instanceof String t && !"null".equals(t) && matchesType(s, t, v)) {
+                        validateTyped(s, t, v, p, err);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        validateTyped(s, rawType instanceof String t ? t : "", v, p, err);
+    }
+
+    private static boolean matchesType(Map<?, ?> s, String type, Object v) {
+        return switch (type) {
+            case "null" -> v == null;
+            case "boolean" -> v instanceof Boolean;
+            case "string" -> v instanceof String;
+            case "integer" -> isIntegral(v);
+            case "number" -> v instanceof Number n && Double.isFinite(n.doubleValue());
+            case "array" -> v instanceof List<?>;
+            case "object" -> v instanceof Map<?, ?>;
+            default -> true;
+        };
+    }
+
+    private static void validateTyped(Map<?, ?> s, String type, Object v, String p, List<String> err) {
+        switch (type) {
             case "null" -> {
                 if (v != null) err.add(p + ": expected null");
             }
@@ -171,11 +214,11 @@ final class SchemaValidator {
             }
             case "integer" -> {
                 if (!isIntegral(v)) err.add(p + ": expected integer");
-                else checkBounds(s, ((Number) v).doubleValue(), p, err);
+                else checkBounds(s, (Number) v, p, err);
             }
             case "number" -> {
                 if (!(v instanceof Number n) || !Double.isFinite(n.doubleValue())) err.add(p + ": expected number");
-                else checkBounds(s, n.doubleValue(), p, err);
+                else checkBounds(s, n, p, err);
             }
             case "array" -> {
                 if (!(v instanceof List<?> list)) err.add(p + ": expected array");
@@ -214,9 +257,11 @@ final class SchemaValidator {
     }
 
     static boolean allowsNull(Map<?, ?> s) {
-        if ("null".equals(s.get("type"))) return true;
+        Object type = s.get("type");
+        if ("null".equals(type)) return true;
+        if (type instanceof List<?> types && types.contains("null")) return true;
         if (s.get("anyOf") instanceof List<?> list) {
-            return list.stream().anyMatch(item -> item instanceof Map<?, ?> m && "null".equals(m.get("type")));
+            return list.stream().anyMatch(item -> item instanceof Map<?, ?> m && allowsNull(m));
         }
         return false;
     }
@@ -280,8 +325,29 @@ final class SchemaValidator {
         return Objects.equals(a, b);
     }
 
-    private static void checkBounds(Map<?, ?> s, double val, String p, List<String> err) {
-        if (s.get("minimum") instanceof Number min && val < min.doubleValue()) err.add(p + ": below minimum");
-        if (s.get("maximum") instanceof Number max && val > max.doubleValue()) err.add(p + ": above maximum");
+    private static void checkBounds(Map<?, ?> s, Number val, String p, List<String> err) {
+        BigDecimal bd = toBigDecimal(val);
+        if (s.get("minimum") instanceof Number min && compareNumbers(bd, val, min) < 0) {
+            err.add(p + ": below minimum");
+        }
+        if (s.get("maximum") instanceof Number max && compareNumbers(bd, val, max) > 0) {
+            err.add(p + ": above maximum");
+        }
+    }
+
+    private static int compareNumbers(BigDecimal valBd, Number val, Number bound) {
+        BigDecimal boundBd = toBigDecimal(bound);
+        if (valBd != null && boundBd != null) return valBd.compareTo(boundBd);
+        return Double.compare(val.doubleValue(), bound.doubleValue());
+    }
+
+    private static BigDecimal toBigDecimal(Number n) {
+        if (n instanceof BigDecimal bd) return bd;
+        if (n instanceof BigInteger bi) return new BigDecimal(bi);
+        if (n instanceof Long || n instanceof Integer || n instanceof Short || n instanceof Byte) {
+            return BigDecimal.valueOf(n.longValue());
+        }
+        double d = n.doubleValue();
+        return Double.isFinite(d) ? new BigDecimal(n.toString()) : null;
     }
 }

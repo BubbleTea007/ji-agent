@@ -57,7 +57,6 @@ class JiAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(
                     JiModelsAutoConfiguration.class,
                     JiWorkspaceAutoConfiguration.class,
-                    JiSessionJsonlAutoConfiguration.class,
                     JiSkillsAutoConfiguration.class,
                     JiMcpAutoConfiguration.class,
                     JiAutoConfiguration.class));
@@ -276,7 +275,6 @@ class JiAutoConfigurationTest {
         // Configured workspace properties without ji-workspace fail fast with an actionable message
         runner.withClassLoader(new FilteredClassLoader(
                         "io.github.bubbletea007.ji.workspace.",
-                        "io.github.bubbletea007.ji.session.jsonl.",
                         "io.github.bubbletea007.ji.skills.",
                         "io.github.bubbletea007.ji.mcp."))
                 .withBean(ChatModel.class, () -> stubModel(textReply("core-only")))
@@ -393,7 +391,6 @@ class JiAutoConfigurationTest {
     void pureStarterStartsWithoutBatteriesAndFailsFastWhenBatteriesPropertiesNeedJiAgent() {
         FilteredClassLoader withoutBatteries = new FilteredClassLoader(
                 "io.github.bubbletea007.ji.workspace.",
-                "io.github.bubbletea007.ji.session.jsonl.",
                 "io.github.bubbletea007.ji.skills.",
                 "io.github.bubbletea007.ji.mcp.");
 
@@ -413,8 +410,7 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasFailed();
                     assertThat(ctx.getStartupFailure()).hasRootCauseInstanceOf(JiConfigurationException.class);
                     assertThat(ctx.getStartupFailure()).hasStackTraceContaining("ji.session.dir");
-                    assertThat(ctx.getStartupFailure())
-                            .hasStackTraceContaining("io.github.bubbletea007:ji-session-jsonl");
+                    assertThat(ctx.getStartupFailure()).hasStackTraceContaining("io.github.bubbletea007:ji-workspace");
                 });
 
         runner.withClassLoader(withoutBatteries)
@@ -565,7 +561,6 @@ class JiAutoConfigurationTest {
                         JiAutoConfiguration.class,
                         JiMcpAutoConfiguration.class,
                         JiSkillsAutoConfiguration.class,
-                        JiSessionJsonlAutoConfiguration.class,
                         JiWorkspaceAutoConfiguration.class,
                         JiModelsAutoConfiguration.class));
         reversed.withPropertyValues(

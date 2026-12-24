@@ -4,7 +4,7 @@
 
 Out of the box, `ji-agent` ships:
 * **`SessionStore.inMemory()`** (`ji-agent-core`) — concurrent in-memory store for tests and single-node prototypes
-* **`JsonlSessionStore`** (`ji-session-jsonl` or `ji-agent` umbrella) — crash-healing local JSONL file store for CLIs, desktop apps, and single-host services
+* **`JsonlSessionStore`** (`ji-workspace` or `ji-agent` umbrella) — crash-healing local JSONL file store for CLIs, desktop apps, and single-host services
 
 For **stateless multi-pod microservices**, you should persist sessions in your database (**PostgreSQL / MySQL**) or **Redis** by implementing the `SessionStore` SPI. Because `SessionHeader` and `SessionEntry` provide built-in, zero-reflection `.toJson()` and `.fromJson(...)` methods, a complete transactional database store takes ~60 lines of plain JDBC.
 

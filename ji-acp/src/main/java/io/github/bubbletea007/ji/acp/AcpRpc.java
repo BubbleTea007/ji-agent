@@ -31,6 +31,7 @@ import io.github.bubbletea007.ji.ai.JsonCodec;
  * write lock, and transport errors close outside the lock without self-joining worker threads.
  */
 final class AcpRpc implements AutoCloseable {
+    static final int MAX_LINE_CHARS = 16 * 1024 * 1024;
     static final int ERR_PARSE = -32700;
     static final int ERR_INVALID_REQUEST = -32600;
     static final int ERR_METHOD_NOT_FOUND = -32601;
@@ -42,6 +43,11 @@ final class AcpRpc implements AutoCloseable {
     @FunctionalInterface
     interface RequestHandler {
         Object handle(String method, Map<String, Object> params) throws RpcException;
+    }
+
+    @FunctionalInterface
+    interface PrepareHandler {
+        void prepare(Object id, String method, Map<String, Object> params) throws RpcException;
     }
 
     @FunctionalInterface
@@ -78,19 +84,45 @@ final class AcpRpc implements AutoCloseable {
         this.out = Objects.requireNonNull(out, "out");
     }
 
-    /** Runs the blocking NDJSON read loop until EOF or transport failure. */
     void serveLoop(RequestHandler onRequest, NotificationHandler onNotification) throws IOException {
+        serveLoop(onRequest, onNotification, null);
+    }
+
+    /** Runs the blocking NDJSON read loop until EOF or transport failure. */
+    void serveLoop(RequestHandler onRequest, NotificationHandler onNotification, PrepareHandler onPrepare)
+            throws IOException {
         Objects.requireNonNull(onRequest, "onRequest");
         Objects.requireNonNull(onNotification, "onNotification");
         try {
             String line;
-            while (!closed.get() && (line = reader.readLine()) != null) {
+            while (!closed.get() && (line = readBoundedLine()) != null) {
                 String trimmed = line.trim();
-                if (!trimmed.isEmpty()) dispatchLine(trimmed, onRequest, onNotification);
+                if (!trimmed.isEmpty()) dispatchLine(trimmed, onRequest, onNotification, onPrepare);
             }
         } finally {
             close();
         }
+    }
+
+    private String readBoundedLine() throws IOException {
+        StringBuilder sb = new StringBuilder();
+        int ch;
+        boolean eof = true;
+        while ((ch = reader.read()) != -1) {
+            eof = false;
+            if (ch == '\n') break;
+            if (ch == '\r') {
+                reader.mark(1);
+                int next = reader.read();
+                if (next != '\n' && next != -1) reader.reset();
+                break;
+            }
+            if (sb.length() >= MAX_LINE_CHARS) {
+                throw new IOException("ACP NDJSON frame exceeds max line length (" + MAX_LINE_CHARS + " chars)");
+            }
+            sb.append((char) ch);
+        }
+        return eof ? null : sb.toString();
     }
 
     void sendNotification(String method, Map<String, Object> params) {
@@ -128,7 +160,8 @@ final class AcpRpc implements AutoCloseable {
         }
     }
 
-    private void dispatchLine(String line, RequestHandler onRequest, NotificationHandler onNotification) {
+    private void dispatchLine(
+            String line, RequestHandler onRequest, NotificationHandler onNotification, PrepareHandler onPrepare) {
         Map<String, Object> msg;
         try {
             Map<String, Object> parsed = JsonCodec.readMap(line);
@@ -166,17 +199,29 @@ final class AcpRpc implements AutoCloseable {
             return;
         }
 
-        if (!hasId || id == null) {
+        if (!hasId) {
             try {
                 onNotification.handle(method, params);
             } catch (RuntimeException ignored) {
             }
             return;
         }
+        if (id == null) {
+            sendError(null, ERR_INVALID_REQUEST, "Request id must not be null");
+            return;
+        }
 
         if ("initialize".equals(method)) {
             executeRequest(id, method, params, onRequest);
             return;
+        }
+        if (onPrepare != null) {
+            try {
+                onPrepare.prepare(id, method, params);
+            } catch (RpcException e) {
+                sendError(id, e.code(), e.getMessage());
+                return;
+            }
         }
         workers.execute(() -> {
             try {
@@ -276,6 +321,13 @@ final class AcpRpc implements AutoCloseable {
         try {
             reader.close();
         } catch (IOException ignored) {
+        }
+        writeLock.lock();
+        try {
+            out.close();
+        } catch (IOException ignored) {
+        } finally {
+            writeLock.unlock();
         }
     }
 }

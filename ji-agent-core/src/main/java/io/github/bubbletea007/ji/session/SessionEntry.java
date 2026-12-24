@@ -44,7 +44,7 @@ public sealed interface SessionEntry
      * {@link Compaction} boundary without duplicating compaction semantics in downstream modules.
      */
     static List<io.github.bubbletea007.ji.ai.Message> projectMessages(List<SessionEntry> entries) {
-        return new SessionTape(entries).projectMessages();
+        return SessionLog.projectMessages(entries);
     }
 
     private static String requireId(String id) {

@@ -52,12 +52,13 @@ class SkillsTest {
                 + "# PDF Instructions\r\n"
                 + "Use scripts/extract.sh.\r\n";
 
-        Skill.ParseResult result = Skill.parseInternal(
+        Skill.ParseResult result = SkillFrontmatter.parse(
                 raw,
                 "pdf-processing",
                 "pdf-processing",
                 ".agents/skills/pdf-processing/SKILL.md",
-                ".agents/skills/pdf-processing");
+                ".agents/skills/pdf-processing",
+                null);
 
         assertThat(result.diagnostics()).isEmpty();
         assertThat(result.skill()).isPresent();
@@ -89,7 +90,8 @@ class SkillsTest {
                 Body text
                 """.formatted("x".repeat(510));
 
-        Skill.ParseResult parsed = Skill.parseInternal(literal, "fallback", "expected-dir", "test/SKILL.md", "");
+        Skill.ParseResult parsed =
+                SkillFrontmatter.parse(literal, "fallback", "expected-dir", "test/SKILL.md", "", null);
         assertThat(parsed.skill()).isPresent();
         Skill s = parsed.skill().orElseThrow();
         assertThat(s.description()).isEqualTo("Line one\nLine two");

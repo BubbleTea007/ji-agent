@@ -2,11 +2,11 @@ package io.github.bubbletea007.ji.codemode;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -151,8 +151,11 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
                     if (code.isBlank()) {
                         return ToolResult.error("CodeMode requires a non-blank JavaScript `code` string.");
                     }
-                    Map<String, Object> runStore =
-                            enableStore ? ctx.runContext().computeIfAbsent(STORE_KEY, ConcurrentHashMap::new) : null;
+                    Map<String, Object> runStore = enableStore
+                            ? ctx.runContext()
+                                    .computeIfAbsent(
+                                            STORE_KEY, () -> Collections.synchronizedMap(new LinkedHashMap<>()))
+                            : null;
 
                     List<CodeSandbox.ToolSpec> specs = new ArrayList<>(deferredTools.size());
                     for (AgentTool<?> tool : deferredTools) {
@@ -307,12 +310,18 @@ public final class CodeMode implements AgentPlugin, AutoCloseable {
 
         /** Uses a caller-managed {@link CodeSandbox} (caller retains responsibility for closing it). */
         public Builder sandbox(CodeSandbox customSandbox) {
+            if (this.sandboxCustomizer != null) {
+                throw new IllegalStateException("Cannot set both sandbox(CodeSandbox) and sandbox(Consumer)");
+            }
             this.sandbox = Objects.requireNonNull(customSandbox, "sandbox");
             return this;
         }
 
-        /** Customizes the owned {@link CodeSandbox} created by this builder (ignored if {@link #sandbox(CodeSandbox)} is set). */
+        /** Customizes the owned {@link CodeSandbox} created by this builder. */
         public Builder sandbox(Consumer<CodeSandbox.Builder> customizer) {
+            if (this.sandbox != null) {
+                throw new IllegalStateException("Cannot set both sandbox(CodeSandbox) and sandbox(Consumer)");
+            }
             this.sandboxCustomizer = Objects.requireNonNull(customizer, "customizer");
             return this;
         }

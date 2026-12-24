@@ -164,24 +164,9 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
 
     private static void applyResponseFormat(Map<String, Object> body, ResponseFormat fmt) {
         if (fmt == null || fmt instanceof ResponseFormat.Text) return;
-        Map<String, Object> spec;
-        if (fmt instanceof ResponseFormat.JsonObject) {
-            spec = Map.of("type", "json_object");
-        } else {
-            ResponseFormat.JsonSchema js = (ResponseFormat.JsonSchema) fmt;
-            boolean strict = js.strict() && js.schema().strictCompatible();
-            spec = obj(
-                    "type",
-                    "json_schema",
-                    "name",
-                    js.name(),
-                    "description",
-                    js.description() == null || js.description().isBlank() ? null : js.description(),
-                    "schema",
-                    js.schema().toMap(),
-                    "strict",
-                    strict);
-        }
+        Map<String, Object> spec = fmt instanceof ResponseFormat.JsonObject
+                ? Map.of("type", "json_object")
+                : ProtocolSupport.openAiJsonSchemaSpec((ResponseFormat.JsonSchema) fmt, true);
         body.put("text", Map.of("format", spec));
     }
 
@@ -195,7 +180,7 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
         for (Message msg : ctx.messages()) {
             switch (msg) {
                 case Message.System ignored -> {}
-                case Message.User u -> out.add(mapUser(u));
+                case Message.User u -> out.add(ProtocolSupport.mapOpenAiUser(u, OpenAiResponsesProtocol::mapParts));
                 case Message.Assistant a -> {
                     if (!a.text().isEmpty()) out.add(Map.of("role", "assistant", "content", sanitize(a.text())));
                     for (var tc : a.toolCalls()) {
@@ -214,13 +199,6 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
             }
         }
         return out;
-    }
-
-    private static Map<String, Object> mapUser(Message.User u) {
-        if (u.content().stream().allMatch(Content.Text.class::isInstance)) {
-            return Map.of("role", "user", "content", sanitize(u.text()));
-        }
-        return Map.of("role", "user", "content", mapParts(u.content()));
     }
 
     private static List<Map<String, Object>> mapParts(List<Content> content) {

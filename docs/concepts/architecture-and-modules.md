@@ -14,7 +14,7 @@ This page explains how `ji-agent` is packaged, which Maven artifacts your applic
 |---|---|---|
 | Backend / microservice agent calling Java/HTTP/DB `@Tool`s, structured outputs, sessions, `ToolSearch`, `Compactor`, `Subagents` | `ji-agent-core` | Jackson 3 (`tools.jackson.core:jackson-databind`) only |
 | Local coding / ops agent needing confined file tools (`read`/`write`/`edit`/`grep`), `bash`, `CommandRunner`/`SandboxPolicy`, `AGENTS.md` | `ji-workspace` | None beyond `ji-agent-core` |
-| Crash-healing local JSONL file persistence (`JsonlSessionStore`) | `ji-session-jsonl` | None beyond `ji-agent-core` |
+| Crash-healing local JSONL file persistence (`JsonlSessionStore`) | `ji-workspace` | None beyond `ji-agent-core` |
 | `agentskills.io` `SKILL.md` progressive disclosure (`Skills`, `SkillSources`, BM25 `search_skills`) | `ji-skills` | `org.snakeyaml:snakeyaml-engine` 3.0+ (Apache-2.0) |
 | All-in-one convenience bundle (`core` + `workspace` + `session-jsonl` + `skills`) | `ji-agent` | Zero-source umbrella (transitive `snakeyaml-engine` via `ji-skills`) |
 | Complex multi-tool batching & filtering via sandboxed ES2024 `Promise.all` scripts | `ji-codemode` | GraalJS Community 25.6+ (MIT / UPL-1.0) |

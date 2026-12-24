@@ -18,6 +18,7 @@ import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
+import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.Agent.ToolExecutionMode;
@@ -243,47 +244,33 @@ record ToolBatch(
         int submitted = 0;
         Executor exec = executor == null ? Agent.DEFAULT_EXECUTOR : executor;
         var completion = new ExecutorCompletionService<IndexedEntry>(exec);
-        for (int i = 0; i < calls.size(); i++) {
-            Content.ToolCall c = calls.get(i);
-            serialEmit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
-            int idx = i;
-            try {
-                completion.submit(() -> {
-                    Entry e = executeTimed(c, declaredTools, parentId, serialEmit, 0, cancel);
-                    if (e.terminalError() != null) cancel.cancel();
-                    return new IndexedEntry(idx, c, e);
-                });
-                submitted++;
-            } catch (RejectedExecutionException rejected) {
-                Entry e = skippedEntry(c, "Executor rejected tool task", 0, null);
-                serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
-                ordered[idx] = e;
-                endEmitted[idx] = true;
-            }
-        }
-        boolean interrupted = false;
-        int remaining = submitted;
-        while (remaining > 0) {
-            try {
-                IndexedEntry finished = completion.take().get();
-                remaining--;
-                Entry e = finished.entry();
-                ordered[finished.index()] = e;
-                if (!e.result().isSuspended()) {
-                    serialEmit.accept(
-                            new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
-                    endEmitted[finished.index()] = true;
+        try {
+            for (int i = 0; i < calls.size(); i++) {
+                Content.ToolCall c = calls.get(i);
+                serialEmit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
+                int idx = i;
+                try {
+                    completion.submit(() -> {
+                        Entry e = executeTimed(c, declaredTools, parentId, serialEmit, 0, cancel);
+                        if (e.terminalError() != null) cancel.cancel();
+                        return new IndexedEntry(idx, c, e);
+                    });
+                    submitted++;
+                } catch (RejectedExecutionException rejected) {
+                    Entry e = skippedEntry(c, "Executor rejected tool task", 0, null);
+                    serialEmit.accept(new AgentEvent.ToolExecutionEnd(c, e.result(), e.durationMs(), parentId));
+                    ordered[idx] = e;
+                    endEmitted[idx] = true;
                 }
-            } catch (InterruptedException ex) {
-                interrupted = true;
-                cancel.cancel();
-            } catch (Exception ex) {
-                remaining--;
-                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                if (cause instanceof VirtualMachineError vme) throw vme;
-                if (cause instanceof JiException ji && isTerminal(ji)) cancel.cancel();
             }
+        } catch (RuntimeException | Error submitFailure) {
+            if (submitted > 0) {
+                cancel.cancel();
+                drainRemaining(completion, submitted, calls, ordered, endEmitted, parentId, serialEmit);
+            }
+            throw submitFailure;
         }
+        boolean interrupted = drainRemaining(completion, submitted, calls, ordered, endEmitted, parentId, serialEmit);
         if (interrupted) Thread.currentThread().interrupt();
         Settlement settlement = new Settlement(!calls.isEmpty());
         for (int k = 0; k < calls.size(); k++) {
@@ -318,6 +305,40 @@ record ToolBatch(
         return settlement.finish();
     }
 
+    private boolean drainRemaining(
+            ExecutorCompletionService<IndexedEntry> completion,
+            int submitted,
+            List<Content.ToolCall> calls,
+            Entry[] ordered,
+            boolean[] endEmitted,
+            String parentId,
+            Consumer<AgentEvent> serialEmit) {
+        boolean interrupted = false;
+        int remaining = submitted;
+        while (remaining > 0) {
+            try {
+                IndexedEntry finished = completion.take().get();
+                remaining--;
+                Entry e = finished.entry();
+                ordered[finished.index()] = e;
+                if (!e.result().isSuspended()) {
+                    serialEmit.accept(
+                            new AgentEvent.ToolExecutionEnd(finished.call(), e.result(), e.durationMs(), parentId));
+                    endEmitted[finished.index()] = true;
+                }
+            } catch (InterruptedException ex) {
+                interrupted = true;
+                cancel.cancel();
+            } catch (Exception ex) {
+                remaining--;
+                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                if (cause instanceof VirtualMachineError vme) throw vme;
+                if (cause instanceof JiException ji && isTerminal(ji)) cancel.cancel();
+            }
+        }
+        return interrupted;
+    }
+
     @SuppressWarnings("unchecked")
     private <I> Entry executeTimed(
             Content.ToolCall call,
@@ -335,15 +356,18 @@ record ToolBatch(
         }
         long t0 = System.nanoTime();
         Approval.Decision resumed = resumedDecisions.get(call.id());
-        if (resumed instanceof Approval.Decision.Denied denied) {
-            ToolResult deniedResult = ToolResult.error(denied.reason())
-                    .withEffect(denied.terminate() ? new Effect.Terminate() : new Effect.None());
-            return entryOf(call, deniedResult, Usage.ZERO, t0);
-        }
         AtomicReference<Usage> nestedUsage = new AtomicReference<>(Usage.ZERO);
         try {
             AgentTool<I> tool = (AgentTool<I>) scope.get(call.name());
             if (tool == null || tool.metadata().exposure() == AgentTool.Exposure.HIDDEN) {
+                if (resumed instanceof Approval.Decision.Denied denied) {
+                    return entryOf(
+                            call,
+                            ToolResult.error(denied.reason())
+                                    .withEffect(denied.terminate() ? new Effect.Terminate() : new Effect.None()),
+                            Usage.ZERO,
+                            t0);
+                }
                 return entryOf(call, ToolResult.error(unknownToolMessage(call.name(), scope)), Usage.ZERO, t0);
             }
             callCancel.throwIfCancelled();
@@ -351,16 +375,18 @@ record ToolBatch(
             if (resumed instanceof Approval.Decision.Approved approved && approved.modifiedArguments() != null) {
                 requestArguments = approved.modifiedArguments();
             }
-            Map<String, Object> validated =
-                    tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(requestArguments));
+            Map<String, Object> validated = resumed instanceof Approval.Decision.Denied
+                    ? JsonCodec.immutableMap(requestArguments)
+                    : tool.parameters().validateToolArguments(tool.name(), tool.prepareArguments(requestArguments));
             CallMeta meta = new CallMeta(sessionId, turn, callCancel, runContext, errorHandler);
             ToolCall initial = new ToolCall(meta, parentId, call, tool, validated, resumed);
-            ToolResult res = Chain.execute(
-                    interceptors,
-                    AgentInterceptor::interceptTool,
-                    initial,
-                    tc -> invokeTool(
-                            tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage, callCancel));
+            ToolResult res = Chain.execute(interceptors, AgentInterceptor::interceptTool, initial, tc -> {
+                if (resumed instanceof Approval.Decision.Denied denied) {
+                    return ToolResult.error(denied.reason())
+                            .withEffect(denied.terminate() ? new Effect.Terminate() : new Effect.None());
+                }
+                return invokeTool(tool, tc, initial.arguments(), call, parentId, sink, depth, nestedUsage, callCancel);
+            });
             ToolResult effective = res == null ? ToolResult.text("") : res;
             Usage total = nestedUsage.get().plus(effective.usage());
             return entryOf(call, effective, total, t0);

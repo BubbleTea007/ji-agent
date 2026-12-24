@@ -218,9 +218,14 @@ final class SessionCodec {
         if (m.get("runUsageByKey") instanceof List<?> lines) {
             for (Object line : lines) {
                 Map<String, Object> entry = asMap(line);
-                if (entry == null) continue;
+                if (entry == null) {
+                    throw new JiException(JiException.Code.INVALID_JSON, "Malformed runUsageByKey entry in checkpoint");
+                }
                 Usage value = JsonCodec.decodeUsage(entry.get("usage"));
-                if (value == null) continue;
+                if (value == null) {
+                    throw new JiException(
+                            JiException.Code.INVALID_JSON, "Missing usage field in checkpoint runUsageByKey entry");
+                }
                 usage.put(
                         new UsageKey(str(entry.get("source")), str(entry.get("provider")), str(entry.get("modelId"))),
                         value);
@@ -231,7 +236,11 @@ final class SessionCodec {
         if (rawDecisions != null) {
             rawDecisions.forEach((id, value) -> {
                 Map<String, Object> entry = asMap(value);
-                if (entry == null) return;
+                if (entry == null) {
+                    throw new JiException(
+                            JiException.Code.INVALID_JSON,
+                            "Malformed approvalDecision entry for toolCallId '" + id + "'");
+                }
                 String kind = str(entry.get("kind"));
                 if ("approved".equals(kind)) {
                     decisions.put(id, new Approval.Decision.Approved(asMap(entry.get("modifiedArguments"))));
@@ -240,6 +249,10 @@ final class SessionCodec {
                             id,
                             new Approval.Decision.Denied(
                                     str(entry.get("reason")), Boolean.TRUE.equals(entry.get("terminate"))));
+                } else {
+                    throw new JiException(
+                            JiException.Code.INVALID_JSON,
+                            "Unknown approvalDecision kind '" + kind + "' for toolCallId '" + id + "'");
                 }
             });
         }

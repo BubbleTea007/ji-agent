@@ -29,7 +29,7 @@ final class CodeModePrelude {
                     const OVERRIDABLE = new Set([
                         "constructor", "name", "message", "toString", "toLocaleString", "valueOf", "toJSON"
                     ]);
-                    const seen = new Set([globalThis]);
+                    const seen = new Set();
                     const queue = [];
                     const add = (value) => {
                         if ((typeof value === "object" && value !== null) || typeof value === "function") {
@@ -79,6 +79,7 @@ final class CodeModePrelude {
                     add(Object.getPrototypeOf(new Set()[Symbol.iterator]()));
                     add(Object.getPrototypeOf(""[Symbol.iterator]()));
 
+                    add(globalThis);
                     while (queue.length > 0) {
                         const obj = queue.pop();
                         add(Object.getPrototypeOf(obj));
@@ -118,7 +119,9 @@ final class CodeModePrelude {
                 let nextCallId = 1;
                 let finished = false;
                 let outputChars = 0;
+                let outputImageChars = 0;
                 let outputItems = 0;
+                const maxImageChars = Math.max(limits.maxOutputChars * 16, 8 * 1024 * 1024);
                 const EXIT = Object.freeze({ __ji_exit: true });
 
                 const storeMap = new MapCtor();
@@ -144,6 +147,17 @@ final class CodeModePrelude {
                     outputChars += chars;
                 }
 
+                function recordImageBudget(chars) {
+                    if (outputItems + 1 > limits.maxOutputItems) {
+                        throw new RangeErrorCtor("Output item limit exceeded (" + limits.maxOutputItems + ")");
+                    }
+                    if (outputImageChars + chars > maxImageChars) {
+                        throw new RangeErrorCtor("Image output size limit exceeded (" + maxImageChars + " chars)");
+                    }
+                    outputItems += 1;
+                    outputImageChars += chars;
+                }
+
                 function formatValue(val) {
                     if (typeof val === "string") return val;
                     if (val === undefined) return "undefined";
@@ -157,6 +171,7 @@ final class CodeModePrelude {
                 }
 
                 function text(value) {
+                    if (finished) return;
                     const s = formatValue(value);
                     recordOutputBudget(s.length);
                     bridge("output_text", s, false);
@@ -164,6 +179,7 @@ final class CodeModePrelude {
 
                 function makeConsoleFn(prefix) {
                     return function (...args) {
+                        if (finished) return;
                         const line = (prefix ? prefix + " " : "") + args.map(formatValue).join(" ");
                         recordOutputBudget(line.length);
                         bridge("output_text", line, true);
@@ -179,6 +195,7 @@ final class CodeModePrelude {
                 });
 
                 function image(input) {
+                    if (finished) return;
                     let data = null;
                     let mimeType = null;
                     if (typeof input === "string") {
@@ -200,11 +217,12 @@ final class CodeModePrelude {
                     if (!data || !mimeType) {
                         throw new TypeErrorCtor("image() expects a base64 data: URL or { data, mimeType }");
                     }
-                    recordOutputBudget(data.length);
+                    recordImageBudget(data.length);
                     bridge("output_image", data, mimeType);
                 }
 
                 function store(key, value) {
+                    if (finished) return;
                     if (typeof key !== "string" || key.length === 0) {
                         throw new TypeErrorCtor("store(key, value) requires a non-empty string key");
                     }
@@ -243,7 +261,7 @@ final class CodeModePrelude {
                 }
 
                 function collectStoreWrites() {
-                    const setObj = {};
+                    const setObj = Object.create(null);
                     for (const k of storeSetKeys) {
                         const raw = storeMap.get(k);
                         if (raw !== undefined) setObj[k] = parse(raw);
@@ -298,7 +316,7 @@ final class CodeModePrelude {
                     });
                 }
 
-                const baseTools = {};
+                const baseTools = Object.create(null);
                 const signatureByName = new MapCtor();
                 const normalizedToExact = new MapCtor();
                 const allToolsList = [];
@@ -322,7 +340,7 @@ final class CodeModePrelude {
                 }
 
                 // Build nested namespace views for double-underscore MCP-style names (e.g. github__list_issues -> tools.github.list_issues)
-                const nsRoot = {};
+                const nsRoot = Object.create(null);
                 for (const entry of toolEntries) {
                     if (entry.name.indexOf("__") >= 0) {
                         const parts = entry.name.split("__").filter(Boolean);
@@ -330,7 +348,7 @@ final class CodeModePrelude {
                             let cur = nsRoot;
                             for (let i = 0; i < parts.length - 1; i++) {
                                 const seg = parts[i];
-                                if (!cur[seg] || typeof cur[seg] !== "object") cur[seg] = {};
+                                if (!cur[seg] || typeof cur[seg] !== "object") cur[seg] = Object.create(null);
                                 cur = cur[seg];
                             }
                             cur[parts[parts.length - 1]] = baseTools[entry.name];

@@ -8,6 +8,7 @@ import java.util.Set;
 
 import io.github.bubbletea007.ji.ai.Chain;
 import io.github.bubbletea007.ji.ai.Content;
+import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
@@ -38,8 +39,20 @@ public final class RecordingTools implements AgentInterceptor {
                 case ToolResult.Effect.None ignored -> "none";
                 case ToolResult.Effect.Terminate ignored -> "terminate";
                 case ToolResult.Effect.Suspend ignored -> "suspend";
-                case ToolResult.Effect.Handoff ignored -> "none";
+                case ToolResult.Effect.Handoff ignored ->
+                    throw new JiException(
+                            JiException.Code.INVALID_CONFIG,
+                            "RecordingTools cannot serialize ToolResult.Effect.Handoff for tool '" + toolName + "'");
             };
+            Object safeDetails = null;
+            if (details != null) {
+                try {
+                    JsonCodec.write(details);
+                    safeDetails = details;
+                } catch (RuntimeException ignored) {
+                    safeDetails = null;
+                }
+            }
             Map<String, String> suspendMeta = effect instanceof ToolResult.Effect.Suspend s
                             && !s.metadata().isEmpty()
                     ? s.metadata()
@@ -54,7 +67,7 @@ public final class RecordingTools implements AgentInterceptor {
                     "effect", effectType,
                     "suspendMetadata", suspendMeta,
                     "usage", JsonCodec.encodeUsage(usage),
-                    "details", details);
+                    "details", safeDetails);
         }
 
         @SuppressWarnings("unchecked")
@@ -106,7 +119,8 @@ public final class RecordingTools implements AgentInterceptor {
             Vcr.Mode requestedMode,
             Vcr.MatchMode matchMode,
             Set<String> onlyTools,
-            Set<String> excludedTools) {
+            Set<String> excludedTools,
+            VcrEngine<CassetteEntry, ToolResult> existingReplayEngine) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
         this.requestedMode = Objects.requireNonNull(requestedMode, "requestedMode");
@@ -116,47 +130,65 @@ public final class RecordingTools implements AgentInterceptor {
         this.effectiveMode = requestedMode == Vcr.Mode.AUTO
                 ? (CassetteIo.hasContent(this.cassette) ? Vcr.Mode.REPLAY : Vcr.Mode.RECORD)
                 : requestedMode;
-        this.engine = new VcrEngine<>(
-                this.cassette,
-                this.effectiveMode == Vcr.Mode.REPLAY,
-                this.matchMode == Vcr.MatchMode.SEQUENTIAL,
-                CassetteEntry::fromMap,
-                CassetteEntry::toMap,
-                CassetteEntry::key,
-                CassetteEntry::occurrence,
-                CassetteEntry::toResult);
+        this.engine = (existingReplayEngine != null && this.effectiveMode == Vcr.Mode.REPLAY)
+                ? existingReplayEngine.reuseReplay(this.matchMode == Vcr.MatchMode.SEQUENTIAL)
+                : new VcrEngine<>(
+                        this.cassette,
+                        this.effectiveMode == Vcr.Mode.REPLAY,
+                        this.matchMode == Vcr.MatchMode.SEQUENTIAL,
+                        CassetteEntry::fromMap,
+                        CassetteEntry::toMap,
+                        CassetteEntry::key,
+                        CassetteEntry::occurrence,
+                        CassetteEntry::toResult);
     }
 
     public static RecordingTools record(Path cassette) {
-        return new RecordingTools(cassette, Vcr.Mode.RECORD, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of());
+        return new RecordingTools(cassette, Vcr.Mode.RECORD, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of(), null);
     }
 
     public static RecordingTools replay(Path cassette) {
-        return new RecordingTools(cassette, Vcr.Mode.REPLAY, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of());
+        return new RecordingTools(cassette, Vcr.Mode.REPLAY, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of(), null);
     }
 
     public static RecordingTools auto(Path cassette) {
-        return new RecordingTools(cassette, Vcr.Mode.AUTO, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of());
+        return new RecordingTools(cassette, Vcr.Mode.AUTO, Vcr.MatchMode.BY_REQUEST, Set.of(), Set.of(), null);
     }
 
     public static RecordingTools of(Path cassette, Vcr.Mode mode, Vcr.MatchMode matchMode) {
-        return new RecordingTools(cassette, mode, matchMode, Set.of(), Set.of());
+        return new RecordingTools(cassette, mode, matchMode, Set.of(), Set.of(), null);
     }
 
     public RecordingTools withMatchMode(Vcr.MatchMode updated) {
-        return new RecordingTools(cassette, requestedMode, updated, onlyTools, excludedTools);
+        return new RecordingTools(
+                cassette,
+                requestedMode,
+                updated,
+                onlyTools,
+                excludedTools,
+                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
     }
 
     /** Restricts recording/replaying to the given tool names; all other tools pass through live. */
     public RecordingTools onlyTools(String... names) {
         return new RecordingTools(
-                cassette, requestedMode, matchMode, names == null ? Set.of() : Set.of(names), excludedTools);
+                cassette,
+                requestedMode,
+                matchMode,
+                names == null ? Set.of() : Set.of(names),
+                excludedTools,
+                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
     }
 
     /** Excludes the given tool names from recording/replaying so they always pass through live. */
     public RecordingTools excludeTools(String... names) {
         return new RecordingTools(
-                cassette, requestedMode, matchMode, onlyTools, names == null ? Set.of() : Set.of(names));
+                cassette,
+                requestedMode,
+                matchMode,
+                onlyTools,
+                names == null ? Set.of() : Set.of(names),
+                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
     }
 
     public Vcr.Mode effectiveMode() {
@@ -172,7 +204,7 @@ public final class RecordingTools implements AgentInterceptor {
         String name = call.toolCall().name();
         if (!shouldIntercept(name)) return next.proceed(call);
 
-        String key = fingerprint(name, call.arguments());
+        String key = engine.isReplay() && engine.isSequential() ? "" : fingerprint(name, call.arguments());
 
         if (engine.isReplay()) {
             int occurrence = engine.nextOccurrence(key);

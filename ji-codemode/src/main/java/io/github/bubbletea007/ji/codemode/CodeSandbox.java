@@ -98,8 +98,8 @@ public final class CodeSandbox implements AutoCloseable {
                 new Limits(Duration.ofSeconds(30), 1_000_000L, 64, 8, 64 * 1024, 1_000, 128 * 1024, 512 * 1024);
 
         Limits {
-            if (timeout != null && timeout.isNegative()) {
-                throw new IllegalArgumentException("timeout must not be negative");
+            if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+                throw new IllegalArgumentException("timeout must be positive");
             }
             if (maxStatements < 1) throw new IllegalArgumentException("maxStatements must be >= 1");
             if (maxToolCalls < 0) throw new IllegalArgumentException("maxToolCalls must be >= 0");

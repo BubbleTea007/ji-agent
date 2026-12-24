@@ -88,6 +88,11 @@ class SessionStoreLoadSessionTest {
         }
 
         @Override
+        public void appendAll(String sessionId, List<? extends SessionEntry> entries) {
+            delegate.appendAll(sessionId, entries);
+        }
+
+        @Override
         public void append(String sessionId, SessionEntry entry) {
             delegate.append(sessionId, entry);
         }

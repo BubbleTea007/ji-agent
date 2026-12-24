@@ -96,11 +96,19 @@ public final class Approval implements AgentInterceptor {
 
     @Override
     public ToolResult interceptTool(ToolCall call, Chain<ToolCall, ToolResult> next) {
-        if (StructuredOutput.TOOL_NAME.equals(call.toolCall().name())) {
+        if (call.tool() != null && call.tool().isSynthetic()) {
             return next.proceed(call);
         }
         if (call.resumedDecision().isPresent()) {
-            return next.proceed(call);
+            Approval.Decision resumed = call.resumedDecision().get();
+            return switch (resumed) {
+                case Decision.Approved a ->
+                    next.proceed(a.modifiedArguments() != null ? call.withArguments(a.modifiedArguments()) : call);
+                case Decision.Denied d ->
+                    ToolResult.error(d.reason())
+                            .withEffect(
+                                    d.terminate() ? new ToolResult.Effect.Terminate() : new ToolResult.Effect.None());
+            };
         }
         if (!predicate.test(call)) return next.proceed(call);
         if (durable) {

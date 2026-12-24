@@ -1,4 +1,4 @@
-package io.github.bubbletea007.ji.session.jsonl;
+package io.github.bubbletea007.ji.workspace;
 
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -138,9 +138,9 @@ class JsonlSessionStoreTest {
     void storeReportsInProcessLockConflictAsSessionError() throws Exception {
         JsonlSessionStore store = new JsonlSessionStore(workspace.resolve("lock-conflict"));
         store.append("s1", entry("e1", null));
-        Path file = store.directory().resolve("s1.jsonl");
+        Path lockFile = store.directory().resolve("s1.jsonl.lock");
 
-        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                 FileLock ignored = channel.lock()) {
             assertThatThrownBy(() -> store.append("s1", entry("e2", "e1")))
                     .isInstanceOfSatisfying(

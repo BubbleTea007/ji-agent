@@ -85,6 +85,7 @@ final class SchemaToTypeScript {
 
     static String renderDeclarations(List<CodeSandbox.ToolSpec> tools, int maxSchemaChars) {
         if (tools == null || tools.isEmpty()) return "";
+        Set<String> usedIdents = new LinkedHashSet<>();
         StringBuilder sb = new StringBuilder();
         sb.append("declare const tools: {\n");
         for (CodeSandbox.ToolSpec tool : tools) {
@@ -92,18 +93,27 @@ final class SchemaToTypeScript {
             if (!desc.isEmpty()) {
                 sb.append("  /** ").append(desc.replace("*/", "* /")).append(" */\n");
             }
-            sb.append("  ").append(renderSignature(tool, maxSchemaChars)).append('\n');
+            String base = toJsIdentifier(tool.name());
+            String ident = base;
+            int suffix = 2;
+            while (!usedIdents.add(ident)) {
+                ident = base + "_" + suffix++;
+            }
+            sb.append("  ").append(renderSignature(tool, ident, maxSchemaChars)).append('\n');
         }
         sb.append("};");
         return sb.toString();
     }
 
     static String renderSignature(CodeSandbox.ToolSpec tool, int maxSchemaChars) {
+        return renderSignature(tool, toJsIdentifier(tool.name()), maxSchemaChars);
+    }
+
+    private static String renderSignature(CodeSandbox.ToolSpec tool, String ident, int maxSchemaChars) {
         int cap = maxSchemaChars <= 0 ? DEFAULT_MAX_SCHEMA_CHARS : maxSchemaChars;
         String inputType = renderSchema(tool.parameters(), cap);
-        String name = toJsIdentifier(tool.name());
         boolean optionalArgs = isEmptyOrAllOptionalObject(tool.parameters());
-        return name + "(args" + (optionalArgs ? "?: " : ": ") + inputType + "): Promise<string>;";
+        return ident + "(args" + (optionalArgs ? "?: " : ": ") + inputType + "): Promise<string>;";
     }
 
     static String renderSchema(Schema schema, int maxChars) {

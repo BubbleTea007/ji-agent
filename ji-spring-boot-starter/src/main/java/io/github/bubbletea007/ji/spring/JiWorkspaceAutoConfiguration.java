@@ -11,18 +11,20 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 
+import io.github.bubbletea007.ji.session.SessionStore;
 import io.github.bubbletea007.ji.workspace.CommandRunner;
+import io.github.bubbletea007.ji.workspace.JsonlSessionStore;
 import io.github.bubbletea007.ji.workspace.SandboxPolicy;
 import io.github.bubbletea007.ji.workspace.Workspace;
 
-/** Auto-configures the optional {@code ji-workspace} {@link Workspace} plugin bean. */
+/** Auto-configures the optional {@code ji-workspace} {@link Workspace} and {@link JsonlSessionStore} beans. */
 @AutoConfiguration(before = JiAutoConfiguration.class)
 @ConditionalOnClass(name = "io.github.bubbletea007.ji.workspace.Workspace")
 @EnableConfigurationProperties(JiProperties.class)
 public class JiWorkspaceAutoConfiguration {
 
     @Bean
-    @Conditional(JiAutoConfiguration.OnWorkspacePathCondition.class)
+    @Conditional(JiConditions.OnWorkspacePath.class)
     @ConditionalOnMissingBean
     Workspace jiWorkspace(
             JiProperties properties,
@@ -54,5 +56,28 @@ public class JiWorkspaceAutoConfiguration {
         CommandRunner runner = commandRunner.getIfAvailable();
         if (runner != null) workspace = workspace.withCommandRunner(runner);
         return workspace;
+    }
+
+    @Bean
+    @Conditional(JiConditions.OnWorkspaceOrSessionDir.class)
+    @ConditionalOnMissingBean(SessionStore.class)
+    SessionStore jiJsonlSessionStore(JiProperties properties) {
+        String configuredDir = properties.session().dir();
+        Path targetDir;
+        try {
+            if (configuredDir != null && !configuredDir.isBlank()) {
+                targetDir = Path.of(configuredDir.trim()).toAbsolutePath().normalize();
+            } else {
+                targetDir = Path.of(properties.workspace().path().trim())
+                        .toAbsolutePath()
+                        .normalize()
+                        .resolve(".ji/sessions");
+            }
+        } catch (InvalidPathException e) {
+            throw new JiConfigurationException(
+                    "Invalid session store directory path: " + e.getMessage(),
+                    "Set ji.session.dir (or ji.workspace.path) to a valid filesystem path.");
+        }
+        return new JsonlSessionStore(targetDir, properties.session().fsync());
     }
 }

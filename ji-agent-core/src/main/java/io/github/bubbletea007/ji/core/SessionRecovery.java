@@ -136,7 +136,7 @@ final class SessionRecovery {
                 return claimInterrupted(session, history, view);
             }
             if (RunRecovery.resumeMode(view) == RunRecovery.ResumeMode.DIRECT) {
-                return directContinueStream(session);
+                return continueStream(session);
             }
             throw new JiException(
                     JiException.Code.INVALID_CONFIG, "This session's History does not support durable recovery");
@@ -145,7 +145,7 @@ final class SessionRecovery {
         if (RunRecovery.resumeMode(view) != RunRecovery.ResumeMode.DRAIN_QUEUED || !session.hasQueuedMessages()) {
             throw new JiException(JiException.Code.SESSION, "Session is idle with no queued messages to resume");
         }
-        return queuedContinueStream(session);
+        return continueStream(session);
     }
 
     private static AgentStream claimInterrupted(
@@ -178,18 +178,7 @@ final class SessionRecovery {
         return continuationStream(session, active, claim);
     }
 
-    private static AgentStream directContinueStream(AgentSession session) {
-        AtomicBoolean consumed = new AtomicBoolean();
-        return new AgentStream(
-                () -> !session.activeToolNames().isEmpty(), session.agent().executor(), config -> {
-                    if (!consumed.compareAndSet(false, true)) {
-                        throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
-                    }
-                    return session.runWithConfig(config, null, false);
-                });
-    }
-
-    private static AgentStream queuedContinueStream(AgentSession session) {
+    private static AgentStream continueStream(AgentSession session) {
         AtomicBoolean consumed = new AtomicBoolean();
         return new AgentStream(
                 () -> !session.activeToolNames().isEmpty(), session.agent().executor(), config -> {
@@ -302,13 +291,49 @@ final class SessionRecovery {
                 throw new JiException(JiException.Code.SESSION, "AgentStream already consumed");
             }
             return session.withExclusiveAccess(() -> {
-                claim.apply(session.history());
-                return terminalResponse(session.history(), completed);
+                Agent activeAgent = session.agent();
+                java.util.function.Consumer<Throwable> errHandler = activeAgent::reportError;
+                AgentEvent.Listener emit = AgentEvent.Listener.safe(session::emit, errHandler);
+                for (java.util.function.Consumer<AgentEvent> listener : config.eventListeners()) {
+                    emit = emit.andThen(AgentEvent.Listener.safe(listener, errHandler));
+                }
+                List<AgentInterceptor> interceptors =
+                        AgentInterceptor.flatten(config.extraInterceptors(), activeAgent.interceptors());
+                RunContext ctx = new RunContext();
+                ctx.putAllUnchecked(config.initialContext());
+                io.github.bubbletea007.ji.ai.CancellationToken cancel = config.cancellation() != null
+                        ? config.cancellation()
+                        : io.github.bubbletea007.ji.ai.CancellationToken.none();
+                AgentInterceptor.RunCall runCall = new AgentInterceptor.RunCall(
+                        new CallMeta(session.id(), completed.turn(), cancel, ctx, errHandler),
+                        activeAgent,
+                        List.of(),
+                        session.systemPrompt(),
+                        List.of());
+                emit.accept(new AgentEvent.AgentStart(session.id()));
+                try {
+                    AgentEvent.Listener finalEmit = emit;
+                    AgentResponse response = io.github.bubbletea007.ji.ai.Chain.execute(
+                            interceptors, AgentInterceptor::interceptRun, runCall, c -> {
+                                claim.apply(session.history());
+                                for (Message.ToolResult tr : claim.results()) {
+                                    finalEmit.accept(new AgentEvent.MessageStart(tr));
+                                    finalEmit.accept(new AgentEvent.MessageEnd(tr));
+                                }
+                                return terminalResponse(session.history(), completed, claim.results());
+                            });
+                    emit.accept(new AgentEvent.AgentEnd(response));
+                    return response;
+                } catch (RuntimeException | Error error) {
+                    emit.accept(new AgentEvent.AgentFailed(error));
+                    throw error;
+                }
             });
         });
     }
 
-    private static AgentResponse terminalResponse(AgentSession.History history, SessionCheckpoint completed) {
+    private static AgentResponse terminalResponse(
+            AgentSession.History history, SessionCheckpoint completed, List<Message.ToolResult> newMessages) {
         List<Message> messages = history.snapshot();
         Message.Assistant last = null;
         for (int i = messages.size() - 1; i >= 0; i--) {
@@ -317,9 +342,10 @@ final class SessionRecovery {
                 break;
             }
         }
+        List<Message> persisted = new ArrayList<>(newMessages);
         return new AgentResponse(
                 last,
-                List.of(),
+                persisted,
                 messages,
                 completed.totalRunUsage(),
                 completed.turn(),

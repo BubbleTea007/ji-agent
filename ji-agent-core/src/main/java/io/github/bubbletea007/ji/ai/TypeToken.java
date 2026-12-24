@@ -127,11 +127,10 @@ public abstract class TypeToken<T> {
     private static String stripFences(String text) {
         if (text == null) return "";
         String t = text.trim();
-        int open = t.indexOf("```");
-        if (open >= 0) {
+        if (t.startsWith("```")) {
             int close = t.lastIndexOf("```");
-            if (close > open) {
-                String inner = t.substring(open + 3, close);
+            if (close > 3) {
+                String inner = t.substring(3, close);
                 int nl = inner.indexOf('\n');
                 if (nl >= 0) {
                     inner = inner.substring(nl + 1);

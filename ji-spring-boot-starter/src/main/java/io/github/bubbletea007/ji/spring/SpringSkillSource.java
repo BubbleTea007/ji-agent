@@ -3,6 +3,7 @@ package io.github.bubbletea007.ji.spring;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -92,7 +93,14 @@ final class SpringSkillSource implements Skill.Source {
     private static String toSkillPattern(String location) {
         String resolved = location;
         if (!hasScheme(resolved)) {
-            resolved = Path.of(resolved).toAbsolutePath().normalize().toUri().toString();
+            try {
+                resolved =
+                        Path.of(resolved).toAbsolutePath().normalize().toUri().toString();
+            } catch (InvalidPathException e) {
+                throw new JiConfigurationException(
+                        "Invalid ji.skills.locations entry '" + location + "': " + e.getMessage(),
+                        "Set ji.skills.locations entries to valid Spring resource URIs or filesystem paths.");
+            }
         }
         if (resolved.endsWith(SKILL_FILE)) return resolved;
         if (resolved.endsWith("/**")) return resolved + "/" + SKILL_FILE;

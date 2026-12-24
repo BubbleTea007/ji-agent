@@ -202,7 +202,14 @@ public final class Skills implements AgentPlugin {
         if (query == null || query.isBlank() || modelVisible.isEmpty()) return List.of();
         List<Skill> hits = retriever.search(query, modelVisible, capped);
         if (hits == null || hits.isEmpty()) return List.of();
-        return hits.size() <= capped ? List.copyOf(hits) : List.copyOf(hits.subList(0, capped));
+        List<Skill> filtered = new ArrayList<>(Math.min(capped, hits.size()));
+        for (Skill hit : hits) {
+            if (hit != null && !hit.metadata().disableModelInvocation() && byName.containsKey(hit.name())) {
+                filtered.add(hit);
+                if (filtered.size() >= capped) break;
+            }
+        }
+        return List.copyOf(filtered);
     }
 
     public String renderCatalog() {
@@ -286,7 +293,7 @@ public final class Skills implements AgentPlugin {
                     builder.tool(searchSkillsTool());
                 }
             }
-            if (anySupportsResources && (!modelVisible.isEmpty() || slashCommands)) {
+            if (anySupportsResources) {
                 builder.tool(readSkillResourceTool());
             }
         }
@@ -332,7 +339,14 @@ public final class Skills implements AgentPlugin {
             }
             if (lastUserIdx < 0) return call;
             Message.User user = (Message.User) inputs.get(lastUserIdx);
-            Optional<ExpandedCommand> expanded = expandCommandInternal(user.text(), call.cancellation());
+            StringBuilder joined = new StringBuilder();
+            for (Content block : user.content()) {
+                if (block instanceof Content.Text t && !t.text().isEmpty()) {
+                    if (!joined.isEmpty()) joined.append(' ');
+                    joined.append(t.text());
+                }
+            }
+            Optional<ExpandedCommand> expanded = expandCommandInternal(joined.toString(), call.cancellation());
             if (expanded.isEmpty()) return call;
 
             ExpandedCommand cmd = expanded.get();
@@ -401,7 +415,7 @@ public final class Skills implements AgentPlugin {
                             }
                             String normalized;
                             try {
-                                normalized = Skill.normalizeResourcePath(rawPath);
+                                normalized = SkillFrontmatter.normalizeResourcePath(rawPath);
                             } catch (IllegalArgumentException e) {
                                 return ToolResult.error(e.getMessage());
                             }

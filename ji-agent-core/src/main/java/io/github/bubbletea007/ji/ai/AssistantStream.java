@@ -1,9 +1,11 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /** Package-private accumulator for streamed text, thinking, tool calls, usage, stop status, and errors. */
@@ -11,6 +13,7 @@ final class AssistantStream {
     private final Consumer<AssistantEvent> emit;
     private final List<Content> blocks = new ArrayList<>();
     private final Map<Integer, ToolSlot> tools = new LinkedHashMap<>();
+    private final Set<Integer> closedTools = new HashSet<>();
     private StringBuilder activeText;
     private StringBuilder activeThinking;
     private StringBuilder thinkingSig;
@@ -105,7 +108,13 @@ final class AssistantStream {
     }
 
     void openTool(int index, String id, String name) {
-        ToolSlot slot = tools.computeIfAbsent(index, k -> new ToolSlot(id, name));
+        if (closedTools.contains(index)) return;
+        String fallbackId = "call_" + index;
+        ToolSlot slot =
+                tools.computeIfAbsent(index, k -> new ToolSlot(id == null || id.isEmpty() ? fallbackId : id, name));
+        if (id != null && !id.isEmpty() && (slot.id.isEmpty() || slot.id.equals(fallbackId))) {
+            slot.id = id;
+        }
         if (slot.name.isEmpty() && name != null && !name.isEmpty()) slot.name = name;
     }
 
@@ -144,6 +153,7 @@ final class AssistantStream {
     private void closeTool(int index, String overrideArguments, boolean allowTruncatedArgs) {
         ToolSlot slot = tools.remove(index);
         if (slot == null) return;
+        closedTools.add(index);
         flushPending();
         String rawArgs = overrideArguments != null ? overrideArguments : slot.args.toString();
         Map<String, Object> parsed;
@@ -242,7 +252,7 @@ final class AssistantStream {
     }
 
     private static final class ToolSlot {
-        final String id;
+        String id;
         String name;
         final StringBuilder args = new StringBuilder();
 
