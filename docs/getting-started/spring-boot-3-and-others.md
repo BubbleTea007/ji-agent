@@ -24,7 +24,7 @@ Do **not** add `ji-spring-boot-starter` in a Spring Boot 3.x project. Add `ji-ag
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.5.0</version>
+  <version>0.5.1</version>
 </dependency>
 ```
 

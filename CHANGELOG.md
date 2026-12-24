@@ -4,6 +4,11 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-24
+
+### Fixed
+- **`JsonlSessionStore` on Windows / non-POSIX filesystems (`ji-workspace`)**: `createPrivateFile(...)` now falls back to `Files.createFile(file)` when `PosixFilePermissions` throws `UnsupportedOperationException` (matching `ensureDirectory()`), and `updateHeader(...)` opens temporary rewrite files with `StandardOpenOption.CREATE`. Fixes `NoSuchFileException` during `updateHeader` / `SessionManager.rename` on Windows NTFS.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

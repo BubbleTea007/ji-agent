@@ -37,7 +37,7 @@ Durable sessions · Human-in-the-loop approvals · Agent Skills (`SKILL.md`) · 
 
 ```text
 $ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
-io.github.bubbletea007:ji-agent-core:jar:0.5.0
+io.github.bubbletea007:ji-agent-core:jar:0.5.1
 \- tools.jackson.core:jackson-databind:jar:3.3.1:compile
    +- com.fasterxml.jackson.core:jackson-annotations:jar:2.23:compile
    \- tools.jackson.core:jackson-core:jar:3.3.1:compile
@@ -56,7 +56,7 @@ io.github.bubbletea007:ji-agent-core:jar:0.5.0
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.5.0</version>
+  <version>0.5.1</version>
 </dependency>
 ```
 
@@ -172,7 +172,7 @@ Import `ji-bom` to manage versions across all modules, and pull in only what you
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.5.0</version>
+      <version>0.5.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

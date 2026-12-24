@@ -153,8 +153,11 @@ public final class JsonlSessionStore implements SessionStore {
                     }
                 }
                 createPrivateFile(tmp);
-                try (FileChannel out =
-                        openChannelNoFollow(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                try (FileChannel out = openChannelNoFollow(
+                        tmp,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
                     writeAll(out, headerBytes);
                     copyRange(ch, restOffset, out);
                     if (fsync) out.force(true);
@@ -398,7 +401,12 @@ public final class JsonlSessionStore implements SessionStore {
     private void createPrivateFile(Path file) throws IOException {
         try {
             Files.createFile(file, PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMS));
-        } catch (FileAlreadyExistsException | UnsupportedOperationException ignored) {
+        } catch (FileAlreadyExistsException ignored) {
+        } catch (UnsupportedOperationException e) {
+            try {
+                Files.createFile(file);
+            } catch (FileAlreadyExistsException ignored) {
+            }
         }
     }
 
