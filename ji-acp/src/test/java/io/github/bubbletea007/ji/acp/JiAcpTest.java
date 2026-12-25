@@ -596,8 +596,14 @@ class JiAcpTest {
                     .extracting(AcpClient.ClientInfo::name)
                     .isEqualTo("intellij");
             assertThat(ctx.mcpServers()).hasSize(2);
-            assertThat(ctx.mcpServers().get(0).command()).isEqualTo("mcp-git");
-            assertThat(ctx.mcpServers().get(1).headers()).containsEntry("Authorization", "Bearer x");
+            assertThat(ctx.mcpServers().get(0))
+                    .isInstanceOfSatisfying(
+                            AcpClient.McpServerSpec.Stdio.class,
+                            s -> assertThat(s.command()).isEqualTo("mcp-git"));
+            assertThat(ctx.mcpServers().get(1))
+                    .isInstanceOfSatisfying(
+                            AcpClient.McpServerSpec.Http.class,
+                            s -> assertThat(s.headers()).containsEntry("Authorization", "Bearer x"));
 
             Map<String, Object> promptRes = h.call(
                     "session/prompt",

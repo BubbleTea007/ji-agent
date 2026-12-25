@@ -441,6 +441,44 @@ class ArchitectureTest {
                 .check(classes);
     }
 
+    @Test
+    void noPublicMethodsAcceptOptionalParameters() {
+        ArchCondition<JavaClass> noOptionalParams =
+                new ArchCondition<>("not accept java.util.Optional parameters on public methods") {
+                    @Override
+                    public void check(JavaClass clazz, ConditionEvents events) {
+                        for (JavaMethod m : clazz.getMethods()) {
+                            if (!m.getModifiers().contains(JavaModifier.PUBLIC)
+                                    || m.getModifiers().contains(JavaModifier.SYNTHETIC)
+                                    || m.getModifiers().contains(JavaModifier.BRIDGE)) continue;
+                            for (JavaType p : m.getParameterTypes()) {
+                                if (java.util.Optional.class
+                                        .getName()
+                                        .equals(p.toErasure().getName())) {
+                                    events.add(SimpleConditionEvent.violated(
+                                            clazz,
+                                            "public method "
+                                                    + clazz.getFullName()
+                                                    + "#"
+                                                    + m.getName()
+                                                    + " accepts java.util.Optional parameter"));
+                                }
+                            }
+                        }
+                    }
+                };
+
+        classes()
+                .that()
+                .resideInAPackage(ALL_JI)
+                .and()
+                .resideOutsideOfPackage(BASE + "examples..")
+                .and()
+                .arePublic()
+                .should(noOptionalParams)
+                .check(classes);
+    }
+
     private static boolean isVisible(Set<JavaModifier> modifiers, boolean includeProtected) {
         return modifiers.contains(JavaModifier.PUBLIC)
                 || (includeProtected && modifiers.contains(JavaModifier.PROTECTED));

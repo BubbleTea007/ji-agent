@@ -13,6 +13,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **AAIF `agentskills.io` validation hardening (`ji-skills`)**: `SkillFrontmatter` now accepts lowercase Unicode alphanumeric skill names with NFKC-normalized directory matching, emits warnings for omitted `name` frontmatter (directory fallback) and unknown top-level frontmatter fields (enforced under `strictValidation(true)`).
 - **MCP `ResourceLink` & `outputSchema` compliance (`ji-mcp`)**: `SdkMcpConnection` now maps `ResourceLink` blocks across both `SESSION` and `STATELESS` (`2026-07-28`) protocols and populates optional `McpConnection.ToolDef.outputSchema`; `McpPlugin` validates non-error `structuredContent` against `outputSchema` when declared.
 
+### Changed
+- **Public API style consistency (`ji.ai`, `ji.core`, `ji-workspace`, `ji-mcp`, `ji-acp`, `ji-eval`)**:
+  - Converted high-evolution types `AgentResponse` (also dropping the legacy 0.3.x 7-arg constructor), `RunPolicy`, `RetryPolicy`, and `SandboxPolicy` from `record` to `public final class` with non-public constructors, identical accessors, `with*` methods, and value-based `equals`/`hashCode`/`toString`.
+  - Replaced all `Optional` method parameters in `StandardTools` (`read`, `ls`, `find`, `grep`, `bash`) with nullable `Integer`/`String`, guarded by ArchUnit rule #15 (`noPublicMethodsAcceptOptionalParameters`).
+  - Converted `AcpClient.McpServerSpec` from a flat 7-field `record` into `sealed interface McpServerSpec permits Stdio, Http` with `SecretRedactor`-masked `toString()`.
+  - Unified naming conventions: `RecordingTools.withOnlyTools(...)` / `withExcludedTools(...)` (replacing `onlyTools`/`excludeTools`), instance wither `McpConnection.ServerConfig.Http.withBearerToken(Supplier<String>)` (replacing the static 3-arg factory), and `AgentSession.steeringMode()` / `setSteeringMode(QueueMode)` & `followUpMode()` / `setFollowUpMode(QueueMode)` (replacing fluent bare-name setters).
+
 ### Removed
 - **`CLAUDE.md` discovery (`ji-workspace`)**: `WorkspaceResources` now loads only the standard AAIF `AGENTS.md` context file.
 - **Built-in Micrometer `Observation` auto-configuration (`ji-spring-boot-starter`)**: Removed `ObservationConfiguration` (`jiObservationInterceptor`) and `ji.agent.observation.*` (`JiProperties.ObservationProps`). Register a custom `@Bean AgentInterceptor` to emit Micrometer, OpenTelemetry, or custom metrics matching your own naming and cardinality rules.

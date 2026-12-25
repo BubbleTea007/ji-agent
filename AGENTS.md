@@ -90,8 +90,8 @@
 
 ### 4.1 `record` vs `final class` 边界
 
-- **使用 `final class`（包私有构造器 + 共享 `CallMeta`）**：含回调/可变协作对象的上下文帧（`AgentInterceptor.*Call`、`AgentInterceptor.TurnOutcome`）、高演进配置/选项（`ChatOptions`）、带资源/状态管理的运行时对象（`Agent`、`AgentSession`、`SessionManager`）。
-- **保持 `record`**：领域和类型（`Message.*`、`Content.*`、`AssistantEvent.*`、`AgentEvent.*`、`SessionEvent.*`、`SessionEntry.*`）以及轻量值对象（`ModelInfo`、`Usage`、`AgentResponse`、`ToolResult`、`Prompt`、`ToolDefinition`、`Timeouts`、`RetryPolicy`、`McpConnection.ServerConfig.*` 等）。
+- **使用 `final class`（包私有/私有构造器 + 共享 `CallMeta`）**：含回调/可变协作对象的上下文帧（`AgentInterceptor.*Call`、`AgentInterceptor.TurnOutcome`）、高演进配置/策略/响应对象（`ChatOptions`、`AgentResponse`、`RunPolicy`、`RetryPolicy`、`SandboxPolicy`）、带资源/状态管理的运行时对象（`Agent`、`AgentSession`、`SessionManager`）。
+- **保持 `record`**：领域和类型（`Message.*`、`Content.*`、`AssistantEvent.*`、`AgentEvent.*`、`SessionEvent.*`、`SessionEntry.*`、`AcpClient.McpServerSpec.*`）以及稳定轻量值对象（`ModelInfo`、`Usage`、`ToolResult`、`Prompt`、`ToolDefinition`、`Timeouts`、`McpConnection.ServerConfig.*` 等）。
 - **默认不可继承**：核心与扩展模块的公开具象类一律 `public final class`（仅 Spring `@AutoConfiguration` 类及显式设计为继承的 `abstract` 类如 `TypeToken` 例外）。
 
 ### 4.2 取消（`CancellationToken`）与并发
@@ -128,6 +128,12 @@
 
 - `SessionCodec` 保持手写零反射编解码（`JsonCodec.readMap`），天然忽略未知字段并将未知 `type` 落入 `SessionEntry.Unknown`。
 - 保持 `SessionHeader.CURRENT_VERSION = 1` 的向前兼容；未知/历史条目类型以 `SessionEntry.Unknown` 安全跳过。
+
+### 4.7 命名与参数风格一致性（ArchUnit 强制守护）
+
+- **禁止 `Optional` 方法参数**：公开方法不得接受 `java.util.Optional` 参数（仅允许作为返回值）；可选输入使用可空类型或重载表达（由 ArchUnit `noPublicMethodsAcceptOptionalParameters` 强制检查）。
+- **统一前缀约定**：不可变对象返回新实例的变换方法统一使用 `with*`（如 `withOnlyTools`、`withExcludedTools`、`withBearerToken`），禁止省略 `with` 或将其伪装为静态工厂；可变运行时对象的属性读写统一成对使用 `foo()` / `void setFoo(T)`（如 `steeringMode()` / `setSteeringMode(QueueMode)`），禁止混用返回 `this` 的裸名 setter。
+- **多态配置使用 `sealed interface` + `record`**：互斥变体（如 `AcpClient.McpServerSpec` 的 `Stdio` / `Http`）禁止压平为带大量可空字段的宽 `record`，须拆分为 `sealed interface` 变体并在 `toString()` 中使用 `SecretRedactor` 脱敏。
 
 ---
 

@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
+import io.github.bubbletea007.ji.ai.SecretRedactor;
 import io.github.bubbletea007.ji.core.Approval;
 
 /**
@@ -27,20 +28,35 @@ public final class AcpClient {
     }
 
     /** MCP server descriptor passed by the ACP client in {@code session/new} and {@code session/load}. */
-    public record McpServerSpec(
-            String type,
-            String name,
-            String command,
-            List<String> args,
-            Map<String, String> env,
-            String url,
-            Map<String, String> headers) {
-        public McpServerSpec {
-            type = type == null ? "stdio" : type;
-            Objects.requireNonNull(name, "name");
-            args = args == null ? List.of() : List.copyOf(args);
-            env = env == null ? Map.of() : Map.copyOf(env);
-            headers = headers == null ? Map.of() : Map.copyOf(headers);
+    public sealed interface McpServerSpec permits McpServerSpec.Stdio, McpServerSpec.Http {
+        String name();
+
+        record Stdio(String name, String command, List<String> args, Map<String, String> env) implements McpServerSpec {
+            public Stdio {
+                Objects.requireNonNull(name, "name");
+                args = args == null ? List.of() : List.copyOf(args);
+                env = env == null ? Map.of() : Map.copyOf(env);
+            }
+
+            @Override
+            public String toString() {
+                return "Stdio[name=" + name + ", command=" + command + ", args=" + args + ", env="
+                        + SecretRedactor.redactStringMap(env) + "]";
+            }
+        }
+
+        record Http(String type, String name, String url, Map<String, String> headers) implements McpServerSpec {
+            public Http {
+                type = type == null || type.isBlank() ? "http" : type;
+                Objects.requireNonNull(name, "name");
+                headers = headers == null ? Map.of() : Map.copyOf(headers);
+            }
+
+            @Override
+            public String toString() {
+                return "Http[type=" + type + ", name=" + name + ", url=" + SecretRedactor.redactUrl(url) + ", headers="
+                        + SecretRedactor.redactStringMap(headers) + "]";
+            }
         }
     }
 

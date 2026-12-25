@@ -1,6 +1,5 @@
 package io.github.bubbletea007.ji.core;
 
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -232,16 +231,6 @@ class UsageBreakdownTest {
                         new Usage(5, 6, 0, 0, 0, 11))
                 .containsEntry(new UsageKey("tool:delegate/tool:spawn_agent/worker/tool:meter", "", ""), meterUsage);
         assertThat(response.usage().totalTokens()).isEqualTo(5 + 18 + 11 + 5);
-    }
-
-    @Test
-    void sevenArgumentConstructorRemainsSourceCompatible() {
-        AgentResponse response = new AgentResponse(
-                null, List.of(), List.of(), Usage.ZERO, 0, Duration.ZERO, AgentResponse.Metrics.EMPTY);
-
-        assertThat(response.logicalRunId()).isNull();
-        assertThat(response.usageBreakdown()).isEmpty();
-        assertThat(response.isSuspended()).isFalse();
     }
 
     private static Message.Assistant handoffCall(long input, long output) {

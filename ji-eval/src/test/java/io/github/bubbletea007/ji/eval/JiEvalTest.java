@@ -250,7 +250,7 @@ class JiEvalTest {
                 });
 
         // 1) AUTO mode records live external tool executions (excluding local_format).
-        RecordingTools recorder = RecordingTools.auto(cassette).excludeTools("local_format");
+        RecordingTools recorder = RecordingTools.auto(cassette).withExcludedTools("local_format");
         assertThat(recorder.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
         Agent v1 = Agent.builder(MockChatModel.create()
                         .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))
@@ -265,7 +265,7 @@ class JiEvalTest {
         assertThat(localHelperCalls.get()).isEqualTo(1);
 
         // 2) REPLAY mode replays frozen external tool snapshot against a BRAND NEW Prompt V2 & model.
-        RecordingTools replayer = RecordingTools.auto(cassette).excludeTools("local_format");
+        RecordingTools replayer = RecordingTools.auto(cassette).withExcludedTools("local_format");
         assertThat(replayer.effectiveMode()).isEqualTo(Vcr.Mode.REPLAY);
         Agent v2 = Agent.builder(MockChatModel.create()
                         .enqueueToolCall("t1", "fetch_order", Map.of("id", "99"))

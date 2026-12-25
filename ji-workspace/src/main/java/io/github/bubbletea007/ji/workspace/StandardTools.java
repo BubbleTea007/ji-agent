@@ -19,7 +19,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -167,14 +166,14 @@ public final class StandardTools {
                                 "ls",
                                 "List entries in a directory.",
                                 LS_SCHEMA,
-                                (args, ctx) -> reader.ls(optStrArg(args, "path"), ctx.cancellation()))
+                                (args, ctx) -> reader.ls(strArg(args, "path"), ctx.cancellation()))
                         .withMetadata(READ_ONLY_META),
                 AgentTool.ofMap(
                                 "find",
                                 "Find files under a directory matching an optional glob pattern.",
                                 FIND_SCHEMA,
-                                (args, ctx) -> reader.find(
-                                        optStrArg(args, "path"), optStrArg(args, "glob"), ctx.cancellation()))
+                                (args, ctx) ->
+                                        reader.find(strArg(args, "path"), strArg(args, "glob"), ctx.cancellation()))
                         .withMetadata(READ_ONLY_META),
                 AgentTool.ofMap(
                                 "grep",
@@ -182,8 +181,8 @@ public final class StandardTools {
                                 GREP_SCHEMA,
                                 (args, ctx) -> reader.grep(
                                         strArg(args, "pattern"),
-                                        optStrArg(args, "path"),
-                                        optStrArg(args, "glob"),
+                                        strArg(args, "path"),
+                                        strArg(args, "glob"),
                                         intArg(args, "contextLines"),
                                         ctx.cancellation()))
                         .withMetadata(READ_ONLY_META));
@@ -193,12 +192,8 @@ public final class StandardTools {
         return args != null && args.get(key) instanceof String s ? s : null;
     }
 
-    private static Optional<String> optStrArg(Map<String, Object> args, String key) {
-        return Optional.ofNullable(strArg(args, key));
-    }
-
-    private static Optional<Integer> intArg(Map<String, Object> args, String key) {
-        return args != null && args.get(key) instanceof Number n ? Optional.of(n.intValue()) : Optional.empty();
+    private static Integer intArg(Map<String, Object> args, String key) {
+        return args != null && args.get(key) instanceof Number n ? n.intValue() : null;
     }
 
     public static AgentPlugin pluginAll(Path workspace) {
@@ -230,12 +225,11 @@ public final class StandardTools {
             Objects.requireNonNull(workspace, "workspace");
         }
 
-        public ToolResult read(String path, Optional<Integer> offset, Optional<Integer> limit) {
+        public ToolResult read(String path, Integer offset, Integer limit) {
             return read(path, offset, limit, CancellationToken.none());
         }
 
-        public ToolResult read(
-                String path, Optional<Integer> offset, Optional<Integer> limit, CancellationToken cancel) {
+        public ToolResult read(String path, Integer offset, Integer limit, CancellationToken cancel) {
             CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
             effectiveCancel.throwIfCancelled();
             Path file = WorkspaceFs.resolve(workspace, path, confine);
@@ -260,8 +254,8 @@ public final class StandardTools {
                         }
                     }
                 }
-                int start = offset.map(v -> Math.max(0, v - 1)).orElse(0);
-                int maxLines = limit.map(v -> Math.max(1, v)).orElse(2000);
+                int start = offset == null ? 0 : Math.max(0, offset - 1);
+                int maxLines = limit == null ? 2000 : Math.max(1, limit);
                 StringBuilder sb = new StringBuilder();
                 int lineNo = 0;
                 int taken = 0;
@@ -331,14 +325,14 @@ public final class StandardTools {
             return null;
         }
 
-        public ToolResult ls(Optional<String> path) {
+        public ToolResult ls(String path) {
             return ls(path, CancellationToken.none());
         }
 
-        public ToolResult ls(Optional<String> path, CancellationToken cancel) {
+        public ToolResult ls(String path, CancellationToken cancel) {
             if (cancel != null) cancel.throwIfCancelled();
-            Path dir = WorkspaceFs.resolve(workspace, path.orElse(null), confine);
-            if (!Files.isDirectory(dir)) return ToolResult.error("Not a directory: " + path.orElse("."));
+            Path dir = WorkspaceFs.resolve(workspace, path, confine);
+            if (!Files.isDirectory(dir)) return ToolResult.error("Not a directory: " + (path == null ? "." : path));
             try (Stream<Path> entries = Files.list(dir)) {
                 var names = entries.sorted()
                         .map(p -> p.getFileName()
@@ -354,19 +348,19 @@ public final class StandardTools {
             }
         }
 
-        public ToolResult find(Optional<String> path, Optional<String> glob) {
+        public ToolResult find(String path, String glob) {
             return find(path, glob, CancellationToken.none());
         }
 
-        public ToolResult find(Optional<String> path, Optional<String> glob, CancellationToken cancel) {
+        public ToolResult find(String path, String glob, CancellationToken cancel) {
             CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
             effectiveCancel.throwIfCancelled();
             Path base = WorkspaceFs.realOrNormalized(workspace);
-            Path root = WorkspaceFs.resolve(workspace, path.orElse(null), confine);
-            if (!Files.exists(root)) return ToolResult.error("Path not found: " + path.orElse("."));
+            Path root = WorkspaceFs.resolve(workspace, path, confine);
+            if (!Files.exists(root)) return ToolResult.error("Path not found: " + (path == null ? "." : path));
             PathMatcher matcher;
             try {
-                matcher = compileGlob(root, glob.orElse(null));
+                matcher = compileGlob(root, glob);
             } catch (IllegalArgumentException e) {
                 return ToolResult.error("Invalid glob pattern: " + e.getMessage());
             }
@@ -402,11 +396,7 @@ public final class StandardTools {
         }
 
         public ToolResult grep(
-                String pattern,
-                Optional<String> path,
-                Optional<String> glob,
-                Optional<Integer> contextLines,
-                CancellationToken cancel) {
+                String pattern, String path, String glob, Integer contextLines, CancellationToken cancel) {
             CancellationToken effectiveCancel = cancel == null ? CancellationToken.none() : cancel;
             effectiveCancel.throwIfCancelled();
             if (pattern == null || pattern.isEmpty()) return ToolResult.error("pattern is required");
@@ -417,15 +407,15 @@ public final class StandardTools {
                 return ToolResult.error("Invalid regex pattern: " + e.getMessage());
             }
             Path base = WorkspaceFs.realOrNormalized(workspace);
-            Path root = WorkspaceFs.resolve(workspace, path.orElse(null), confine);
-            if (!Files.exists(root)) return ToolResult.error("Path not found: " + path.orElse("."));
+            Path root = WorkspaceFs.resolve(workspace, path, confine);
+            if (!Files.exists(root)) return ToolResult.error("Path not found: " + (path == null ? "." : path));
             PathMatcher matcher;
             try {
-                matcher = compileGlob(root, glob.orElse(null));
+                matcher = compileGlob(root, glob);
             } catch (IllegalArgumentException e) {
                 return ToolResult.error("Invalid glob pattern: " + e.getMessage());
             }
-            int ctx = contextLines.map(v -> Math.max(0, Math.min(10, v))).orElse(0);
+            int ctx = contextLines == null ? 0 : Math.max(0, Math.min(10, contextLines));
             StringBuilder out = new StringBuilder();
             int[] hits = {0};
             boolean[] hitCap = {false};
@@ -781,14 +771,13 @@ public final class StandardTools {
          * Executes a shell command. An explicit {@code timeoutSeconds} is clamped to at least one
          * second and then to {@link SandboxPolicy#maxDuration()}; omission uses the policy maximum.
          */
-        public ToolResult bash(String command, Optional<Integer> timeoutSeconds, AgentTool.Context ctx) {
+        public ToolResult bash(String command, Integer timeoutSeconds, AgentTool.Context ctx) {
             if (command == null || command.isBlank()) return ToolResult.error("command is required");
             ctx.cancellation().throwIfCancelled();
             Duration policyMax = sandboxPolicy.maxDuration();
-            Duration effectiveDuration = timeoutSeconds
-                    .map(v -> Duration.ofSeconds(Math.max(1L, v)))
-                    .filter(requested -> requested.compareTo(policyMax) < 0)
-                    .orElse(policyMax);
+            Duration requested = timeoutSeconds == null ? null : Duration.ofSeconds(Math.max(1L, timeoutSeconds));
+            Duration effectiveDuration =
+                    requested != null && requested.compareTo(policyMax) < 0 ? requested : policyMax;
             SandboxPolicy effective = sandboxPolicy.withMaxDuration(effectiveDuration);
             Path workDir = workspace.toAbsolutePath().normalize();
             try {

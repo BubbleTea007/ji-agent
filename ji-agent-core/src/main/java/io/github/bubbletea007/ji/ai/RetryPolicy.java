@@ -1,6 +1,7 @@
 package io.github.bubbletea007.ji.ai;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -9,27 +10,35 @@ import java.util.concurrent.ThreadLocalRandom;
  * <p>Retries only occur on retryable {@link JiException} failures raised before the first
  * {@link AssistantEvent} is emitted.
  */
-public record RetryPolicy(
-        int maxRetries, Duration initialDelay, Duration maxDelay, double jitter, Duration maxRetryAfter) {
+public final class RetryPolicy {
     public static final Duration DEFAULT_INITIAL_DELAY = Duration.ofMillis(500);
     public static final Duration DEFAULT_MAX_DELAY = Duration.ofSeconds(8);
     public static final double DEFAULT_JITTER = 0.25;
     public static final Duration DEFAULT_MAX_RETRY_AFTER = Duration.ofSeconds(30);
 
-    public RetryPolicy {
+    private final int maxRetries;
+    private final Duration initialDelay;
+    private final Duration maxDelay;
+    private final double jitter;
+    private final Duration maxRetryAfter;
+
+    private RetryPolicy(
+            int maxRetries, Duration initialDelay, Duration maxDelay, double jitter, Duration maxRetryAfter) {
         if (maxRetries < 0) throw new IllegalArgumentException("maxRetries must be >= 0");
-        initialDelay = initialDelay == null ? DEFAULT_INITIAL_DELAY : initialDelay;
-        maxDelay = maxDelay == null ? DEFAULT_MAX_DELAY : maxDelay;
-        maxRetryAfter = maxRetryAfter == null ? DEFAULT_MAX_RETRY_AFTER : maxRetryAfter;
-        if (initialDelay.isNegative()) throw new IllegalArgumentException("initialDelay must be >= 0");
-        if (maxDelay.isNegative()) throw new IllegalArgumentException("maxDelay must be >= 0");
-        if (maxDelay.compareTo(initialDelay) < 0) {
+        this.maxRetries = maxRetries;
+        this.initialDelay = initialDelay == null ? DEFAULT_INITIAL_DELAY : initialDelay;
+        this.maxDelay = maxDelay == null ? DEFAULT_MAX_DELAY : maxDelay;
+        this.maxRetryAfter = maxRetryAfter == null ? DEFAULT_MAX_RETRY_AFTER : maxRetryAfter;
+        if (this.initialDelay.isNegative()) throw new IllegalArgumentException("initialDelay must be >= 0");
+        if (this.maxDelay.isNegative()) throw new IllegalArgumentException("maxDelay must be >= 0");
+        if (this.maxDelay.compareTo(this.initialDelay) < 0) {
             throw new IllegalArgumentException("maxDelay must be >= initialDelay");
         }
-        if (maxRetryAfter.isNegative()) throw new IllegalArgumentException("maxRetryAfter must be >= 0");
+        if (this.maxRetryAfter.isNegative()) throw new IllegalArgumentException("maxRetryAfter must be >= 0");
         if (!Double.isFinite(jitter) || jitter < 0.0 || jitter > 1.0) {
             throw new IllegalArgumentException("jitter must be in [0.0, 1.0]");
         }
+        this.jitter = jitter;
     }
 
     public static RetryPolicy of(int maxRetries) {
@@ -39,6 +48,26 @@ public record RetryPolicy(
 
     public static RetryPolicy none() {
         return of(0);
+    }
+
+    public int maxRetries() {
+        return maxRetries;
+    }
+
+    public Duration initialDelay() {
+        return initialDelay;
+    }
+
+    public Duration maxDelay() {
+        return maxDelay;
+    }
+
+    public double jitter() {
+        return jitter;
+    }
+
+    public Duration maxRetryAfter() {
+        return maxRetryAfter;
     }
 
     public RetryPolicy withInitialDelay(Duration value) {
@@ -80,5 +109,27 @@ public record RetryPolicy(
         long span = Math.max(1L, Math.round(baseMs * jitter));
         long delta = ThreadLocalRandom.current().nextLong(span);
         return Duration.ofMillis(Math.min(capMs, baseMs + delta));
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof RetryPolicy that)) return false;
+        return maxRetries == that.maxRetries
+                && Double.compare(jitter, that.jitter) == 0
+                && Objects.equals(initialDelay, that.initialDelay)
+                && Objects.equals(maxDelay, that.maxDelay)
+                && Objects.equals(maxRetryAfter, that.maxRetryAfter);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(maxRetries, initialDelay, maxDelay, jitter, maxRetryAfter);
+    }
+
+    @Override
+    public String toString() {
+        return "RetryPolicy[maxRetries=" + maxRetries + ", initialDelay=" + initialDelay + ", maxDelay=" + maxDelay
+                + ", jitter=" + jitter + ", maxRetryAfter=" + maxRetryAfter + "]";
     }
 }

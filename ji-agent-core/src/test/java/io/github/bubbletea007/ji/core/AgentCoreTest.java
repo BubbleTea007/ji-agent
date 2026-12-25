@@ -579,7 +579,7 @@ class AgentCoreTest {
         FauxChatModel steerModel =
                 new FauxChatModel().enqueueText("Init").enqueueText("S1").enqueueText("S2");
         try (AgentSession session = Agent.of(steerModel).newSession("steer-1")) {
-            session.steeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
+            session.setSteeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
             session.run("Hello");
             session.steer("Steer 1");
             session.steer("Steer 2");
@@ -1434,7 +1434,7 @@ class AgentCoreTest {
                 .enqueueText("after-s1-and-s2");
         try (AgentSession session =
                 Agent.builder(steerModel).tool(single).build().newSession("no-starve")) {
-            session.steeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
+            session.setSteeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
             session.run("start");
             session.steer("S1");
             session.steer("S2");

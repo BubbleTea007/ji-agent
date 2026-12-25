@@ -20,26 +20,34 @@ import io.github.bubbletea007.ji.ai.JiException;
  * {@link NetworkAccess#ALLOW} is the default. The working directory is carried per-invocation on
  * {@link CommandRunner.Command#workingDirectory()}.
  */
-public record SandboxPolicy(
-        Set<Path> writableRoots,
-        Set<Path> readOnlyRoots,
-        NetworkAccess network,
-        boolean inheritEnvironment,
-        Set<String> environmentAllowlist,
-        Duration maxDuration) {
+public final class SandboxPolicy {
 
     public enum NetworkAccess {
         DENY,
         ALLOW
     }
 
-    public SandboxPolicy {
-        writableRoots = normalize(writableRoots);
-        readOnlyRoots = normalize(readOnlyRoots);
-        network = network == null ? NetworkAccess.ALLOW : network;
-        environmentAllowlist = environmentAllowlist == null ? Set.of() : Set.copyOf(environmentAllowlist);
-        maxDuration = maxDuration == null ? Duration.ofSeconds(60) : maxDuration;
-        if (maxDuration.isZero() || maxDuration.isNegative()) {
+    private final Set<Path> writableRoots;
+    private final Set<Path> readOnlyRoots;
+    private final NetworkAccess network;
+    private final boolean inheritEnvironment;
+    private final Set<String> environmentAllowlist;
+    private final Duration maxDuration;
+
+    private SandboxPolicy(
+            Set<Path> writableRoots,
+            Set<Path> readOnlyRoots,
+            NetworkAccess network,
+            boolean inheritEnvironment,
+            Set<String> environmentAllowlist,
+            Duration maxDuration) {
+        this.writableRoots = normalize(writableRoots);
+        this.readOnlyRoots = normalize(readOnlyRoots);
+        this.network = network == null ? NetworkAccess.ALLOW : network;
+        this.inheritEnvironment = inheritEnvironment;
+        this.environmentAllowlist = environmentAllowlist == null ? Set.of() : Set.copyOf(environmentAllowlist);
+        this.maxDuration = maxDuration == null ? Duration.ofSeconds(60) : maxDuration;
+        if (this.maxDuration.isZero() || this.maxDuration.isNegative()) {
             throw new IllegalArgumentException("maxDuration must be positive");
         }
     }
@@ -47,6 +55,30 @@ public record SandboxPolicy(
     /** Unconfined host policy: no filesystem restriction, network allowed, best-effort env filtering. */
     public static SandboxPolicy host() {
         return new SandboxPolicy(Set.of(), Set.of(), NetworkAccess.ALLOW, false, Set.of(), Duration.ofSeconds(60));
+    }
+
+    public Set<Path> writableRoots() {
+        return writableRoots;
+    }
+
+    public Set<Path> readOnlyRoots() {
+        return readOnlyRoots;
+    }
+
+    public NetworkAccess network() {
+        return network;
+    }
+
+    public boolean inheritEnvironment() {
+        return inheritEnvironment;
+    }
+
+    public Set<String> environmentAllowlist() {
+        return environmentAllowlist;
+    }
+
+    public Duration maxDuration() {
+        return maxDuration;
     }
 
     public SandboxPolicy withNetwork(NetworkAccess access) {
@@ -109,6 +141,31 @@ public record SandboxPolicy(
                             + policy.readOnlyRoots()
                             + "; capabilities=" + capabilities);
         }
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof SandboxPolicy that)) return false;
+        return inheritEnvironment == that.inheritEnvironment
+                && Objects.equals(writableRoots, that.writableRoots)
+                && Objects.equals(readOnlyRoots, that.readOnlyRoots)
+                && network == that.network
+                && Objects.equals(environmentAllowlist, that.environmentAllowlist)
+                && Objects.equals(maxDuration, that.maxDuration);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(
+                writableRoots, readOnlyRoots, network, inheritEnvironment, environmentAllowlist, maxDuration);
+    }
+
+    @Override
+    public String toString() {
+        return "SandboxPolicy[writableRoots=" + writableRoots + ", readOnlyRoots=" + readOnlyRoots + ", network="
+                + network + ", inheritEnvironment=" + inheritEnvironment + ", environmentAllowlist="
+                + environmentAllowlist + ", maxDuration=" + maxDuration + "]";
     }
 
     private static Set<Path> normalize(Collection<Path> roots) {

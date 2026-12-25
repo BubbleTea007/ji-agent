@@ -85,23 +85,14 @@ final class AcpCodec {
             if (name == null) continue;
             String type = str(m.get("type"));
             if ("http".equals(type) || "sse".equals(type)) {
-                out.add(new AcpClient.McpServerSpec(
-                        type,
-                        name,
-                        null,
-                        List.of(),
-                        Map.of(),
-                        str(m.get("url")),
-                        decodeNameValuePairs(m.get("headers"))));
+                out.add(new AcpClient.McpServerSpec.Http(
+                        type, name, str(m.get("url")), decodeNameValuePairs(m.get("headers"))));
             } else {
-                out.add(new AcpClient.McpServerSpec(
-                        "stdio",
+                out.add(new AcpClient.McpServerSpec.Stdio(
                         name,
                         str(m.get("command")),
                         decodeStringList(m.get("args")),
-                        decodeNameValuePairs(m.get("env")),
-                        null,
-                        Map.of()));
+                        decodeNameValuePairs(m.get("env"))));
             }
         }
         return List.copyOf(out);

@@ -11,41 +11,79 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.Usage;
 
 /** Immutable summary of a completed agent run. */
-public record AgentResponse(
-        Message.Assistant finalMessage,
-        List<Message> newMessages,
-        List<Message> allMessages,
-        Usage usage,
-        int turns,
-        Duration duration,
-        Metrics metrics,
-        String logicalRunId,
-        Map<UsageKey, Usage> usageBreakdown,
-        boolean suspended) {
+public final class AgentResponse {
+    private final Message.Assistant finalMessage;
+    private final List<Message> newMessages;
+    private final List<Message> allMessages;
+    private final Usage usage;
+    private final int turns;
+    private final Duration duration;
+    private final Metrics metrics;
+    private final String logicalRunId;
+    private final Map<UsageKey, Usage> usageBreakdown;
+    private final boolean suspended;
 
-    public AgentResponse {
-        newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
-        allMessages = allMessages == null ? List.of() : List.copyOf(allMessages);
-        usage = usage == null ? Usage.ZERO : usage;
-        duration = duration == null ? Duration.ZERO : duration;
-        metrics = metrics == null ? Metrics.EMPTY : metrics;
-        logicalRunId = logicalRunId == null || logicalRunId.isBlank() ? null : logicalRunId;
-        usageBreakdown = usageBreakdown == null ? Map.of() : Map.copyOf(usageBreakdown);
-    }
-
-    /**
-     * Backward-compatible constructor for the 0.3.x seven-component shape. New fields default to
-     * no logical run id, an empty usage breakdown, and {@code suspended=false}.
-     */
-    public AgentResponse(
+    AgentResponse(
             Message.Assistant finalMessage,
             List<Message> newMessages,
             List<Message> allMessages,
             Usage usage,
             int turns,
             Duration duration,
-            Metrics metrics) {
-        this(finalMessage, newMessages, allMessages, usage, turns, duration, metrics, null, Map.of(), false);
+            Metrics metrics,
+            String logicalRunId,
+            Map<UsageKey, Usage> usageBreakdown,
+            boolean suspended) {
+        this.finalMessage = finalMessage;
+        this.newMessages = newMessages == null ? List.of() : List.copyOf(newMessages);
+        this.allMessages = allMessages == null ? List.of() : List.copyOf(allMessages);
+        this.usage = usage == null ? Usage.ZERO : usage;
+        this.turns = turns;
+        this.duration = duration == null ? Duration.ZERO : duration;
+        this.metrics = metrics == null ? Metrics.EMPTY : metrics;
+        this.logicalRunId = logicalRunId == null || logicalRunId.isBlank() ? null : logicalRunId;
+        this.usageBreakdown = usageBreakdown == null ? Map.of() : Map.copyOf(usageBreakdown);
+        this.suspended = suspended;
+    }
+
+    public Message.Assistant finalMessage() {
+        return finalMessage;
+    }
+
+    public List<Message> newMessages() {
+        return newMessages;
+    }
+
+    public List<Message> allMessages() {
+        return allMessages;
+    }
+
+    public Usage usage() {
+        return usage;
+    }
+
+    public int turns() {
+        return turns;
+    }
+
+    public Duration duration() {
+        return duration;
+    }
+
+    public Metrics metrics() {
+        return metrics;
+    }
+
+    public String logicalRunId() {
+        return logicalRunId;
+    }
+
+    public Map<UsageKey, Usage> usageBreakdown() {
+        return usageBreakdown;
+    }
+
+    public boolean suspended() {
+        return suspended;
     }
 
     /**
@@ -132,6 +170,37 @@ public record AgentResponse(
 
     public Optional<String> errorMessage() {
         return finalMessage == null ? Optional.empty() : Optional.ofNullable(finalMessage.errorMessage());
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof AgentResponse that)) return false;
+        return turns == that.turns
+                && suspended == that.suspended
+                && Objects.equals(finalMessage, that.finalMessage)
+                && Objects.equals(newMessages, that.newMessages)
+                && Objects.equals(allMessages, that.allMessages)
+                && Objects.equals(usage, that.usage)
+                && Objects.equals(duration, that.duration)
+                && Objects.equals(metrics, that.metrics)
+                && Objects.equals(logicalRunId, that.logicalRunId)
+                && Objects.equals(usageBreakdown, that.usageBreakdown);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(
+                finalMessage,
+                newMessages,
+                allMessages,
+                usage,
+                turns,
+                duration,
+                metrics,
+                logicalRunId,
+                usageBreakdown,
+                suspended);
     }
 
     /** Keeps the diagnostic view compact and avoids logging the full conversation history. */

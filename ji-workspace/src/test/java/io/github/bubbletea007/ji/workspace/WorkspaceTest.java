@@ -7,7 +7,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Queue;
 import java.util.function.Consumer;
 
@@ -50,21 +49,14 @@ class WorkspaceTest {
                 .contains("Edited hello.txt")
                 .contains("@@ -2,2 +2,2 @@")
                 .contains("+    hello ji-agent");
-        assertThat(reader.read("hello.txt", Optional.empty(), Optional.empty()).text())
-                .contains("2:     hello ji-agent");
-        assertThat(reader.grep(
-                                "ji-agent",
-                                Optional.empty(),
-                                Optional.of("**/*.txt"),
-                                Optional.of(1),
-                                CancellationToken.none())
+        assertThat(reader.read("hello.txt", null, null).text()).contains("2:     hello ji-agent");
+        assertThat(reader.grep("ji-agent", null, "**/*.txt", 1, CancellationToken.none())
                         .text())
                 .contains("hello.txt-1-line 0")
                 .contains("hello.txt:2:    hello ji-agent")
                 .contains("hello.txt-3-line 2");
-        assertThat(reader.find(Optional.empty(), Optional.of("**/*.txt")).text())
-                .contains("hello.txt");
-        assertThat(reader.ls(Optional.empty()).text()).contains("hello.txt");
+        assertThat(reader.find(null, "**/*.txt").text()).contains("hello.txt");
+        assertThat(reader.ls(null).text()).contains("hello.txt");
 
         // Edit trailing-newline trimmed match does not double newlines
         assertThat(writer.write("trim.txt", "  alpha\n  beta\n").isError()).isFalse();
@@ -75,7 +67,7 @@ class WorkspaceTest {
 
         // Valid in-workspace symlink is readable by grep without throwing
         Files.createSymbolicLink(workspace.resolve("alias.txt"), workspace.resolve("trim.txt"));
-        assertThat(reader.grep("gamma", Optional.empty(), Optional.empty(), Optional.empty(), CancellationToken.none())
+        assertThat(reader.grep("gamma", null, null, null, CancellationToken.none())
                         .text())
                 .contains("alias.txt:1:gamma");
 
@@ -90,31 +82,24 @@ class WorkspaceTest {
         Files.writeString(workspace.resolve("sub/local_tmp.txt"), "nested-ignored-noise");
         Files.writeString(workspace.resolve("sub/real.txt"), "nested-real-code");
 
-        String found = reader.find(Optional.empty(), Optional.empty()).text();
+        String found = reader.find(null, null).text();
         assertThat(found)
                 .contains("keep.log")
                 .contains("sub/real.txt")
                 .doesNotContain("target")
                 .doesNotContain("debug.log")
                 .doesNotContain("local_tmp.txt");
-        assertThat(reader.grep("noise", Optional.empty(), Optional.empty(), Optional.empty(), CancellationToken.none())
+        assertThat(reader.grep("noise", null, null, null, CancellationToken.none())
                         .text())
                 .isEmpty();
-        assertThat(reader.grep(
-                                "kept-important-log",
-                                Optional.empty(),
-                                Optional.empty(),
-                                Optional.empty(),
-                                CancellationToken.none())
+        assertThat(reader.grep("kept-important-log", null, null, null, CancellationToken.none())
                         .text())
                 .contains("keep.log:1:kept-important-log");
-        assertThat(reader.find(Optional.of("sub"), Optional.empty()).text())
-                .contains("real.txt")
-                .doesNotContain("local_tmp.txt");
+        assertThat(reader.find("sub", null).text()).contains("real.txt").doesNotContain("local_tmp.txt");
 
         byte[] pngBytes = new byte[] {(byte) 0x89, 0x50, 0x4E, 0x47};
         Files.write(workspace.resolve("logo.png"), pngBytes);
-        ToolResult imgRes = reader.read("logo.png", Optional.empty(), Optional.empty());
+        ToolResult imgRes = reader.read("logo.png", null, null);
         assertThat(imgRes.content()).singleElement().isInstanceOfSatisfying(Content.Image.class, img -> {
             assertThat(img.mimeType()).isEqualTo("image/png");
             assertThat(Base64.getDecoder().decode(img.data())).isEqualTo(pngBytes);
@@ -127,13 +112,13 @@ class WorkspaceTest {
                 .runContext(new io.github.bubbletea007.ji.core.RunContext())
                 .progressSink(u -> progress.append(u.text()))
                 .build();
-        assertThat(writer.bash("echo hi-stream", Optional.of(5), ctx).text()).contains("hi-stream");
+        assertThat(writer.bash("echo hi-stream", 5, ctx).text()).contains("hi-stream");
         assertThat(progress.toString()).contains("hi-stream");
         boolean isWindows = System.getProperty("os.name", "")
                 .toLowerCase(java.util.Locale.ROOT)
                 .contains("win");
         String sleepCmd = isWindows ? "ping -n 11 127.0.0.1 >nul" : "sleep 10";
-        assertThat(writer.bash(sleepCmd, Optional.of(1), ctx).text()).contains("timed out");
+        assertThat(writer.bash(sleepCmd, 1, ctx).text()).contains("timed out");
 
         // Security: existing symlink read, file symlink grep, and dangling symlink write MUST all be blocked
         Path outside = Files.createTempFile("ji-outside-", ".txt");
@@ -144,15 +129,10 @@ class WorkspaceTest {
             Files.createSymbolicLink(workspace.resolve("dangling.txt"), outsideNew);
             Files.createSymbolicLink(workspace.resolve("chained.txt"), workspace.resolve("dangling.txt"));
 
-            assertThatThrownBy(() -> reader.read("leak.txt", Optional.empty(), Optional.empty()))
+            assertThatThrownBy(() -> reader.read("leak.txt", null, null))
                     .isInstanceOf(JiException.class)
                     .hasMessageContaining("escapes workspace");
-            assertThat(reader.grep(
-                                    "TOP_SECRET_VALUE",
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    Optional.empty(),
-                                    CancellationToken.none())
+            assertThat(reader.grep("TOP_SECRET_VALUE", null, null, null, CancellationToken.none())
                             .text())
                     .doesNotContain("TOP_SECRET_VALUE");
             assertThatThrownBy(() -> writer.write("dangling.txt", "pwned"))

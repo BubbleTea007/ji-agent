@@ -49,8 +49,8 @@ import io.github.bubbletea007.ji.mcp.McpPlugin;
 try (McpPlugin mcp = McpPlugin.builder()
         .server(McpConnection.ServerConfig.Stdio.of(
                 "fs", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."))
-        .server(McpConnection.ServerConfig.Http.withBearerToken(
-                        "remote-docs", "https://mcp.example.com/mcp", () -> fetchAccessToken())
+        .server(McpConnection.ServerConfig.Http.of("remote-docs", "https://mcp.example.com/mcp")
+                .withBearerToken(() -> fetchAccessToken())
                 .stateless()) // 可选：强制使用无状态协议（默认 AUTO 自动探测协商）
         .prefixToolNames(true)
         .maxOutputChars(20_000)

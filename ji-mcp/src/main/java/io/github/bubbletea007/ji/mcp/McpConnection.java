@@ -124,18 +124,12 @@ public interface McpConnection extends AutoCloseable {
                 return new Http(name, url, Map.of(), null, DEFAULT_TIMEOUT, Protocol.AUTO);
             }
 
-            public static Http withBearerToken(String name, String url, Supplier<String> tokenSupplier) {
+            public Http withBearerToken(Supplier<String> tokenSupplier) {
                 Objects.requireNonNull(tokenSupplier, "tokenSupplier");
-                return new Http(
-                        name,
-                        url,
-                        Map.of(),
-                        () -> {
-                            String t = tokenSupplier.get();
-                            return t == null || t.isBlank() ? Map.of() : Map.of("Authorization", "Bearer " + t);
-                        },
-                        DEFAULT_TIMEOUT,
-                        Protocol.AUTO);
+                return withHeaderSupplier(() -> {
+                    String t = tokenSupplier.get();
+                    return t == null || t.isBlank() ? Map.of() : Map.of("Authorization", "Bearer " + t);
+                });
             }
 
             public Http withHeaders(Map<String, String> headers) {

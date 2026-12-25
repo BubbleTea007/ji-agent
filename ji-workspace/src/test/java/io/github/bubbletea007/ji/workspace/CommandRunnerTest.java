@@ -4,7 +4,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
@@ -31,7 +30,7 @@ class CommandRunnerTest {
         StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host());
 
         StringBuilder progress = new StringBuilder();
-        ToolResult result = writer.bash("echo hi", Optional.of(5), context(progress::append));
+        ToolResult result = writer.bash("echo hi", 5, context(progress::append));
 
         assertThat(result.isError()).isFalse();
         assertThat(result.text()).isEqualTo("ok");
@@ -62,7 +61,7 @@ class CommandRunnerTest {
                 .withReadOnlyRoots(List.of(Path.of("/usr")));
         StandardTools.WriteToolset writer = writer(runner, policy);
 
-        ToolResult result = writer.bash("echo isolated", Optional.empty(), context(null));
+        ToolResult result = writer.bash("echo isolated", null, context(null));
 
         assertThat(result.isError()).isFalse();
         assertThat(result.text()).isEqualTo("isolated");
@@ -76,7 +75,7 @@ class CommandRunnerTest {
                 new CommandRunner.Capabilities(false, false), new CommandRunner.Result(-1, "partial", true));
         StandardTools.WriteToolset writer = writer(runner, SandboxPolicy.host());
 
-        ToolResult result = writer.bash("sleep 10", Optional.of(1), context(null));
+        ToolResult result = writer.bash("sleep 10", 1, context(null));
 
         assertThat(result.isError()).isTrue();
         assertThat(result.text()).contains("timed out after 1s").contains("partial");
@@ -89,13 +88,13 @@ class CommandRunnerTest {
         StandardTools.WriteToolset writer =
                 writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofSeconds(10)));
 
-        writer.bash("echo hi", Optional.of(300), context(null));
+        writer.bash("echo hi", 300, context(null));
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(10));
 
-        writer.bash("echo hi", Optional.empty(), context(null));
+        writer.bash("echo hi", null, context(null));
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(10));
 
-        writer.bash("echo hi", Optional.of(3), context(null));
+        writer.bash("echo hi", 3, context(null));
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(3));
     }
 
@@ -106,7 +105,7 @@ class CommandRunnerTest {
         StandardTools.WriteToolset writer =
                 writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofSeconds(120)));
 
-        writer.bash("echo hi", Optional.empty(), context(null));
+        writer.bash("echo hi", null, context(null));
 
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofSeconds(120));
     }
@@ -118,7 +117,7 @@ class CommandRunnerTest {
         StandardTools.WriteToolset writer =
                 writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofMillis(500)));
 
-        ToolResult result = writer.bash("sleep 1", Optional.empty(), context(null));
+        ToolResult result = writer.bash("sleep 1", null, context(null));
 
         assertThat(runner.lastPolicy.maxDuration()).isEqualTo(Duration.ofMillis(500));
         assertThat(result.text()).contains("500ms").contains("partial");
@@ -131,7 +130,7 @@ class CommandRunnerTest {
         StandardTools.WriteToolset writer =
                 writer(runner, SandboxPolicy.host().withMaxDuration(Duration.ofMillis(1500)));
 
-        ToolResult result = writer.bash("sleep 2", Optional.empty(), context(null));
+        ToolResult result = writer.bash("sleep 2", null, context(null));
 
         assertThat(result.text()).contains("1.5s").contains("partial");
     }

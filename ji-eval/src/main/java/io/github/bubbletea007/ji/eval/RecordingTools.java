@@ -170,7 +170,7 @@ public final class RecordingTools implements AgentInterceptor {
     }
 
     /** Restricts recording/replaying to the given tool names; all other tools pass through live. */
-    public RecordingTools onlyTools(String... names) {
+    public RecordingTools withOnlyTools(String... names) {
         return new RecordingTools(
                 cassette,
                 requestedMode,
@@ -181,7 +181,7 @@ public final class RecordingTools implements AgentInterceptor {
     }
 
     /** Excludes the given tool names from recording/replaying so they always pass through live. */
-    public RecordingTools excludeTools(String... names) {
+    public RecordingTools withExcludedTools(String... names) {
         return new RecordingTools(
                 cassette,
                 requestedMode,

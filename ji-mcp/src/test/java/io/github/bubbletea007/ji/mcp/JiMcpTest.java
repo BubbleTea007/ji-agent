@@ -224,9 +224,9 @@ class JiMcpTest {
         String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
         try {
             // 1. Explicit STATELESS skips initialize completely and sends bearer header
-            try (McpConnection direct =
-                    McpConnection.connect(McpConnection.ServerConfig.Http.withBearerToken("direct", url, () -> "tok-1")
-                            .stateless())) {
+            try (McpConnection direct = McpConnection.connect(McpConnection.ServerConfig.Http.of("direct", url)
+                    .withBearerToken(() -> "tok-1")
+                    .stateless())) {
                 assertThat(initHits.get()).isEqualTo(0);
                 assertThat(discoverHits.get()).isEqualTo(1);
                 List<McpConnection.ToolDef> tools = direct.listTools();

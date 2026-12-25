@@ -447,14 +447,20 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         return !steered.isEmpty() ? steered : followUp.peek();
     }
 
-    public AgentSession steeringMode(QueueMode m) {
-        steering.mode(m);
-        return this;
+    public QueueMode steeringMode() {
+        return steering.mode;
     }
 
-    public AgentSession followUpMode(QueueMode m) {
+    public void setSteeringMode(QueueMode m) {
+        steering.mode(m);
+    }
+
+    public QueueMode followUpMode() {
+        return followUp.mode;
+    }
+
+    public void setFollowUpMode(QueueMode m) {
         followUp.mode(m);
-        return this;
     }
 
     public void abort() {
@@ -543,11 +549,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
 
     public AgentSession forkInMemory(String newSessionId) {
         ensureOpen();
-        return currentAgent
-                .get()
-                .newSession(newSessionId, History.inMemory(messages()), state.get())
-                .steeringMode(steering.mode)
-                .followUpMode(followUp.mode);
+        AgentSession forked = currentAgent.get().newSession(newSessionId, History.inMemory(messages()), state.get());
+        forked.setSteeringMode(steering.mode);
+        forked.setFollowUpMode(followUp.mode);
+        return forked;
     }
 
     /** Returns empty for a cleanly finished session, or the recoverable state when suspended/interrupted. */
