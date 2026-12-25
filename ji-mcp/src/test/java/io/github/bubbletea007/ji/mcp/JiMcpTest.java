@@ -1084,6 +1084,7 @@ class JiMcpTest {
                     assertThat(good.text())
                             .contains(
                                     "[resource_link uri=file:///docs/spec.md name=spec mimeType=text/markdown description=Spec doc]")
+                            .contains("\"ok\":true")
                             .doesNotContain("[unsupported MCP content");
                     ToolResult bad = check.execute(Map.of("valid", false), ctx);
                     assertThat(bad.isError()).isTrue();

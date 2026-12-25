@@ -216,10 +216,14 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                             List<Content> blocks = new ArrayList<>();
                             int remaining = maxOutputChars > 0 ? maxOutputChars : Integer.MAX_VALUE;
                             boolean truncated = false;
+                            boolean hasPlainText = false;
                             if (result != null && result.content() != null) {
                                 for (Content item : result.content()) {
                                     if (item instanceof Content.Text text) {
                                         String raw = text.text();
+                                        if (!raw.isBlank() && !raw.startsWith("[resource_link ")) {
+                                            hasPlainText = true;
+                                        }
                                         if (remaining == Integer.MAX_VALUE) {
                                             blocks.add(Content.text(raw));
                                         } else if (remaining > 0) {
@@ -258,6 +262,15 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                                                 : JsonCodec.write(structured))
                                         : "";
                                 blocks.add(Content.text(fallback));
+                            } else if (structured != null && !structured.isEmpty() && !hasPlainText) {
+                                String json = JsonCodec.write(structured);
+                                if (remaining == Integer.MAX_VALUE) {
+                                    blocks.add(Content.text(json));
+                                } else if (remaining > 0) {
+                                    blocks.add(Content.text(Interceptors.truncateMiddle(json, remaining)));
+                                } else if (!truncated) {
+                                    blocks.add(Content.text("... [remaining output truncated] ..."));
+                                }
                             }
                             return new ToolResult(
                                     blocks,
