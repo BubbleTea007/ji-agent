@@ -14,7 +14,7 @@ import io.github.bubbletea007.ji.core.AgentPlugin;
 
 /**
  * Package-private {@link AgentPlugin} discovering workspace-scoped project context files
- * ({@code AGENTS.md}/{@code CLAUDE.md} inside the workspace root, never escaping parent directories).
+ * ({@code AGENTS.md} inside the workspace root, never escaping parent directories).
  */
 final class WorkspaceResources implements AgentPlugin {
     private static final long MAX_RESOURCE_BYTES = 512 * 1024;
@@ -67,7 +67,7 @@ final class WorkspaceResources implements AgentPlugin {
         Path root = WorkspaceFs.realOrNormalized(workspace);
         List<ContextFile> out = new ArrayList<>();
         Set<Path> seenRealTargets = new HashSet<>();
-        for (String candidate : List.of("AGENTS.md", "CLAUDE.md")) {
+        for (String candidate : List.of("AGENTS.md")) {
             Path file = workspace.resolve(candidate);
             Path target = WorkspaceFs.resolveConfinedRegularFile(root, file, true);
             if (target != null) {

@@ -109,10 +109,32 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
                 JsonNode item = ev.path("item");
                 if ("reasoning".equals(item.path("type").asString(""))) {
                     String encrypted = item.path("encrypted_content").asString("");
-                    if (!encrypted.isBlank()) {
-                        String sig = JsonCodec.write(encodeReasoningItem(item, encrypted));
+                    List<Map<String, Object>> contentList = extractReasoningParts(item.path("content"));
+                    List<Map<String, Object>> summaryList = extractReasoningParts(item.path("summary"));
+                    if (!encrypted.isBlank() || !contentList.isEmpty()) {
+                        String id = item.path("id").asString("");
+                        String sig = JsonCodec.write(obj(
+                                "type",
+                                "reasoning",
+                                "id",
+                                id.isBlank() ? null : id,
+                                "summary",
+                                summaryList,
+                                "content",
+                                contentList.isEmpty() ? null : contentList,
+                                "encrypted_content",
+                                encrypted.isBlank() ? null : encrypted));
                         if (stream.setThinkingSignature(sig)) {
                             stream.closeBlock(outputIndex);
+                        } else if (!contentList.isEmpty()) {
+                            String joined = joinReasoningText(contentList);
+                            if (!joined.isEmpty()) {
+                                stream.thinking(joined);
+                                stream.setThinkingSignature(sig);
+                                stream.closeBlock(outputIndex);
+                            } else {
+                                stream.redactedThinking(sig);
+                            }
                         } else {
                             stream.redactedThinking(sig);
                         }
@@ -253,39 +275,42 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
         }
     }
 
-    private static Map<String, Object> encodeReasoningItem(JsonNode item, String encrypted) {
-        String id = item.path("id").asString("");
-        List<Map<String, Object>> summaryOut = new ArrayList<>();
-        JsonNode summary = item.path("summary");
-        if (summary.isArray()) {
-            for (JsonNode entry : summary) {
+    private static List<Map<String, Object>> extractReasoningParts(JsonNode arrayNode) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (arrayNode != null && arrayNode.isArray()) {
+            for (JsonNode entry : arrayNode) {
                 if (!entry.isObject()) continue;
                 String type = entry.path("type").asString("");
                 String text = entry.hasNonNull("text") ? entry.get("text").asString("") : null;
-                summaryOut.add(obj("type", type.isBlank() ? null : type, "text", text));
+                out.add(obj("type", type.isBlank() ? null : type, "text", text));
             }
         }
-        return obj(
-                "type",
-                "reasoning",
-                "id",
-                id.isBlank() ? null : id,
-                "summary",
-                summaryOut,
-                "encrypted_content",
-                encrypted);
+        return out;
+    }
+
+    private static String joinReasoningText(List<Map<String, Object>> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> part : parts) {
+            if (part.get("text") instanceof String text && !text.isBlank()) {
+                sb.append(text);
+            }
+        }
+        return sb.toString();
     }
 
     private static Map<String, Object> decodeReasoningItem(String signature) {
         Map<String, Object> parsed = JsonCodec.tryParseObject(signature);
         if (parsed == null || !"reasoning".equals(parsed.get("type"))) return null;
-        if (!(parsed.get("encrypted_content") instanceof String enc) || enc.isBlank()) return null;
+        String enc = parsed.get("encrypted_content") instanceof String s && !s.isBlank() ? s : null;
+        List<?> content = parsed.get("content") instanceof List<?> list && !list.isEmpty() ? list : null;
+        if (enc == null && content == null) return null;
         String id = parsed.get("id") instanceof String s && !s.isBlank() ? s : null;
         List<?> summary = parsed.get("summary") instanceof List<?> list ? list : List.of();
         return obj(
                 "type", "reasoning",
                 "id", id,
                 "summary", summary,
+                "content", content,
                 "encrypted_content", enc);
     }
 

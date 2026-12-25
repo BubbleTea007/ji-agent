@@ -71,7 +71,7 @@ ji:
     path: ./workspace                      # Requires ji-workspace (or ji-agent) on classpath (fails fast if missing)
     tools: read-only                       # none (default) | read-only | all
     confine: true                          # Default true
-    load-resources: true                   # Loads AGENTS.md / CLAUDE.md and .agents/skills (default true)
+    load-resources: true                   # Loads AGENTS.md and .agents/skills (default true)
     bash-env-allowlist: []                 # Env var names exempted from secret scrubbing
     inherit-full-bash-env: false           # Disables bash env scrubbing when true (not recommended)
   mcp:

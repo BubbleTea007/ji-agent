@@ -175,6 +175,7 @@ class WorkspaceTest {
         Files.createDirectories(childDir);
         Files.writeString(parent.resolve("AGENTS.md"), "PARENT_SECRET_RULE");
         Files.writeString(childDir.resolve("AGENTS.md"), "Child rule.");
+        Files.writeString(childDir.resolve("CLAUDE.md"), "CLAUDE_IGNORED_RULE");
 
         // Safe default: Workspace.of(path) defaults to READ_ONLY (bash/write/edit require explicit allTools).
         Workspace ws = Workspace.of(childDir);
@@ -188,7 +189,25 @@ class WorkspaceTest {
         agent.run("hi");
 
         String prompt = captured.getFirst().prompt().systemPrompt();
-        assertThat(prompt).contains("Base.").contains("Child rule.").doesNotContain("PARENT_SECRET_RULE");
+        assertThat(prompt)
+                .contains("Base.")
+                .contains("Child rule.")
+                .doesNotContain("PARENT_SECRET_RULE")
+                .doesNotContain("CLAUDE_IGNORED_RULE");
+
+        // Workspace containing ONLY CLAUDE.md loads nothing (only standard AGENTS.md is supported).
+        Path claudeOnlyDir = workspace.resolve("claude-only");
+        Files.createDirectories(claudeOnlyDir);
+        Files.writeString(claudeOnlyDir.resolve("CLAUDE.md"), "CLAUDE_ONLY_RULE");
+        List<ChatModel.Request> claudeOnlyCaptured = new ArrayList<>();
+        Agent.builder(stubModel(claudeOnlyCaptured, "ok"))
+                .systemPrompt("Base.")
+                .plugin(Workspace.of(claudeOnlyDir))
+                .build()
+                .run("hi");
+        assertThat(claudeOnlyCaptured.getFirst().prompt().systemPrompt())
+                .isEqualTo("Base.")
+                .doesNotContain("CLAUDE_ONLY_RULE");
 
         Workspace nested = ws.resolve("sub");
         assertThat(nested.path()).isEqualTo(childDir.toRealPath().resolve("sub"));

@@ -8,7 +8,7 @@ This guide covers three optional modules for connecting `ji-agent` to local file
 
 ## 1. Confined `Workspace` & Pluggable `CommandRunner` (`ji-workspace`)
 
-`Workspace` (`AgentPlugin`) equips an `Agent` with path-confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, automatic `AGENTS.md` / `CLAUDE.md` discovery, and `JsonlSessionStore` (pair with `ji-skills` for `Skills`, or depend on the `ji-agent` umbrella):
+`Workspace` (`AgentPlugin`) equips an `Agent` with path-confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, automatic `AGENTS.md` discovery, and `JsonlSessionStore` (pair with `ji-skills` for `Skills`, or depend on the `ji-agent` umbrella):
 
 * **Default (`Workspace.of(root)`) is `READ_ONLY` + `confine = true`**: exposes only `read`, `ls`, `find`, and `grep` (honoring `.gitignore` and ReDoS-safe `BoundedRegex`), strictly blocking `..` traversal and symlink escapes.
 * **`Workspace.allTools(root)`**: additionally exposes path-confined `write`, `edit` (with unified diff feedback), and `bash`.

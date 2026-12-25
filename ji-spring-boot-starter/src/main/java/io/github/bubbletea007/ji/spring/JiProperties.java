@@ -376,7 +376,7 @@ public record JiProperties(
      * @param path Root directory of the workspace; enables auto-configuration of the Workspace bean.
      * @param tools Standard tool exposure (NONE, READ_ONLY, or ALL); defaults to NONE.
      * @param confine Confines file tools strictly inside path, blocking traversal and symlink escapes.
-     * @param loadResources Discovers AGENTS.md/CLAUDE.md and .agents/skills inside path.
+     * @param loadResources Discovers AGENTS.md and .agents/skills inside path.
      * @param bashEnvAllowlist Optional sensitive environment variable names explicitly allowed through to bash.
      * @param inheritFullBashEnv Opts out of default secret environment scrubbing for bash (default false).
      */

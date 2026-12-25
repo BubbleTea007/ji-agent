@@ -867,7 +867,8 @@ class JiMcpTest {
                 assertThat(res.text())
                         .contains("summary")
                         .contains("[audio content: audio/mpeg]")
-                        .contains("[unsupported MCP content: ResourceLink]")
+                        .contains("[resource_link uri=file:///doc.md name=doc.md]")
+                        .doesNotContain("[unsupported MCP content: ResourceLink]")
                         .contains("[binary resource: application/octet-stream (4 base64 chars)]");
             }
             // Idempotent close must not throw on second invocation.
@@ -900,6 +901,195 @@ class JiMcpTest {
                     .singleElement()
                     .extracting(t -> t.metadata().exposure())
                     .isEqualTo(AgentTool.Exposure.DEFERRED);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void outputSchemaValidatesStructuredContentAndResourceLinkWorksAcrossBothProtocols() throws Exception {
+        // 1. Unit test: fake McpConnection verifying valid, invalid, missing structuredContent, and isError bypass
+        Schema outSchema = Schema.object()
+                .required("count", Schema.integer("Count"))
+                .required("status", Schema.string("Status"))
+                .build();
+        AtomicReference<McpConnection.CallResult> scripted = new AtomicReference<>();
+        McpConnection fake = new McpConnection() {
+            @Override
+            public String serverName() {
+                return "val";
+            }
+
+            @Override
+            public List<ToolDef> listTools() {
+                return List.of(new ToolDef(
+                        "report",
+                        "Returns structured report",
+                        Schema.emptyObject(),
+                        AgentTool.Annotations.READ_ONLY,
+                        outSchema));
+            }
+
+            @Override
+            public CallResult callTool(String name, Map<String, Object> arguments, CancellationToken signal) {
+                return scripted.get();
+            }
+        };
+        @SuppressWarnings("unchecked")
+        AgentTool<Map<String, Object>> reportTool = (AgentTool<Map<String, Object>>)
+                McpPlugin.of(false, fake).discoverTools().getFirst();
+        AgentTool.Context ctx = AgentTool.Context.builder("c1", "report").build();
+
+        scripted.set(new McpConnection.CallResult(
+                List.of(Content.text("ok")), Map.of("count", 3, "status", "ready"), false));
+        assertThat(reportTool.execute(Map.of(), ctx).isError()).isFalse();
+
+        scripted.set(new McpConnection.CallResult(List.of(Content.text("ok")), Map.of("count", "not-an-int"), false));
+        ToolResult invalidRes = reportTool.execute(Map.of(), ctx);
+        assertThat(invalidRes.isError()).isTrue();
+        assertThat(invalidRes.text()).contains("invalid structuredContent");
+
+        scripted.set(new McpConnection.CallResult(List.of(Content.text("ok")), null, false));
+        ToolResult missingRes = reportTool.execute(Map.of(), ctx);
+        assertThat(missingRes.isError()).isTrue();
+        assertThat(missingRes.text()).contains("no structuredContent");
+
+        scripted.set(new McpConnection.CallResult(List.of(Content.text("upstream boom")), null, true));
+        ToolResult serverErr = reportTool.execute(Map.of(), ctx);
+        assertThat(serverErr.isError()).isTrue();
+        assertThat(serverErr.text()).isEqualTo("upstream boom");
+
+        // 2. Dual-protocol HTTP integration test (SESSION and STATELESS 2026-07-28)
+        Map<String, Object> outputSchemaMap = Map.of(
+                "type", "object", "properties", Map.of("ok", Map.of("type", "boolean")), "required", List.of("ok"));
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/mcp", ex -> {
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+                ex.sendResponseHeaders(405, -1);
+                ex.close();
+                return;
+            }
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> req = JsonCodec.read(body, Map.class);
+            Object id = req.get("id");
+            String method = String.valueOf(req.get("method"));
+            if ("notifications/initialized".equals(method)) {
+                ex.sendResponseHeaders(202, -1);
+                ex.close();
+                return;
+            }
+            String respJson;
+            if ("initialize".equals(method)) {
+                ex.getResponseHeaders().set("Mcp-Session-Id", "session-schema");
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "protocolVersion", "2025-11-25",
+                                "capabilities", Map.of("tools", Map.of()),
+                                "serverInfo", Map.of("name", "mock-schema", "version", "1.0.0"))));
+            } else if ("server/discover".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "protocolVersions", List.of("2026-07-28"),
+                                "serverInfo", Map.of("name", "mock-schema", "version", "1.0.0"),
+                                "capabilities", Map.of("tools", Map.of()))));
+                ex.getResponseHeaders().set("MCP-Protocol-Version", "2026-07-28");
+            } else if ("tools/list".equals(method)) {
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "tools",
+                                List.of(Map.of(
+                                        "name",
+                                        "check",
+                                        "description",
+                                        "Schema check",
+                                        "inputSchema",
+                                        Map.of(
+                                                "type",
+                                                "object",
+                                                "properties",
+                                                Map.of("valid", Map.of("type", "boolean"))),
+                                        "outputSchema",
+                                        outputSchemaMap)))));
+            } else if ("tools/call".equals(method)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> params = (Map<String, Object>) req.get("params");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> args = (Map<String, Object>) params.get("arguments");
+                boolean valid = Boolean.TRUE.equals(args.get("valid"));
+                respJson = JsonCodec.write(Map.of(
+                        "jsonrpc",
+                        "2.0",
+                        "id",
+                        id,
+                        "result",
+                        Map.of(
+                                "content",
+                                List.of(Map.of(
+                                        "type",
+                                        "resource_link",
+                                        "uri",
+                                        "file:///docs/spec.md",
+                                        "name",
+                                        "spec",
+                                        "mimeType",
+                                        "text/markdown",
+                                        "description",
+                                        "Spec doc")),
+                                "structuredContent",
+                                Map.of("ok", valid ? true : "nope"),
+                                "isError",
+                                false)));
+            } else {
+                respJson = JsonCodec.write(Map.of("jsonrpc", "2.0", "id", id, "result", Map.of()));
+            }
+            byte[] bytes = respJson.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (var os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp";
+        try {
+            for (McpConnection.Protocol proto :
+                    List.of(McpConnection.Protocol.SESSION, McpConnection.Protocol.STATELESS)) {
+                try (McpConnection conn = McpConnection.connect(
+                        McpConnection.ServerConfig.Http.of("p", url).withProtocol(proto))) {
+                    assertThat(conn.listTools())
+                            .singleElement()
+                            .satisfies(td -> assertThat(td.outputSchema()).isNotNull());
+                    @SuppressWarnings("unchecked")
+                    AgentTool<Map<String, Object>> check = (AgentTool<Map<String, Object>>)
+                            McpPlugin.of(false, conn).discoverTools().getFirst();
+                    ToolResult good = check.execute(Map.of("valid", true), ctx);
+                    assertThat(good.isError()).isFalse();
+                    assertThat(good.text())
+                            .contains(
+                                    "[resource_link uri=file:///docs/spec.md name=spec mimeType=text/markdown description=Spec doc]")
+                            .doesNotContain("[unsupported MCP content");
+                    ToolResult bad = check.execute(Map.of("valid", false), ctx);
+                    assertThat(bad.isError()).isTrue();
+                    assertThat(bad.text()).contains("invalid structuredContent");
+                }
+            }
         } finally {
             server.stop(0);
         }

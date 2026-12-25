@@ -1,5 +1,6 @@
 package io.github.bubbletea007.ji.skills;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -22,6 +23,8 @@ final class SkillFrontmatter {
     static final int MAX_DESCRIPTION_LENGTH = 1024;
     static final int MAX_COMPATIBILITY_LENGTH = 500;
     static final Set<String> SKIPPED_DIRS = Set.of(".git", ".ji", "node_modules", "target", "build");
+    private static final Set<String> KNOWN_FRONTMATTER_FIELDS = Set.of(
+            "name", "description", "license", "compatibility", "metadata", "allowed-tools", "disable-model-invocation");
     private static final int MAX_YAML_CODE_POINTS = 512 * 1024;
 
     private static final LoadSettings YAML_SETTINGS = LoadSettings.builder()
@@ -110,6 +113,23 @@ final class SkillFrontmatter {
 
         String rawName = scalarString(root.get("name"), "name", source, diagnostics);
         String name = !rawName.isEmpty() ? rawName : (fallbackName != null ? fallbackName.trim() : "");
+        if (rawName.isEmpty() && !name.isEmpty()) {
+            diagnostics.add(Skill.Diagnostic.warning(
+                    name,
+                    source,
+                    "name is required in YAML frontmatter (falling back to directory name '" + name + "')"));
+        }
+        for (Object keyObj : root.keySet()) {
+            if (keyObj == null) continue;
+            String key = String.valueOf(keyObj);
+            if (!KNOWN_FRONTMATTER_FIELDS.contains(key)) {
+                diagnostics.add(Skill.Diagnostic.warning(
+                        name,
+                        source,
+                        "Unknown top-level frontmatter field '" + key
+                                + "' (store custom properties under 'metadata')"));
+            }
+        }
         String description = scalarString(root.get("description"), "description", source, diagnostics);
         String license = scalarString(root.get("license"), "license", source, diagnostics);
         String compatibility = scalarString(root.get("compatibility"), "compatibility", source, diagnostics);
@@ -241,29 +261,39 @@ final class SkillFrontmatter {
 
     private static void validateName(
             String name, String expectedDirName, String source, List<Skill.Diagnostic> diagnostics) {
-        if (name.length() > MAX_NAME_LENGTH) {
+        String normalized = Normalizer.normalize(name, Normalizer.Form.NFKC);
+        int codePoints = normalized.codePointCount(0, normalized.length());
+        if (codePoints > MAX_NAME_LENGTH) {
             diagnostics.add(Skill.Diagnostic.warning(
-                    name, source, "name exceeds " + MAX_NAME_LENGTH + " characters (" + name.length() + ")"));
+                    name, source, "name exceeds " + MAX_NAME_LENGTH + " characters (" + codePoints + ")"));
         }
         boolean invalidChar = false;
-        for (int i = 0; i < name.length(); i++) {
-            char c = name.charAt(i);
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+        for (int i = 0; i < normalized.length(); ) {
+            int cp = normalized.codePointAt(i);
+            boolean validCp = cp == '-'
+                    || Character.isDigit(cp)
+                    || (Character.isLetter(cp) && !Character.isUpperCase(cp) && !Character.isTitleCase(cp));
+            if (!validCp) {
                 invalidChar = true;
                 break;
             }
+            i += Character.charCount(cp);
         }
         if (invalidChar) {
             diagnostics.add(Skill.Diagnostic.warning(
-                    name, source, "name contains invalid characters (must be lowercase a-z, 0-9, and hyphens only)"));
+                    name,
+                    source,
+                    "name contains invalid characters (must be lowercase Unicode alphanumeric and hyphens only)"));
         }
-        if (name.startsWith("-") || name.endsWith("-")) {
+        if (normalized.startsWith("-") || normalized.endsWith("-")) {
             diagnostics.add(Skill.Diagnostic.warning(name, source, "name must not start or end with a hyphen"));
         }
-        if (name.contains("--")) {
+        if (normalized.contains("--")) {
             diagnostics.add(Skill.Diagnostic.warning(name, source, "name must not contain consecutive hyphens"));
         }
-        if (expectedDirName != null && !expectedDirName.isBlank() && !name.equals(expectedDirName)) {
+        if (expectedDirName != null
+                && !expectedDirName.isBlank()
+                && !normalized.equals(Normalizer.normalize(expectedDirName, Normalizer.Form.NFKC))) {
             diagnostics.add(Skill.Diagnostic.warning(
                     name, source, "name '" + name + "' does not match parent directory '" + expectedDirName + "'"));
         }

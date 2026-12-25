@@ -236,6 +236,20 @@ public final class McpPlugin implements AgentPlugin, AutoCloseable {
                                 }
                             }
                             Map<String, Object> structured = result == null ? null : result.structuredContent();
+                            if (result != null && !result.isError() && definition.outputSchema() != null) {
+                                if (structured == null) {
+                                    return ToolResult.error("MCP tool '"
+                                            + exposedName
+                                            + "' declared an outputSchema but returned no structuredContent");
+                                }
+                                List<String> errors = definition.outputSchema().validate(structured);
+                                if (!errors.isEmpty()) {
+                                    return ToolResult.error("MCP tool '"
+                                            + exposedName
+                                            + "' returned invalid structuredContent: "
+                                            + String.join("; ", errors));
+                                }
+                            }
                             if (blocks.isEmpty()) {
                                 String fallback = structured != null
                                         ? (maxOutputChars > 0

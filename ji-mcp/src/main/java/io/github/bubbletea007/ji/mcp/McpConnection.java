@@ -168,7 +168,12 @@ public interface McpConnection extends AutoCloseable {
         }
     }
 
-    record ToolDef(String name, String description, Schema inputSchema, AgentTool.Annotations annotations) {
+    record ToolDef(
+            String name,
+            String description,
+            Schema inputSchema,
+            AgentTool.Annotations annotations,
+            Schema outputSchema) {
         /** Official MCP specification default annotations when omitted by a server. */
         public static final AgentTool.Annotations DEFAULT_ANNOTATIONS = AgentTool.Annotations.UNTRUSTED;
 
@@ -180,7 +185,11 @@ public interface McpConnection extends AutoCloseable {
         }
 
         public ToolDef(String name, String description, Schema inputSchema) {
-            this(name, description, inputSchema, DEFAULT_ANNOTATIONS);
+            this(name, description, inputSchema, DEFAULT_ANNOTATIONS, null);
+        }
+
+        public ToolDef(String name, String description, Schema inputSchema, AgentTool.Annotations annotations) {
+            this(name, description, inputSchema, annotations, null);
         }
     }
 

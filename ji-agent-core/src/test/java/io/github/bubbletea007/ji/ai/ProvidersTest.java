@@ -1061,6 +1061,74 @@ class ProvidersTest {
                 .containsEntry("summary", List.of());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void openAiResponsesRoundTripsPlaintextReasoningContentForOpenResponsesServers() {
+        ModelInfo openModel = new ModelInfo("open-gw", "qwen3-thinking", 128_000, true);
+        OpenAiResponsesProtocol protocol = new OpenAiResponsesProtocol(openModel);
+
+        // 1. Plaintext reasoning.content streamed via response.reasoning_text.delta
+        AssistantStream streamed = new AssistantStream("qwen3-thinking", null);
+        protocol.onSseEvent(
+                streamed,
+                "response.reasoning_text.delta",
+                "{\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"step 1\"}");
+        protocol.onSseEvent(
+                streamed,
+                "response.output_item.done",
+                "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_open_1\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step 1\"}]}}");
+        streamed.text("done1");
+        streamed.stopStatus("completed");
+        Message.Assistant streamedReply = streamed.finish("open-gw");
+        assertThat(streamedReply.content().getFirst()).isInstanceOfSatisfying(Content.Thinking.class, th -> {
+            assertThat(th.thinking()).isEqualTo("step 1");
+            assertThat(th.redacted()).isFalse();
+            assertThat(th.signature())
+                    .contains("\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step 1\"}]")
+                    .doesNotContain("encrypted_content");
+        });
+
+        // 2. Plaintext reasoning.content delivered ONLY in response.output_item.done
+        AssistantStream doneOnly = new AssistantStream("qwen3-thinking", null);
+        protocol.onSseEvent(
+                doneOnly,
+                "response.output_item.done",
+                "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_open_2\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step 2\"}]}}");
+        doneOnly.text("done2");
+        doneOnly.stopStatus("completed");
+        Message.Assistant doneOnlyReply = doneOnly.finish("open-gw");
+        assertThat(doneOnlyReply.content().getFirst()).isInstanceOfSatisfying(Content.Thinking.class, th -> {
+            assertThat(th.thinking()).isEqualTo("step 2");
+            assertThat(th.redacted()).isFalse();
+            assertThat(th.signature())
+                    .contains("\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step 2\"}]")
+                    .doesNotContain("encrypted_content");
+        });
+
+        // 3. Survives JsonCodec round-trip and replays without encrypted_content
+        Message.Assistant decoded = (Message.Assistant) JsonCodec.decodeMessage(JsonCodec.encodeMessage(doneOnlyReply));
+        Map<String, Object> replayBody = protocol.buildBody(new ChatModel.Request(
+                openModel,
+                Prompt.of("sys", List.of(Message.user("q"), streamedReply, decoded)),
+                ChatOptions.defaults()));
+        List<Map<String, Object>> input = (List<Map<String, Object>>) replayBody.get("input");
+        assertThat(input)
+                .extracting(m -> m.get("type") != null ? m.get("type") : m.get("role"))
+                .containsExactly("developer", "user", "reasoning", "assistant", "reasoning", "assistant");
+        assertThat(input.get(2))
+                .containsEntry("type", "reasoning")
+                .containsEntry("id", "rs_open_1")
+                .containsEntry("summary", List.of())
+                .containsEntry("content", List.of(Map.of("type", "reasoning_text", "text", "step 1")))
+                .doesNotContainKey("encrypted_content");
+        assertThat(input.get(4))
+                .containsEntry("type", "reasoning")
+                .containsEntry("id", "rs_open_2")
+                .containsEntry("summary", List.of())
+                .containsEntry("content", List.of(Map.of("type", "reasoning_text", "text", "step 2")))
+                .doesNotContainKey("encrypted_content");
+    }
+
     private record StalledServer(HttpServer server, ExecutorService executor) implements AutoCloseable {
         String baseUrl() {
             return "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";

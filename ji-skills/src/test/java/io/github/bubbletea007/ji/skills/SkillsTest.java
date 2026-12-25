@@ -46,8 +46,6 @@ class SkillsTest {
                 + "metadata:\r\n"
                 + "  author: data-eng\r\n"
                 + "  version: \"1.2\"\r\n"
-                + "unknown-nested:\r\n"
-                + "  - ignored-item\r\n"
                 + "---\r\n"
                 + "# PDF Instructions\r\n"
                 + "Use scripts/extract.sh.\r\n";
@@ -371,6 +369,78 @@ class SkillsTest {
                 .build();
         assertThat(emptyAgent.tools()).isEmpty();
         assertThat(emptyAgent.systemPrompt()).isEmpty();
+    }
+
+    @Test
+    void enforcesAaifFrontmatterKeysMissingNameDiagnosticAndUnicodeNames() {
+        // 1. Unknown top-level frontmatter field warns in permissive mode and fails in strict mode
+        Skill.ParseResult unknownField = SkillFrontmatter.parse(
+                "---\nname: valid-skill\ndescription: desc\ncustom-key: oops\n---\nbody",
+                "valid-skill",
+                "valid-skill",
+                "valid-skill/SKILL.md",
+                "",
+                null);
+        assertThat(unknownField.skill()).isPresent();
+        assertThat(unknownField.diagnostics())
+                .extracting(Skill.Diagnostic::message)
+                .anyMatch(m -> m.contains("Unknown top-level frontmatter field 'custom-key'"));
+        assertThatThrownBy(() -> Skills.builder()
+                        .strictValidation(true)
+                        .source(() -> new Skill.LoadResult(
+                                unknownField.skill().stream().toList(), unknownField.diagnostics()))
+                        .build())
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.INVALID_CONFIG);
+
+        // 2. Omitting name with directory fallback emits warning and fails in strict mode
+        Skill.ParseResult missingName = SkillFrontmatter.parse(
+                "---\ndescription: desc\n---\nbody", "dir-fallback", "dir-fallback", "dir-fallback/SKILL.md", "", null);
+        assertThat(missingName.skill()).isPresent();
+        assertThat(missingName.diagnostics())
+                .extracting(Skill.Diagnostic::message)
+                .anyMatch(m -> m.contains("name is required in YAML frontmatter"));
+        assertThatThrownBy(() -> Skills.builder()
+                        .strictValidation(true)
+                        .source(() -> new Skill.LoadResult(
+                                missingName.skill().stream().toList(), missingName.diagnostics()))
+                        .build())
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.INVALID_CONFIG);
+
+        // 3. Unicode lowercase alphanumeric names pass with zero diagnostics and NFKC directory match
+        String nfcDir = "caf\u00E9-助手";
+        String nfdName = "cafe\u0301-助手";
+        Skill.ParseResult unicodeOk = SkillFrontmatter.parse(
+                "---\nname: " + nfdName + "\ndescription: Unicode skill.\n---\nbody",
+                nfcDir,
+                nfcDir,
+                nfcDir + "/SKILL.md",
+                "",
+                null);
+        assertThat(unicodeOk.skill()).isPresent();
+        assertThat(unicodeOk.diagnostics()).isEmpty();
+
+        Skill.ParseResult cjkOk = SkillFrontmatter.parse(
+                "---\nname: 订单-退款\ndescription: CJK skill.\n---\nbody", "订单-退款", "订单-退款", "订单-退款/SKILL.md", "", null);
+        assertThat(cjkOk.skill()).isPresent();
+        assertThat(cjkOk.diagnostics()).isEmpty();
+
+        // 4. Uppercase Unicode fails validation
+        Skill.ParseResult upperUnicode = SkillFrontmatter.parse(
+                "---\nname: Café\ndescription: Bad case.\n---\nbody", "Café", "Café", "Café/SKILL.md", "", null);
+        assertThat(upperUnicode.diagnostics())
+                .extracting(Skill.Diagnostic::message)
+                .anyMatch(m -> m.contains("invalid characters"));
+        assertThatThrownBy(() -> Skills.builder()
+                        .strictValidation(true)
+                        .skill(Skill.of("Café", "desc", "body"))
+                        .build())
+                .isInstanceOf(JiException.class)
+                .extracting(e -> ((JiException) e).code())
+                .isEqualTo(JiException.Code.INVALID_CONFIG);
     }
 
     @Test

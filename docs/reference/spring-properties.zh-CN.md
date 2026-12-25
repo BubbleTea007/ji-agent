@@ -71,7 +71,7 @@ ji:
     path: ./workspace                      # 工作区根目录（需类路径存在 ji-workspace 或 ji-agent，否则启动期 fail-fast）
     tools: read-only                       # none（默认） | read-only | all
     confine: true                          # 严格限制文件工具不可越出工作区（默认 true）
-    load-resources: true                   # 自动发现 AGENTS.md / CLAUDE.md 与 .agents/skills（默认 true）
+    load-resources: true                   # 自动发现 AGENTS.md 与 .agents/skills（默认 true）
     bash-env-allowlist: []                 # 免于 bash 敏感环境变量清洗的白名单
     inherit-full-bash-env: false           # 为 true 时关闭 bash 环境变量脱敏（不推荐）
   mcp:

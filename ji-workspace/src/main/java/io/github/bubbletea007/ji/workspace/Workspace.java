@@ -15,7 +15,7 @@ import io.github.bubbletea007.ji.middleware.Interceptors;
 /**
  * Pure immutable workspace {@link AgentPlugin}.
  *
- * <p>Mounts {@link StandardTools} and workspace project instructions ({@code AGENTS.md}/{@code CLAUDE.md})
+ * <p>Mounts {@link StandardTools} and workspace project instructions ({@code AGENTS.md})
  * onto any {@link Agent.Builder}, provides artifact offloading under {@code .ji/artifacts/}, and
  * derives isolated child workspaces via {@link #resolve(String)}.
  *

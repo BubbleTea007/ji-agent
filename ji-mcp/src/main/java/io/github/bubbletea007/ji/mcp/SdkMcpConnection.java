@@ -151,6 +151,7 @@ final class SdkMcpConnection {
                                                 t.name(),
                                                 t.description(),
                                                 t.inputSchema(),
+                                                t.outputSchema(),
                                                 a == null ? null : a.readOnlyHint(),
                                                 a == null ? null : a.destructiveHint(),
                                                 a == null ? null : a.idempotentHint(),
@@ -216,6 +217,7 @@ final class SdkMcpConnection {
                                                 t.name(),
                                                 t.description(),
                                                 t.inputSchema(),
+                                                t.outputSchema(),
                                                 a == null ? null : a.readOnlyHint(),
                                                 a == null ? null : a.destructiveHint(),
                                                 a == null ? null : a.idempotentHint(),
@@ -373,6 +375,9 @@ final class SdkMcpConnection {
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
+            } else if (item instanceof McpSchema.ResourceLink rl) {
+                blocks.add(
+                        mapResourceLink(rl.name(), rl.title(), rl.uri(), rl.description(), rl.mimeType(), rl.size()));
             } else if (item instanceof McpSchema.AudioContent audio) {
                 blocks.add(Content.text("[audio content: " + audio.mimeType() + "]"));
             } else {
@@ -400,6 +405,9 @@ final class SdkMcpConnection {
                 } else {
                     blocks.add(Content.text("[embedded resource]"));
                 }
+            } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.ResourceLink rl) {
+                blocks.add(
+                        mapResourceLink(rl.name(), rl.title(), rl.uri(), rl.description(), rl.mimeType(), rl.size()));
             } else if (item instanceof io.modelcontextprotocol.modern.McpSchema.AudioContent audio) {
                 blocks.add(Content.text("[audio content: " + audio.mimeType() + "]"));
             } else {
@@ -414,6 +422,7 @@ final class SdkMcpConnection {
             String name,
             String description,
             Map<String, Object> inputSchema,
+            Map<String, Object> outputSchema,
             Boolean readOnly,
             Boolean destructive,
             Boolean idempotent,
@@ -425,7 +434,22 @@ final class SdkMcpConnection {
                 Schema.fromMap(inputSchema),
                 hasAnnotations
                         ? mapAnnotations(readOnly, destructive, idempotent, openWorld)
-                        : AgentTool.Annotations.UNTRUSTED);
+                        : AgentTool.Annotations.UNTRUSTED,
+                (outputSchema != null && !outputSchema.isEmpty()) ? Schema.fromMap(outputSchema) : null);
+    }
+
+    private static Content.Text mapResourceLink(
+            String name, String title, String uri, String description, String mimeType, Long size) {
+        StringBuilder sb = new StringBuilder("[resource_link");
+        if (uri != null && !uri.isBlank()) sb.append(" uri=").append(uri);
+        if (name != null && !name.isBlank()) sb.append(" name=").append(name);
+        if (title != null && !title.isBlank()) sb.append(" title=").append(title);
+        if (mimeType != null && !mimeType.isBlank()) sb.append(" mimeType=").append(mimeType);
+        if (description != null && !description.isBlank())
+            sb.append(" description=").append(description);
+        if (size != null) sb.append(" size=").append(size);
+        sb.append(']');
+        return Content.text(sb.toString());
     }
 
     private static Content mapBlobResource(String mimeType, String blob) {
