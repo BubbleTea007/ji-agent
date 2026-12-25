@@ -46,7 +46,7 @@ Built directly on JDK 21 `HttpClient` (HTTP/2 SSE) and Virtual Threads. Jackson 
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.6.0</version>
+  <version>0.6.1</version>
 </dependency>
 ```
 
@@ -151,7 +151,7 @@ Eval.suite("regression")
 | **Spring Boot 4** | `ji-spring-boot-starter` | Spring Boot 4.2+ | `ji.*` auto-configuration, AOP-safe `@Tool` scanning, Fat-JAR `Skills` |
 
 <details>
-<summary>Maven BOM (<code>ji-bom:0.6.0</code>)</summary>
+<summary>Maven BOM (<code>ji-bom:0.6.1</code>)</summary>
 
 ```xml
 <dependencyManagement>
@@ -159,7 +159,7 @@ Eval.suite("regression")
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.6.0</version>
+      <version>0.6.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

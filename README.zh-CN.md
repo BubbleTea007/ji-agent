@@ -46,7 +46,7 @@
 <dependency>
   <groupId>io.github.bubbletea007</groupId>
   <artifactId>ji-agent-core</artifactId>
-  <version>0.6.0</version>
+  <version>0.6.1</version>
 </dependency>
 ```
 
@@ -151,7 +151,7 @@ Eval.suite("regression")
 | **Spring Boot 4** | `ji-spring-boot-starter` | Spring Boot 4.2+ | `ji.*` 自动装配、AOP 安全 `@Tool` 扫描、Fat-JAR `Skills` |
 
 <details>
-<summary>Maven BOM（<code>ji-bom:0.6.0</code>）</summary>
+<summary>Maven BOM（<code>ji-bom:0.6.1</code>）</summary>
 
 ```xml
 <dependencyManagement>
@@ -159,7 +159,7 @@ Eval.suite("regression")
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.6.0</version>
+      <version>0.6.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

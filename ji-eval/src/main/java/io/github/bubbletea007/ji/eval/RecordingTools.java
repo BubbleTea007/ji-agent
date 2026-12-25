@@ -120,7 +120,7 @@ public final class RecordingTools implements AgentInterceptor {
             Vcr.MatchMode matchMode,
             Set<String> onlyTools,
             Set<String> excludedTools,
-            VcrEngine<CassetteEntry, ToolResult> existingReplayEngine) {
+            VcrEngine<CassetteEntry, ToolResult> existingEngine) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
         this.requestedMode = Objects.requireNonNull(requestedMode, "requestedMode");
@@ -130,12 +130,14 @@ public final class RecordingTools implements AgentInterceptor {
         this.effectiveMode = requestedMode == Vcr.Mode.AUTO
                 ? (CassetteIo.hasContent(this.cassette) ? Vcr.Mode.REPLAY : Vcr.Mode.RECORD)
                 : requestedMode;
-        this.engine = (existingReplayEngine != null && this.effectiveMode == Vcr.Mode.REPLAY)
-                ? existingReplayEngine.reuseReplay(this.matchMode == Vcr.MatchMode.SEQUENTIAL)
+        boolean wantReplay = this.effectiveMode == Vcr.Mode.REPLAY;
+        boolean seq = this.matchMode == Vcr.MatchMode.SEQUENTIAL;
+        this.engine = (existingEngine != null && existingEngine.isReplay() == wantReplay)
+                ? (wantReplay ? existingEngine.reuseReplay(seq) : existingEngine.reuseRecord(seq))
                 : new VcrEngine<>(
                         this.cassette,
-                        this.effectiveMode == Vcr.Mode.REPLAY,
-                        this.matchMode == Vcr.MatchMode.SEQUENTIAL,
+                        wantReplay,
+                        seq,
                         CassetteEntry::fromMap,
                         CassetteEntry::toMap,
                         CassetteEntry::key,
@@ -160,35 +162,19 @@ public final class RecordingTools implements AgentInterceptor {
     }
 
     public RecordingTools withMatchMode(Vcr.MatchMode updated) {
-        return new RecordingTools(
-                cassette,
-                requestedMode,
-                updated,
-                onlyTools,
-                excludedTools,
-                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
+        return new RecordingTools(cassette, requestedMode, updated, onlyTools, excludedTools, engine);
     }
 
     /** Restricts recording/replaying to the given tool names; all other tools pass through live. */
     public RecordingTools withOnlyTools(String... names) {
         return new RecordingTools(
-                cassette,
-                requestedMode,
-                matchMode,
-                names == null ? Set.of() : Set.of(names),
-                excludedTools,
-                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
+                cassette, requestedMode, matchMode, names == null ? Set.of() : Set.of(names), excludedTools, engine);
     }
 
     /** Excludes the given tool names from recording/replaying so they always pass through live. */
     public RecordingTools withExcludedTools(String... names) {
         return new RecordingTools(
-                cassette,
-                requestedMode,
-                matchMode,
-                onlyTools,
-                names == null ? Set.of() : Set.of(names),
-                effectiveMode == Vcr.Mode.REPLAY ? engine : null);
+                cassette, requestedMode, matchMode, onlyTools, names == null ? Set.of() : Set.of(names), engine);
     }
 
     public Vcr.Mode effectiveMode() {

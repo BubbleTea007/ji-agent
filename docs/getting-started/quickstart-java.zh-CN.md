@@ -18,7 +18,7 @@
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.6.0</version>
+      <version>0.6.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -59,7 +59,7 @@
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.bubbletea007:ji-bom:0.6.0"))
+    implementation(platform("io.github.bubbletea007:ji-bom:0.6.1"))
     implementation("io.github.bubbletea007:ji-agent-core")
     testImplementation("io.github.bubbletea007:ji-eval")
 }

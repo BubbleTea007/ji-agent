@@ -284,6 +284,69 @@ class JiEvalTest {
     }
 
     @Test
+    void withTransformsPreserveExplicitRecordModeAndAppendWithoutTruncating(@TempDir Path tempDir) throws Exception {
+        // 1. RecordingTools in explicit RECORD mode appends without truncating on withExcludedTools.
+        Path toolsCassette = tempDir.resolve("keep-tools.jsonl");
+        AgentTool<Map<String, Object>> alpha = AgentTool.ofMap(
+                "alpha",
+                "Alpha",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> ToolResult.text("A:" + args.get("id")));
+        AgentTool<Map<String, Object>> beta = AgentTool.ofMap(
+                "beta",
+                "Beta",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> ToolResult.text("B:" + args.get("id")));
+        AgentTool<Map<String, Object>> skipped = AgentTool.ofMap(
+                "skipped",
+                "Skipped",
+                Schema.object().required("id", Schema.string()).build(),
+                (args, ctx) -> ToolResult.text("S:" + args.get("id")));
+
+        RecordingTools first = RecordingTools.record(toolsCassette);
+        assertThat(first.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
+        Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("t1", "alpha", Map.of("id", "1"))
+                        .enqueueText("ok-1"))
+                .tools(alpha, beta, skipped)
+                .interceptor(first)
+                .build()
+                .run("run-1");
+
+        RecordingTools derived = first.withExcludedTools("skipped");
+        assertThat(derived.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
+        Agent.builder(MockChatModel.create()
+                        .enqueueToolCall("t2", "beta", Map.of("id", "2"))
+                        .enqueueToolCall("t3", "skipped", Map.of("id", "3"))
+                        .enqueueText("ok-2"))
+                .tools(alpha, beta, skipped)
+                .interceptor(derived)
+                .build()
+                .run("run-2");
+
+        List<String> toolLines = java.nio.file.Files.readAllLines(toolsCassette);
+        assertThat(toolLines).hasSize(2);
+        assertThat(toolLines.get(0)).contains("\"alpha\"");
+        assertThat(toolLines.get(1)).contains("\"beta\"");
+
+        // 2. RecordingChatModel in explicit RECORD mode appends without truncating on withMatchMode.
+        Path modelCassette = tempDir.resolve("keep-model.jsonl");
+        MockChatModel live = MockChatModel.create().enqueueText("r1").enqueueText("r2");
+        RecordingChatModel rec1 = RecordingChatModel.record(live, modelCassette);
+        assertThat(rec1.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
+        assertThat(rec1.complete("p1").text()).isEqualTo("r1");
+
+        RecordingChatModel rec2 = rec1.withMatchMode(Vcr.MatchMode.SEQUENTIAL);
+        assertThat(rec2.effectiveMode()).isEqualTo(Vcr.Mode.RECORD);
+        assertThat(rec2.complete("p2").text()).isEqualTo("r2");
+
+        List<String> modelLines = java.nio.file.Files.readAllLines(modelCassette);
+        assertThat(modelLines).hasSize(2);
+        assertThat(modelLines.get(0)).contains("\"r1\"");
+        assertThat(modelLines.get(1)).contains("\"r2\"");
+    }
+
+    @Test
     void vcrFacadeRecordsAndReplaysModelsAndTools(@TempDir Path tempDir) {
         Path modelCassette = tempDir.resolve("facade-model.jsonl");
         Path toolCassette = tempDir.resolve("facade-tools.jsonl");

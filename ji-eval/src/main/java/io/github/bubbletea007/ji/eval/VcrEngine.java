@@ -21,8 +21,8 @@ final class VcrEngine<E, V> {
     private final boolean replay;
     private final boolean sequential;
     private final CassetteIo.Appender appender;
-    private final AtomicInteger sequentialCursor = new AtomicInteger();
-    private final ConcurrentHashMap<String, AtomicInteger> occurrenceCounters = new ConcurrentHashMap<>();
+    private final AtomicInteger sequentialCursor;
+    private final ConcurrentHashMap<String, AtomicInteger> occurrenceCounters;
     private final List<E> replayEntries;
     private final Map<String, V> replayByKey;
     private final Function<E, V> valueExtractor;
@@ -43,6 +43,8 @@ final class VcrEngine<E, V> {
         this.valueExtractor = valueExtractor;
         this.encoder = encoder;
         this.appender = new CassetteIo.Appender(cassette);
+        this.sequentialCursor = new AtomicInteger();
+        this.occurrenceCounters = new ConcurrentHashMap<>();
         if (replay) {
             this.replayEntries = CassetteIo.load(cassette, decoder);
             Map<String, V> indexed = new LinkedHashMap<>(replayEntries.size());
@@ -58,6 +60,9 @@ final class VcrEngine<E, V> {
             Path cassette,
             boolean replay,
             boolean sequential,
+            CassetteIo.Appender appender,
+            AtomicInteger sequentialCursor,
+            ConcurrentHashMap<String, AtomicInteger> occurrenceCounters,
             Function<E, Map<String, Object>> encoder,
             Function<E, V> valueExtractor,
             List<E> replayEntries,
@@ -65,15 +70,41 @@ final class VcrEngine<E, V> {
         this.cassette = cassette;
         this.replay = replay;
         this.sequential = sequential;
-        this.valueExtractor = valueExtractor;
+        this.appender = appender;
+        this.sequentialCursor = sequentialCursor;
+        this.occurrenceCounters = occurrenceCounters;
         this.encoder = encoder;
-        this.appender = new CassetteIo.Appender(cassette);
+        this.valueExtractor = valueExtractor;
         this.replayEntries = replayEntries;
         this.replayByKey = replayByKey;
     }
 
     VcrEngine<E, V> reuseReplay(boolean newSequential) {
-        return new VcrEngine<>(cassette, true, newSequential, encoder, valueExtractor, replayEntries, replayByKey);
+        return new VcrEngine<>(
+                cassette,
+                true,
+                newSequential,
+                appender,
+                new AtomicInteger(),
+                new ConcurrentHashMap<>(),
+                encoder,
+                valueExtractor,
+                replayEntries,
+                replayByKey);
+    }
+
+    VcrEngine<E, V> reuseRecord(boolean newSequential) {
+        return new VcrEngine<>(
+                cassette,
+                false,
+                newSequential,
+                appender,
+                sequentialCursor,
+                occurrenceCounters,
+                encoder,
+                valueExtractor,
+                replayEntries,
+                replayByKey);
     }
 
     boolean isReplay() {

@@ -13,7 +13,10 @@ import java.util.Set;
  * <p>Implementations only need to implement the four core batch operations:
  * {@link #loadSession(String)}, {@link #appendAll(String, List)}, {@link #delete(String)}, and
  * {@link #listIds()}. Single-item helpers ({@link #load}, {@link #loadHeader}, {@link #append})
- * delegate to them by default.
+ * delegate to them by default. Production stores that persist session metadata ({@code title},
+ * {@code cwd}, {@code parentSessionId}, {@code metadata}) or support {@code SessionManager.rename}
+ * on inactive sessions must also override {@link #writeHeader(String, SessionHeader)} and
+ * {@link #updateHeader(String, SessionHeader)} (their default implementations are no-ops).
  */
 public interface SessionStore {
     /** Header and entries loaded together so callers avoid duplicate scans. */
@@ -48,10 +51,17 @@ public interface SessionStore {
         appendAll(sessionId, List.of(Objects.requireNonNull(entry, "entry")));
     }
 
-    /** Writes an initial header if absent. */
+    /**
+     * Writes an initial header if absent. The default implementation is a no-op (discarding the
+     * header); override this and {@link #updateHeader(String, SessionHeader)} to persist
+     * {@code title}, {@code cwd}, {@code parentSessionId}, and {@code metadata}.
+     */
     default void writeHeader(String sessionId, SessionHeader header) {}
 
-    /** Updates an existing header's metadata (e.g., title); defaults to {@link #writeHeader}. */
+    /**
+     * Updates an existing header's metadata (e.g., title); defaults to {@link #writeHeader}
+     * (no-op unless overridden). Required for {@code SessionManager.rename} on inactive sessions.
+     */
     default void updateHeader(String sessionId, SessionHeader header) {
         writeHeader(sessionId, header);
     }

@@ -53,7 +53,7 @@
   <!-- Terminal tree inset -->
   <rect x="52" y="132" width="452" height="96" rx="9" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
   <text x="68" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">$ ./mvnw dependency:tree -pl ji-agent-core</text>
-  <text x="68" y="177" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="#f1f5f9">io.github.bubbletea007:ji-agent-core:0.6.0</text>
+  <text x="68" y="177" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="#f1f5f9">io.github.bubbletea007:ji-agent-core:0.6.1</text>
   <text x="68" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="#38bdf8">\- tools.jackson.core:jackson-databind:3.3.1</text>
   <text x="68" y="214" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">   +- jackson-annotations:2.23 · jackson-core:3.3.1</text>
 

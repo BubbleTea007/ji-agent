@@ -4,6 +4,12 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-25
+
+### Fixed
+- **VCR record-mode `with*` truncation (`ji-eval`)**: `VcrEngine` now provides `reuseRecord(boolean)` sharing the existing `CassetteIo.Appender` and occurrence counters, so `RecordingTools` (`withMatchMode`, `withOnlyTools`, `withExcludedTools`) and `RecordingChatModel` (`withMatchMode`) append without truncating earlier entries when staying in `RECORD` mode (while `AUTO` continues to re-evaluate cassette existence and switch to `REPLAY` once recorded).
+- **`SessionStore` header-persistence contract Javadoc (`ji.session`)**: Clarified on `SessionStore`, `writeHeader`, and `updateHeader` that default implementations are no-ops, so production stores persisting `title`, `cwd`, `parentSessionId`, or `metadata` (or supporting `SessionManager.rename` on inactive sessions) must override them.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

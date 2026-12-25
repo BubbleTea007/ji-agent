@@ -57,7 +57,7 @@ public final class RecordingChatModel implements ChatModel {
             Path cassette,
             Vcr.Mode requestedMode,
             Vcr.MatchMode matchMode,
-            VcrEngine<CassetteEntry, Message.Assistant> existingReplayEngine) {
+            VcrEngine<CassetteEntry, Message.Assistant> existingEngine) {
         this.cassette =
                 Objects.requireNonNull(cassette, "cassette").toAbsolutePath().normalize();
         this.requestedMode = Objects.requireNonNull(requestedMode, "requestedMode");
@@ -70,12 +70,14 @@ public final class RecordingChatModel implements ChatModel {
                     "Delegate ChatModel is required for RECORD/AUTO mode when cassette is absent");
         }
         this.delegate = delegate;
-        this.engine = (existingReplayEngine != null && this.effectiveMode == Vcr.Mode.REPLAY)
-                ? existingReplayEngine.reuseReplay(this.matchMode == Vcr.MatchMode.SEQUENTIAL)
+        boolean wantReplay = this.effectiveMode == Vcr.Mode.REPLAY;
+        boolean seq = this.matchMode == Vcr.MatchMode.SEQUENTIAL;
+        this.engine = (existingEngine != null && existingEngine.isReplay() == wantReplay)
+                ? (wantReplay ? existingEngine.reuseReplay(seq) : existingEngine.reuseRecord(seq))
                 : new VcrEngine<>(
                         this.cassette,
-                        this.effectiveMode == Vcr.Mode.REPLAY,
-                        this.matchMode == Vcr.MatchMode.SEQUENTIAL,
+                        wantReplay,
+                        seq,
                         CassetteEntry::fromMap,
                         CassetteEntry::toMap,
                         CassetteEntry::key,
@@ -106,8 +108,7 @@ public final class RecordingChatModel implements ChatModel {
     }
 
     public RecordingChatModel withMatchMode(Vcr.MatchMode updated) {
-        return new RecordingChatModel(
-                delegate, cassette, requestedMode, updated, effectiveMode == Vcr.Mode.REPLAY ? engine : null);
+        return new RecordingChatModel(delegate, cassette, requestedMode, updated, engine);
     }
 
     public Vcr.Mode effectiveMode() {

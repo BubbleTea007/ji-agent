@@ -66,7 +66,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 
 ---
 
-## 4. 当前版本已知运行边界（`0.6.0`）
+## 4. 当前版本已知运行边界（`0.6.1`）
 
 * **崩溃续跑为 At-Least-Once（至少一次）语义**：对 `INTERRUPTED` 会话调用无参 `resume()` 会重跑崩溃前未配对落盘的顶层工具，因此写操作工具应具备业务幂等性；嵌套工具 `ctx.callTool(...)` 不支持挂起审批。
 * **`JsonlSessionStore` 仅限单机互斥**：使用本地 `FileChannel.lock()`，多实例集群部署请按 **[自定义数据库 / Redis `SessionStore`](custom-session-store.zh-CN.md)** 接入共享存储。

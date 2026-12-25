@@ -1,10 +1,10 @@
 # ji-agent
 
-> Ultra-lean, 1-dependency Java 21 AI Agent SDK (`io.github.bubbletea007:ji-agent-core:0.6.0`). Built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads with Jackson 3 (`tools.jackson.*`) as the sole core dependency — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, and zero Jackson 2 conflicts (coexists cleanly in Spring Boot 3.x and Spring Boot 4.x).
+> Ultra-lean, 1-dependency Java 21 AI Agent SDK (`io.github.bubbletea007:ji-agent-core:0.6.1`). Built directly on JDK 21 `HttpClient` HTTP/2 SSE and Virtual Threads with Jackson 3 (`tools.jackson.*`) as the sole core dependency — zero vendor AI SDKs, zero OkHttp, zero Kotlin, zero Reactor, zero SLF4J, and zero Jackson 2 conflicts (coexists cleanly in Spring Boot 3.x and Spring Boot 4.x).
 
 ## Critical Integration Rules for Coding Assistants
 
-- **Maven BOM**: Import `io.github.bubbletea007:ji-bom:0.6.0` (`<type>pom</type><scope>import</scope>`).
+- **Maven BOM**: Import `io.github.bubbletea007:ji-bom:0.6.1` (`<type>pom</type><scope>import</scope>`).
 - **Compiler `-parameters`**: Classes declaring `@Tool` methods with parameters MUST be compiled with `-parameters` (`<parameters>true</parameters>` in `maven-compiler-plugin`; automatic in Spring Boot), or use programmatic `AgentTool.of(name, desc, InputRecord.class, (in, ctx) -> ...)`.
 - **Spring Boot 3.x vs 4.x**: Use `ji-spring-boot-starter` ONLY on Spring Boot 4.2+. On Spring Boot 3.x / Quarkus / Micronaut, depend on `ji-agent-core` directly and declare `@Bean ChatModel` + `@Bean Agent` manually.
 - **Trusted identity (`RunContext`)**: Never pass `userId` or `tenantId` as `@Tool` parameters or via `ThreadLocal`. Define `static final RunContext.Key<String> USER_ID = RunContext.Key.of("userId")`, seed `agent.stream(msg).context(USER_ID, uid)`, and declare `RunContext ctx` directly in `@Tool` method parameters (`ctx.get(USER_ID)` returns nullable `String`, NOT `Optional`).

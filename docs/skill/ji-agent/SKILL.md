@@ -7,7 +7,7 @@ compatibility: Requires Java 21+ (and Spring Boot 4.2+ only when using ji-spring
 
 # Integrating `ji-agent` (Java 21 AI Agent SDK)
 
-Follow these exact API contracts and patterns when generating or reviewing application code built on `ji-agent` (`0.6.0`).
+Follow these exact API contracts and patterns when generating or reviewing application code built on `ji-agent` (`0.6.1`).
 
 ## 1. Dependencies & Compiler Requirements
 
@@ -19,7 +19,7 @@ Import `ji-bom` and add only the modules required by the application:
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.6.0</version>
+      <version>0.6.1</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>

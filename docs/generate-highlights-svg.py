@@ -143,7 +143,7 @@ def render(t: dict[str, str]) -> str:
   <!-- Terminal tree inset -->
   <rect x="52" y="132" width="452" height="96" rx="9" fill="{t["inset_bg"]}" stroke="{t["inset_stroke"]}" stroke-width="1"/>
   <text x="68" y="156" font-family="{MONO}" font-size="11" fill="{t["text_muted"]}">$ ./mvnw dependency:tree -pl ji-agent-core</text>
-  <text x="68" y="177" font-family="{MONO}" font-size="11.2" font-weight="600" fill="{t["text_primary"]}">io.github.bubbletea007:ji-agent-core:0.6.0</text>
+  <text x="68" y="177" font-family="{MONO}" font-size="11.2" font-weight="600" fill="{t["text_primary"]}">io.github.bubbletea007:ji-agent-core:0.6.1</text>
   <text x="68" y="196" font-family="{MONO}" font-size="11.2" font-weight="600" fill="{t["accent_cyan"]}">\- tools.jackson.core:jackson-databind:3.3.1</text>
   <text x="68" y="214" xml:space="preserve" font-family="{MONO}" font-size="10.5" fill="{t["text_muted"]}">   +- jackson-annotations:2.23 · jackson-core:3.3.1</text>
 
