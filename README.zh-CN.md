@@ -3,54 +3,44 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/logo.svg">
-  <img alt="ji-agent" src="docs/logo.svg" width="108" height="108">
+  <img alt="ji-agent" src="docs/logo.svg" width="84" height="84">
 </picture>
 
 # ji-agent
 
-### 仅 1 个核心依赖的 Java 21 AI Agent 运行时
-
-持久化会话与断点续跑 · 人机审批挂起恢复 · Agent Skills（`SKILL.md`）· MCP · JetBrains & Zed ACP
+**Java 21 应有的 AI Agent 运行时。** 单依赖、零冲突、面向生产。
 
 <p>
   <a href="https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BubbleTea007/ji-agent/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://central.sonatype.com/artifact/io.github.bubbletea007/ji-agent-core"><img alt="Maven Central" src="https://img.shields.io/maven-central/v/io.github.bubbletea007/ji-agent-core"></a>
   <a href="https://javadoc.io/doc/io.github.bubbletea007/ji-agent-core"><img alt="Javadoc" src="https://javadoc.io/badge2/io.github.bubbletea007/ji-agent-core/javadoc.svg"></a>
-  <img alt="Java 21+" src="https://img.shields.io/badge/Java-21%2B-1f2328">
-  <img alt="核心依赖: 1" src="https://img.shields.io/badge/Core%20Deps-1%20(Jackson%203)-1f2328">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
 </p>
 
 <p>
   <a href="README.md">English</a> &nbsp;·&nbsp;
   <strong>简体中文</strong> &nbsp;·&nbsp;
-  <a href="docs/getting-started/quickstart-java.zh-CN.md">5 分钟快速上手</a> &nbsp;·&nbsp;
-  <a href="docs/README.zh-CN.md">完整文档导航</a> &nbsp;·&nbsp;
-  <a href="examples/README.md">可运行示例</a>
+  <a href="docs/getting-started/quickstart-java.zh-CN.md">快速上手</a> &nbsp;·&nbsp;
+  <a href="docs/README.zh-CN.md">文档</a> &nbsp;·&nbsp;
+  <a href="examples/README.md">示例</a> &nbsp;·&nbsp;
+  <a href="llms.txt">llms.txt</a>
 </p>
 
 </div>
 
----
+<br/>
 
-## 为什么选择 `ji-agent`？
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/highlights-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/highlights-light.svg">
+    <img alt="ji-agent 依赖体量与 CodeMode 上下文基准对比" src="docs/highlights-light.svg" width="100%">
+  </picture>
+</p>
 
-```text
-$ ./mvnw dependency:tree -pl ji-agent-core -Dscope=runtime
-io.github.bubbletea007:ji-agent-core:jar:0.6.0
-\- tools.jackson.core:jackson-databind:jar:3.3.1:compile
-   +- com.fasterxml.jackson.core:jackson-annotations:jar:2.23:compile
-   \- tools.jackson.core:jackson-core:jar:3.3.1:compile
-```
+直接基于 JDK 21 `HttpClient`（HTTP/2 SSE）与虚拟线程构建。运行时仅依赖 Jackson 3（`tools.jackson.*`），可与 Spring Boot 3.x、Spring Boot 4.x、Quarkus 或纯 Java 服务中的 Jackson 2 零冲突共存，主流模型一行切换。
 
-> **零厂商 AI SDK · 零 OkHttp · 零 Kotlin · 零 Reactor · 零 SLF4J。**  
-> 直接基于 JDK 21 原生 `HttpClient` HTTP/2 SSE 与虚拟线程构建，由 ArchUnit 在每次构建中强制守护架构边界。由于 Jackson 3 使用独立包名 `tools.jackson.*`，`ji-agent-core` 可与存量系统的 Jackson 2（`com.fasterxml.jackson.*`）同进程零冲突共存，无缝接入 **Spring Boot 3.x**、**Spring Boot 4.x**、Quarkus 或任意纯 Java 服务。
-
----
-
-## 60 秒快速体验
-
-### 1. 引入单个核心依赖
+## 快速开始
 
 ```xml
 <dependency>
@@ -60,87 +50,83 @@ io.github.bubbletea007:ji-agent-core:jar:0.6.0
 </dependency>
 ```
 
-### 2. 运行你的第一个 Agent（单文件 100% 可直接编译运行）
-
-配置环境变量 `OPENAI_API_KEY`（国内环境可一行替换为 `Models.compatible("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-pro").apiKey(...)` 或百炼 `qwen3.8-max`，也可直接运行零 API Key 离线示例 [`QuickstartOfflineExample`](examples/README.md)）：
-
 ```java
-import io.github.bubbletea007.ji.ai.ChatModel;
-import io.github.bubbletea007.ji.ai.Description;
-import io.github.bubbletea007.ji.ai.Models;
-import io.github.bubbletea007.ji.core.Agent;
-import io.github.bubbletea007.ji.core.AgentResponse;
-import io.github.bubbletea007.ji.core.AgentTool;
-import io.github.bubbletea007.ji.core.ToolResult;
+record ReviewVerdict(boolean approved, List<String> risks) {}
 
-public final class QuickStart {
-    record OrderQuery(@Description("订单号，例如 ORD-42") String orderId) {}
+Agent agent = Agent.builder(Models.openai("gpt-6.2-sol").build()) // 也可换为 claude-sonnet-5-5 / gemini-4-neon / deepseek-v4-pro / qwen3.8-max
+        .systemPrompt("Review code and SQL changes carefully.")
+        .toolsFrom(new RepoTools())
+        .build();
 
-    public static void main(String[] args) {
-        AgentTool<OrderQuery> lookupOrder = AgentTool.of(
-                        "lookup_order",
-                        "查询指定订单的扣款状态",
-                        OrderQuery.class,
-                        (in, ctx) -> ToolResult.text("订单 " + in.orderId() + "：存在重复扣款（¥49.00 x 2）。"))
-                .readOnly();
+agent.stream("排查结账接口延迟飙升的原因。")
+        .context(TENANT_ID, currentTenantId) // 跨虚拟线程透传，永不暴露给 LLM
+        .onText(System.out::print)
+        .complete();
 
-        ChatModel model = Models.openai("gpt-6.2-sol").build();
-        Agent agent = Agent.builder(model)
-                .systemPrompt("你是一个简洁准确的订单客服助手。")
-                .tool(lookupOrder)
-                .build();
-
-        AgentResponse res = agent.stream("帮我查一下订单 ORD-42 是否需要退款。")
-                .onText(System.out::print)
-                .complete();
-        System.out.printf("%n[轮次=%d, 总Token=%d]%n", res.turns(), res.usage().totalTokens());
-    }
-}
+ReviewVerdict verdict = agent.run("审查这段迁移 SQL...", ReviewVerdict.class).value();
 ```
 
 <details>
-<summary>更喜欢声明式 <code>@Tool</code> 注解或 Spring Boot 自动装配？点此展开</summary>
+<summary>声明式 <code>@Tool</code>、Spring Boot 3.x / 4.x 与零 Key 本地运行</summary>
 
-**声明式 `@Tool` 方法绑定**（普通 Maven 项目需在 `maven-compiler-plugin` 开启 `<parameters>true</parameters>`；Spring Boot 项目已默认开启）：
+**声明式 `@Tool`**（编译需开启 `-parameters`，Spring Boot 默认已开启）：
 
 ```java
-public final class OrderTools {
-    @Tool(value = "查询指定订单的扣款状态", readOnly = true)
-    public String lookupOrder(@Description("订单号") String orderId, RunContext runCtx) {
-        String tenant = runCtx.get(TENANT_ID);
-        return "租户 " + (tenant != null ? tenant : "default") + " 的订单 " + orderId;
+public final class RepoTools {
+    @Tool(value = "查询当前租户最近的故障事件", readOnly = true)
+    public String recentIncidents(@Description("服务名") String service, RunContext ctx) {
+        return incidents.find(Objects.requireNonNull(ctx.get(TENANT_ID)), service);
     }
 }
-
-Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
 ```
 
-**Spring Boot 4 自动装配（`ji-spring-boot-starter`）**：在 `application.yml` 配置 `ji.models.*`，即可在 `@RestController` 中直接注入 `Agent` 或 `SessionManager`。  
-**公司还在用 Spring Boot 3.x？** 直接引 `ji-agent-core`，15 行 `@Bean` 配置即可零冲突接入 —— 详见 **[Spring Boot 3.x 与手动装配指南](docs/getting-started/spring-boot-3-and-others.zh-CN.md)**。
+- **Spring Boot 4.2+**：引入 `ji-spring-boot-starter`，配置 `ji.models.*` 后直接注入 `Agent` / `SessionManager`。
+- **Spring Boot 3.x / Quarkus**：直接引入 `ji-agent-core` — [手动 `@Bean` 装配指南](docs/getting-started/spring-boot-3-and-others.zh-CN.md)。
+- **无需 API Key 本地体验**：
+  ```bash
+  ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.QuickstartOfflineExample
+  ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.CodeModeEvalBenchmarkExample
+  ```
 
 </details>
 
----
+## 用它构建什么
 
-## 新人接入导航：我该看哪篇？
+**持久化人机审批工作流** — 高危操作前挂起并落盘至 PostgreSQL / MySQL / Redis，立即释放线程；数小时后可在任意 Pod 原子恢复。
 
-| 我想解决什么问题 | 推荐直达文档 |
-|---|---|
-| **纯 Java 21 从零跑通**（含零 Key 离线体验、`@Tool` 编译配置） | [纯 Java 21 5 分钟上手](docs/getting-started/quickstart-java.zh-CN.md) |
-| **在 Spring Boot 4 写一个 SSE 流式对话 Web 接口** | [Spring Boot 4 Web 快速上手](docs/getting-started/quickstart-spring-boot.zh-CN.md) |
-| **接入存量 Spring Boot 3.x / Quarkus / 普通服务** | [Spring Boot 3.x 与手动 `@Bean` 接入](docs/getting-started/spring-boot-3-and-others.zh-CN.md) |
-| **搞懂 `Agent`、`AgentSession`、`SessionManager` 与 `RunContext` 怎么选** | [会话生命周期与可信上下文](docs/concepts/sessions-and-context.zh-CN.md) |
-| **把多轮对话存进 MySQL / PostgreSQL / Redis（不落本地文件）** | [自定义数据库 / Redis `SessionStore`](docs/guides/custom-session-store.zh-CN.md) |
-| **实现前端点“批准/拒绝”的跨实例人工审批接口** | [人机协同审批（实时 vs 跨重启持久化）](docs/guides/human-in-the-loop.zh-CN.md) |
-| **接入 DeepSeek、通义千问（百炼）、智谱、Ollama 或内网网关** | [模型厂商接入与容错路由速查](docs/guides/model-providers.zh-CN.md) |
-| **在 `@Tool`、`ToolSearch`、`Skills`、`CodeMode`、`Subagents` 间选型** | [工具与渐进式发现](docs/concepts/tools-and-discovery.zh-CN.md) · [多 Agent 协作模式](docs/concepts/multi-agent-patterns.zh-CN.md) |
-| **把线上翻车的会话 5 行代码变成确定性 CI 回归测试** | [单元测试、VCR 回放与 CI 评估](docs/guides/testing-and-eval.zh-CN.md) |
+```java
+Agent agent = Agent.builder(model)
+        .toolsFrom(billingTools)
+        .interceptor(Approval.durable().forDestructive().build())
+        .build();
 
-👉 完整文档中心：**[docs/README.zh-CN.md](docs/README.zh-CN.md)** · AI 编程助手快速接入索引：**[llms.txt](llms.txt)** 与 **[官方接入 `SKILL.md`](docs/skill/ji-agent/SKILL.md)**
+AgentResponse r1 = session.run("把订单 ORD-42 多扣的 49 元退掉。"); // Pod A：挂起，0 线程占用
+AgentResponse r2 = session.resume(AgentSession.ResumeInput.approve(toolCallId)).complete(); // Pod B
+```
 
----
+**百级工具与长对话上下文管道** — 在工具膨胀和超长会话场景下，保持 Prompt 精简与前缀 KV-Cache 稳定。
 
-## 架构一览与按需模块矩阵
+```java
+Agent agent = Agent.builder(primaryModel)
+        .plugin(ToolSearch.of(hundredsOfTools))                              // BM25 按需延迟发现
+        .plugin(Skills.builder().source(skillSource).build())                // agentskills.io SKILL.md
+        .plugin(CodeMode.builder().tools(readTools).sandbox(sandbox).build()) // GraalJS Promise.all
+        .interceptor(Compactor.of(fastModel).withContextWindow(128_000))     // 真实 Usage 校准两阶段压缩
+        .build();
+```
+
+**可回归评测且原生接入 IDE 的 Agent** — 将线上 JSONL 日志转为确定性 CI 门禁，接入双协议 MCP（`SESSION` + `STATELESS`），或经 ACP v1 直连 JetBrains IDE 与 Zed。
+
+```java
+SessionReplay.Slice slice = SessionReplay.fromPath(Path.of("incidents/prod-42.jsonl")).sliceLastTurn();
+Eval.suite("regression")
+        .target(agent.toBuilder().systemPrompt(newPrompt).interceptor(slice.toolInterceptor()).build())
+        .addCase(slice.toCase("prod-42", Grader.calledTool("lookupOrder"), Grader.noToolErrors()))
+        .run()
+        .assertPassRate(0.95);
+```
+
+## 架构与模块
 
 <p align="center">
   <picture>
@@ -150,22 +136,22 @@ Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
   </picture>
 </p>
 
-推荐通过 `ji-bom` 统一管理版本，按业务实际需要引入最小模块组合：
+围绕 `ji-agent-core` 的 8 个纯星型实现模块 + 1 个零源码聚合包 `ji-agent`。大多数后端服务只需引入 `ji-agent-core`。
 
-| 模块 | Artifact | 运行时依赖 | 什么时候需要引入 |
+| 模块 | Artifact | 额外运行时依赖 | 用途 |
 |---|---|---|---|
-| **Core** | `ji-agent-core` | 仅 Jackson 3 | **必选**：多模型协议、`Agent`、`AgentSession`、`Approval`、`Interceptors`、`Compactor`、`ToolSearch`、异步 `Subagents` |
-| **Workspace** | `ji-workspace` | `ji-agent-core` | 本地受限文件工具（`read`/`write`/`edit`/`grep`）、`CommandRunner` + `SandboxPolicy`、`AGENTS.md` 与带崩溃尾行自愈的本地 `JsonlSessionStore` |
-| **Agent Skills** | `ji-skills` | `ji-agent-core` + `snakeyaml-engine` 3.0+ | `agentskills.io` `SKILL.md` 三层渐进式披露（`Skills`、`SkillSources`、BM25 `search_skills`） |
-| **全家桶聚合包** | `ji-agent` | 零源码聚合 | 一键聚合 `ji-agent-core` + `ji-workspace` + `ji-skills` |
-| **Code Mode** | `ji-codemode` | `ji-agent-core` + GraalJS 25.6+ | 需要沙箱 ES2024 脚本编排工具（`Promise.all` 并发过滤，中间数据不挤占 LLM 上下文） |
-| **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | 需要连接外部 MCP Server（支持 `Stdio` / `Streamable HTTP`，`Session` + `Stateless`） |
-| **ACP** | `ji-acp` | `ji-agent-core` | 需要将你的 Java `Agent` 通过 ACP v1 接入 JetBrains IDE 或 Zed |
-| **Eval** | `ji-eval` | `ji-agent-core` | 单元测试 `MockChatModel`、VCR 录制回放、线上日志 `SessionReplay` 与 `Eval` 评测门禁 |
-| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Spring Boot 4 声明式 `ji.*` 自动装配、代理安全 `@Tool` 扫描、Fat-JAR `Skills` |
+| **Core** | `ji-agent-core` | 仅 Jackson 3 | 模型协议、`Agent`、`AgentSession`、`RunContext`、`Approval`、`Compactor`、`ToolSearch`、`Subagents` |
+| **Workspace** | `ji-workspace` | — | 受限文件工具、`CommandRunner`/`SandboxPolicy`、`AGENTS.md`、`JsonlSessionStore` |
+| **Skills** | `ji-skills` | `snakeyaml-engine` 3.0+ | `agentskills.io` `SKILL.md` 发现与 BM25 `search_skills` |
+| **聚合包** | `ji-agent` | 零源码聚合 | 聚合 `ji-agent-core` + `ji-workspace` + `ji-skills` |
+| **Code Mode** | `ji-codemode` | GraalJS 25.6+ | 沙箱 ES2024 脚本编排（`Promise.all`） |
+| **MCP** | `ji-mcp` | MCP SDK 2.2+ | MCP 客户端（`Stdio` / `Streamable HTTP`，`SESSION` + `STATELESS`） |
+| **ACP** | `ji-acp` | — | 面向 JetBrains IDE 与 Zed 的 ACP v1 stdio 服务端 |
+| **Eval** | `ji-eval` | — | `MockChatModel`、`Vcr`、`SessionReplay`、`Eval`、`Grader` |
+| **Spring Boot 4** | `ji-spring-boot-starter` | Spring Boot 4.2+ | `ji.*` 自动装配、AOP 安全 `@Tool` 扫描、Fat-JAR `Skills` |
 
 <details>
-<summary>Maven BOM 版本管理片段（<code>ji-bom</code>）</summary>
+<summary>Maven BOM（<code>ji-bom:0.6.0</code>）</summary>
 
 ```xml
 <dependencyManagement>
@@ -183,23 +169,15 @@ Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
 
 </details>
 
----
+## 文档导航
 
-## 本地一键运行示例
-
-```bash
-# 无需任何 API Key，30 秒本地体验完整 Agent 循环与 CodeMode 基准评测：
-./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.QuickstartOfflineExample
-./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.CodeModeEvalBenchmarkExample
-
-# 运行全量单测 + 15 条 ArchUnit 架构守卫 + Spotless 格式检查：
-./mvnw clean verify
-```
+- **入门**: [Java 21](docs/getting-started/quickstart-java.zh-CN.md) · [Spring Boot 4](docs/getting-started/quickstart-spring-boot.zh-CN.md) · [Spring Boot 3.x](docs/getting-started/spring-boot-3-and-others.zh-CN.md)
+- **概念**: [架构与生命周期](docs/concepts/architecture-and-modules.zh-CN.md) · [会话与 `RunContext`](docs/concepts/sessions-and-context.zh-CN.md) · [工具与发现](docs/concepts/tools-and-discovery.zh-CN.md) · [多 Agent](docs/concepts/multi-agent-patterns.zh-CN.md)
+- **指南**: [模型与容错](docs/guides/model-providers.zh-CN.md) · [自定义 `SessionStore`](docs/guides/custom-session-store.zh-CN.md) · [人机审批](docs/guides/human-in-the-loop.zh-CN.md) · [护栏与压缩](docs/guides/guardrails-and-compaction.zh-CN.md) · [Workspace / MCP / ACP](docs/guides/workspace-mcp-acp.zh-CN.md) · [测试与 Eval](docs/guides/testing-and-eval.zh-CN.md) · [上线清单](docs/guides/production-checklist.zh-CN.md)
+- **参考**: [Spring 配置](docs/reference/spring-properties.zh-CN.md) · [异常与事件](docs/reference/exceptions-and-events.zh-CN.md) · [安全模型](docs/reference/security-model.zh-CN.md) · [示例](examples/README.md) · [`llms.txt`](llms.txt) · [`SKILL.md`](docs/skill/ji-agent/SKILL.md)
 
 ---
 
-## 参与贡献、安全与开源协议
+运行 `./mvnw clean verify` 执行全部测试、15 条 ArchUnit 规则与 Spotless 检查。
 
-* **贡献指南**：见 [CONTRIBUTING.md](CONTRIBUTING.md) 与内核架构约束 [AGENTS.md](AGENTS.md)。
-* **安全边界**：见 [SECURITY.md](SECURITY.md) 与 [内置工具安全威胁模型](docs/reference/security-model.zh-CN.md)。
-* **开源协议**：基于 [MIT License](LICENSE) 开源，详见 [NOTICE](NOTICE)。核心运行时理念灵感源自 [pi (`earendil-works/pi`)](https://github.com/earendil-works/pi)，基于 Java 21 从零原生重构。
+[CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md) · [MIT License](LICENSE)（[NOTICE](NOTICE)）— 灵感源自 [pi](https://github.com/earendil-works/pi)。

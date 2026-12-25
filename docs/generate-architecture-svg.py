@@ -142,13 +142,13 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     </linearGradient>
 
     <linearGradient id="wireInEmerald" gradientUnits="userSpaceOnUse" x1="254" y1="0" x2="306" y2="0">
-      <stop offset="0%" stop-color="{t["accent_emerald"]}" stop-opacity="0.75"/>
-      <stop offset="100%" stop-color="{t["accent_cyan"]}" stop-opacity="0.95"/>
+      <stop offset="0%" stop-color="{t["accent_emerald"]}" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="{t["accent_emerald"]}" stop-opacity="0.95"/>
     </linearGradient>
 
     <linearGradient id="wireInViolet" gradientUnits="userSpaceOnUse" x1="254" y1="0" x2="306" y2="0">
-      <stop offset="0%" stop-color="{t["accent_violet"]}" stop-opacity="0.75"/>
-      <stop offset="100%" stop-color="{t["accent_cyan"]}" stop-opacity="0.95"/>
+      <stop offset="0%" stop-color="{t["accent_violet"]}" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="{t["accent_violet"]}" stop-opacity="0.95"/>
     </linearGradient>
 
     <linearGradient id="wireOutCyan" gradientUnits="userSpaceOnUse" x1="836" y1="0" x2="888" y2="0">
@@ -234,8 +234,8 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <path d="M60 129l-4 4 4 4M68 129l4 4-4 4" fill="none" stroke="{t["accent_cyan"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="85" y="137.5" font-family="{SANS}" font-size="13.5" font-weight="700" fill="{t["text_primary"]}">Java 21 SDK</text>
     <text x="52" y="169" font-family="{MONO}" font-size="10.8" fill="{t["text_secondary"]}">Agent.builder() · stream()</text>
-    <rect x="52" y="185" width="110" height="21" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
-    <text x="107" y="199" text-anchor="middle" font-family="{MONO}" font-size="9.5" font-weight="600" fill="{t["text_muted"]}">Zero Reflection</text>
+    <rect x="52" y="185" width="164" height="21" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
+    <text x="134" y="199" text-anchor="middle" font-family="{MONO}" font-size="9.5" font-weight="600" fill="{t["text_muted"]}">Record Tools · RunContext</text>
   </g>
 
   <!-- Entry Card 2: Spring Boot 4 -->
@@ -245,7 +245,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <rect x="52" y="259" width="24" height="24" rx="7" fill="{t["accent_emerald_bg"]}" stroke="{t["accent_emerald_stroke"]}" stroke-width="1"/>
     <path d="M64 265c4.5 0 6.5 3 6.5 6.5 0 3.2-2.6 5.5-6.5 5.5-2.8 0-5-1.6-5.5-4.2 1.8.8 4.4.4 6.2-1.4 1.2-1.2 1.8-2.6 1.8-4.2-2 .7-4.5 2-6.5 4.2-.6-3.7 1.3-6.4 4-6.4z" fill="none" stroke="{t["accent_emerald"]}" stroke-width="1.4" stroke-linejoin="round"/>
     <text x="85" y="275.5" font-family="{SANS}" font-size="13.5" font-weight="700" fill="{t["text_primary"]}">Spring Boot 4</text>
-    <text x="52" y="307" font-family="{MONO}" font-size="10.8" fill="{t["text_secondary"]}">ji.* config · @Tool · VThreads</text>
+    <text x="52" y="307" font-family="{MONO}" font-size="10.8" fill="{t["text_secondary"]}">ji.* · @Tool · VThreads</text>
     <rect x="52" y="323" width="152" height="21" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="128" y="337" text-anchor="middle" font-family="{MONO}" font-size="9.5" font-weight="600" fill="{t["text_muted"]}">ji-spring-boot-starter</text>
   </g>
@@ -267,12 +267,13 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <g fill="none" stroke-width="1.7" stroke-linecap="round">
     <path d="M254 163 L 306 163" stroke="url(#wireInCyan)"/>
     <path d="M254 301 L 306 301" stroke="url(#wireInEmerald)"/>
-    <path d="M254 439 C 282 439, 280 301, 306 301" stroke="url(#wireInViolet)" stroke-dasharray="4 3"/>
+    <path d="M254 439 L 306 439" stroke="url(#wireInViolet)"/>
     <circle cx="254" cy="163" r="3.2" fill="{t["accent_cyan"]}"/>
     <circle cx="254" cy="301" r="3.2" fill="{t["accent_emerald"]}"/>
     <circle cx="254" cy="439" r="3.2" fill="{t["accent_violet"]}"/>
     <circle cx="306" cy="163" r="3.6" fill="{t["accent_cyan"]}"/>
-    <circle cx="306" cy="301" r="3.6" fill="{t["accent_cyan"]}"/>
+    <circle cx="306" cy="301" r="3.6" fill="{t["accent_emerald"]}"/>
+    <circle cx="306" cy="439" r="3.6" fill="{t["accent_violet"]}"/>
   </g>
 
   <!-- ================= COLUMN 2: JI-AGENT-CORE (x=306..836, w=530) ================= -->
@@ -290,13 +291,13 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <rect x="326" y="122" width="490" height="78" rx="13" fill="{t["card_bg"]}" stroke="{t["card_stroke"]}" stroke-width="1.1"/>
   <rect x="340" y="134" width="76" height="20" rx="6" fill="{t["accent_cyan_bg"]}" stroke="{t["accent_cyan_stroke"]}" stroke-width="1"/>
   <text x="378" y="147.5" text-anchor="middle" font-family="{MONO}" font-size="10" font-weight="700" fill="{t["accent_cyan"]}">ji.session</text>
-  <text x="427" y="148.5" font-family="{SANS}" font-size="13.5" font-weight="700" fill="{t["text_primary"]}">AgentSession</text>
-  <text x="528" y="148.5" font-family="{MONO}" font-size="10.5" fill="{t["text_muted"]}">+ SessionManager</text>
+  <text x="427" y="148.5" font-family="{SANS}" font-size="13.5" font-weight="700" fill="{t["text_primary"]}">SessionManager</text>
+  <text x="545" y="148.5" font-family="{MONO}" font-size="10.5" fill="{t["text_muted"]}">+ SessionStore SPI</text>
 
   <!-- Session Feature Chips -->
   <g>
     <rect x="340" y="165" width="124" height="22" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
-    <text x="402" y="179.5" text-anchor="middle" font-family="{MONO}" font-size="10" fill="{t["text_secondary"]}">Append-Only JSONL</text>
+    <text x="402" y="179.5" text-anchor="middle" font-family="{MONO}" font-size="10" fill="{t["text_secondary"]}">Append-Only Log</text>
 
     <rect x="472" y="165" width="102" height="22" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="523" y="179.5" text-anchor="middle" font-family="{MONO}" font-size="10" fill="{t["text_secondary"]}">Checkpoint CAS</text>
@@ -348,7 +349,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   </g>
 
   <!-- Microkernel Capabilities Line -->
-  <text x="571" y="339" text-anchor="middle" font-family="{MONO}" font-size="10" fill="{t["text_secondary"]}">Parallel VThreads  ·  RAW Write Barrier  ·  Approval.durable()  ·  Handoff</text>
+  <text x="571" y="339" text-anchor="middle" font-family="{MONO}" font-size="9.5" fill="{t["text_secondary"]}">RunContext · RAW Barrier · Mid-Batch Steer · Approval.durable() · Handoff</text>
 
   <!-- Vertical Link: Microkernel <-> Middleware -->
   <line x1="571" y1="354" x2="571" y2="380" stroke="{t["accent_emerald"]}" stroke-width="1.5" stroke-dasharray="3 2.5"/>
@@ -374,7 +375,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
 
     <rect x="574" y="422" width="110" height="46" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="629" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">Compactor</text>
-    <text x="629" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">CJK-Aware</text>
+    <text x="629" y="456.5" text-anchor="middle" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">2-Stage · Usage</text>
 
     <rect x="691" y="422" width="111" height="46" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="746.5" y="441.5" text-anchor="middle" font-family="{SANS}" font-size="11.5" font-weight="700" fill="{t["text_primary"]}">Guardrails</text>
@@ -432,11 +433,11 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <text x="924" y="340" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-codemode</text>
     <text x="924" y="354" font-family="{MONO}" font-size="9.2" fill="{t["text_muted"]}">GraalJS ES2024 · Promise.all</text>
 
-    <!-- Module 2: ji-workspace / ji-skills (ji-agent umbrella) -->
+    <!-- Module 2: ji-workspace & ji-skills -->
     <rect x="902" y="366" width="216" height="36" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <circle cx="914" cy="378.5" r="3.2" fill="{t["accent_emerald"]}"/>
-    <text x="924" y="382" font-family="{MONO}" font-size="11" font-weight="700" fill="{t["text_primary"]}">ji-agent (umbrella)</text>
-    <text x="924" y="396" font-family="{MONO}" font-size="8.8" fill="{t["text_muted"]}">workspace · session-jsonl · skills</text>
+    <text x="924" y="382" font-family="{MONO}" font-size="10.2" font-weight="700" fill="{t["text_primary"]}">ji-workspace · ji-skills</text>
+    <text x="924" y="396" font-family="{MONO}" font-size="8.6" fill="{t["text_muted"]}">Files · JSONL · AGENTS.md · SKILL.md</text>
 
     <!-- Module 3: ji-mcp -->
     <rect x="902" y="408" width="216" height="36" rx="9" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>

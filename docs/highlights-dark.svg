@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1168 316" width="1168" height="316" role="img" aria-label="ji-agent dependency footprint and runtime benchmarks">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="100%" stop-color="#0d1322"/>
+    </linearGradient>
+    <linearGradient id="heroNumGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="barClassic" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="barFast" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="16%" cy="20%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="86%" cy="22%" r="45%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.9" fill="#334155" opacity="0.35"/>
+    </pattern>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="10" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas frame -->
+  <rect x="0.75" y="0.75" width="1166.5" height="314.5" rx="16" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1166" height="314" rx="16" fill="url(#dotGrid)"/>
+  <rect x="1" y="1" width="1166" height="314" rx="16" fill="url(#glowCyan)"/>
+  <rect x="1" y="1" width="1166" height="314" rx="16" fill="url(#glowViolet)"/>
+
+  <!-- LEFT PANEL: Dependency Footprint -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="28" width="500" height="260" rx="14" fill="#111827" stroke="#243044" stroke-width="1"/>
+  </g>
+  <circle cx="58" cy="54" r="3.5" fill="#38bdf8"/>
+  <text x="70" y="57.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.09em" fill="#64748b">DEPENDENCY FOOTPRINT</text>
+
+  <!-- Hero stat: 1 -->
+  <text x="52" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" fill="url(#heroNumGrad)">1</text>
+  <text x="96" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f1f5f9">runtime dependency</text>
+  <text x="96" y="113" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#94a3b8">Jackson 3 · coexists with Spring Boot 3.x</text>
+
+  <!-- Terminal tree inset -->
+  <rect x="52" y="132" width="452" height="96" rx="9" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
+  <text x="68" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">$ ./mvnw dependency:tree -pl ji-agent-core</text>
+  <text x="68" y="177" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="#f1f5f9">io.github.bubbletea007:ji-agent-core:0.6.0</text>
+  <text x="68" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="#38bdf8">\- tools.jackson.core:jackson-databind:3.3.1</text>
+  <text x="68" y="214" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">   +- jackson-annotations:2.23 · jackson-core:3.3.1</text>
+
+  <!-- Exclusion pills -->
+  <rect x="52" y="242" width="136" height="24" rx="12" fill="#0c2438" stroke="#164e63" stroke-width="1"/>
+  <text x="120" y="257.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#38bdf8">No Vendor SDKs</text>
+
+  <rect x="198" y="242" width="154" height="24" rx="12" fill="#0c2438" stroke="#164e63" stroke-width="1"/>
+  <text x="275" y="257.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#38bdf8">No OkHttp / Reactor</text>
+
+  <rect x="362" y="242" width="142" height="24" rx="12" fill="#0c2438" stroke="#164e63" stroke-width="1"/>
+  <text x="433" y="257.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#38bdf8">No SLF4J / Kotlin</text>
+
+  <!-- RIGHT PANEL: Benchmark & Guarantees -->
+  <g filter="url(#cardShadow)">
+    <rect x="552" y="28" width="588" height="260" rx="14" fill="#111827" stroke="#243044" stroke-width="1"/>
+  </g>
+  <circle cx="582" cy="54" r="3.5" fill="#34d399"/>
+  <text x="594" y="57.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.09em" fill="#64748b">CONTEXT BENCHMARK · 8-SERVICE LOG AUDIT</text>
+  <rect x="1038" y="42" width="78" height="22" rx="11" fill="#0a2720" stroke="#14533e" stroke-width="1"/>
+  <text x="1077" y="56.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34d399">-99.8%</text>
+
+  <!-- Bar 1: Classic tool loop -->
+  <text x="576" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#94a3b8">Classic tool loop</text>
+  <text x="1116" y="88" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#64748b">9 turns · 143,167 chars</text>
+  <rect x="576" y="96" width="540" height="20" rx="6" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
+  <rect x="576" y="96" width="540" height="20" rx="6" fill="url(#barClassic)"/>
+
+  <!-- Bar 2: ji-codemode (GraalJS) -->
+  <text x="576" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">ji-codemode (GraalJS ES2024)</text>
+  <text x="1116" y="139" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="700" fill="#34d399">2 turns · 267 chars</text>
+  <rect x="576" y="147" width="540" height="20" rx="6" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
+  <rect x="576" y="147" width="10" height="20" rx="5" fill="url(#barFast)"/>
+
+  <!-- Divider -->
+  <line x1="576" y1="186" x2="1116" y2="186" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Bottom stat tile 1 -->
+  <rect x="576" y="200" width="262" height="66" rx="10" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
+  <text x="594" y="236" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="28" font-weight="800" fill="#a78bfa">0</text>
+  <text x="620" y="227" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">parked threads</text>
+  <text x="620" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#64748b">Approval.durable() · CAS resume</text>
+
+  <!-- Bottom stat tile 2 -->
+  <rect x="854" y="200" width="262" height="66" rx="10" fill="#0b1220" stroke="#1f2b3f" stroke-width="1"/>
+  <text x="872" y="236" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="24" font-weight="800" fill="#34d399">15/15</text>
+  <text x="942" y="227" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">ArchUnit rules</text>
+  <text x="942" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#64748b">Acyclic DAG · 0 API leakage</text>
+</svg>
