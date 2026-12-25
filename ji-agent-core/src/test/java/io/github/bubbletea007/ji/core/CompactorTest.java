@@ -262,4 +262,52 @@ class CompactorTest {
             assertThat(attempts[0]).isEqualTo(2);
         }
     }
+
+    @Test
+    void thresholdCompactionSkipsLoneUserPrefixOnFreshToolSpikeThenPrunesOnNextTurn() {
+        FauxChatModel summarizer = new FauxChatModel().enqueueText("Should never summarize lone user prompt.");
+        String hugeOutput = "x".repeat(4_000);
+        AgentTool<Map<String, Object>> dump = AgentTool.ofMap(
+                "dump",
+                "Dump large output",
+                io.github.bubbletea007.ji.ai.Schema.object().build(),
+                true,
+                (args, ctx) -> ToolResult.text(hugeOutput));
+        FauxChatModel main = new FauxChatModel()
+                .enqueueToolCall("tc1", "dump", Map.of())
+                .enqueue(new Message.Assistant(
+                        List.of(Content.text("summary-of-dump")),
+                        "faux",
+                        "faux-model",
+                        new Usage(1_200, 20, 0, 0, 0, 1_220),
+                        StopReason.STOP,
+                        null))
+                .enqueueText("follow-up-ok");
+        // Threshold = 1200 - 300 = 900; fresh 4000-char ToolResult (~1000 tokens) spikes turn 1 call 2
+        Compactor compactor =
+                Compactor.of(summarizer, 300, 80).withContextWindow(1_200).withToolResultPruning(400);
+        Agent agent = Agent.builder(main).tool(dump).interceptor(compactor).build();
+
+        try (AgentSession session = agent.newSession("fresh-spike-1")) {
+            assertThat(session.run("call dump").text()).isEqualTo("summary-of-dump");
+            assertThat(summarizer.requests()).isEmpty();
+
+            assertThat(session.run("next question").text()).isEqualTo("follow-up-ok");
+            assertThat(summarizer.requests()).isEmpty();
+
+            Message.ToolResult sentOnTurn2 = main.requests().get(2).prompt().messages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(sentOnTurn2.text()).startsWith("[Pruned dump tool output (4000 chars)]");
+
+            Message.ToolResult persisted = session.messages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(persisted.text()).isEqualTo(hugeOutput);
+        }
+    }
 }

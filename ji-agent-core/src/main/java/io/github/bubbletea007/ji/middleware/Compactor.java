@@ -41,9 +41,14 @@ public final class Compactor implements AgentInterceptor {
     private static final ChatOptions DEFAULT_SUMMARIZER_OPTIONS =
             ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build();
     private static final String SUMMARY_SYSTEM =
-            "You summarize prior conversation history for an AI agent. Preserve key facts, "
-                    + "decisions, file paths, tool results, unresolved errors, failed attempts "
-                    + "(so the agent does not repeat them), and pending tasks concisely.";
+            "You summarize prior conversation history for an AI agent so it can continue seamlessly. "
+                    + "Organize the summary concisely under these headings (omit empty sections):\n"
+                    + "- Goal & Constraints: user objective and active requirements.\n"
+                    + "- Key Identifiers & Facts: exact codes, IDs, numbers, budgets, names, and file paths "
+                    + "(always carry forward still-relevant exact identifiers from any prior summary).\n"
+                    + "- Completed Work & Tool Results: key findings and changes already made.\n"
+                    + "- Errors & Failed Attempts: unresolved errors or approaches to avoid repeating.\n"
+                    + "- Pending Tasks: remaining work or open questions.";
 
     private record UsageAnchor(int index, Message.Assistant assistant, int anchoredTokens) {}
 
@@ -183,7 +188,7 @@ public final class Compactor implements AgentInterceptor {
 
     public List<Message> compact(List<Message> messages, String customInstructions) {
         if (messages == null || messages.size() <= 1) return messages == null ? List.of() : List.copyOf(messages);
-        Compaction compaction = buildCompaction(messages, customInstructions, null, false);
+        Compaction compaction = buildCompaction(messages, customInstructions, null, false, false);
         return compaction == null ? List.copyOf(messages) : compaction.applyTo(messages);
     }
 
@@ -192,7 +197,7 @@ public final class Compactor implements AgentInterceptor {
      * nothing to summarize.
      */
     public Optional<Compaction> summarize(List<Message> messages, String customInstructions) {
-        return Optional.ofNullable(buildCompaction(messages, customInstructions, null, false));
+        return Optional.ofNullable(buildCompaction(messages, customInstructions, null, false, false));
     }
 
     @Override
@@ -231,7 +236,7 @@ public final class Compactor implements AgentInterceptor {
             }
             if (!resolvedByPruning) {
                 call = call.compact(new Compaction.Request(Compaction.Reason.THRESHOLD, false, cancel), persisted -> {
-                    Compaction c = buildCompaction(persisted, null, cancel, false);
+                    Compaction c = buildCompaction(persisted, null, cancel, false, true);
                     if (c != null) recordPreCompactionAnchor(persisted);
                     return c;
                 });
@@ -247,7 +252,7 @@ public final class Compactor implements AgentInterceptor {
             if (isContextOverflow(error) && call.request().prompt().messages().size() > 1) {
                 ModelCall recovered =
                         call.compact(new Compaction.Request(Compaction.Reason.OVERFLOW, true, cancel), persisted -> {
-                            Compaction c = buildCompaction(persisted, null, cancel, true);
+                            Compaction c = buildCompaction(persisted, null, cancel, true, false);
                             if (c != null) recordPreCompactionAnchor(persisted);
                             return c;
                         });
@@ -367,12 +372,19 @@ public final class Compactor implements AgentInterceptor {
     }
 
     private Compaction buildCompaction(
-            List<Message> messages, String customInstructions, CancellationToken cancel, boolean forceProgress) {
+            List<Message> messages,
+            String customInstructions,
+            CancellationToken cancel,
+            boolean forceProgress,
+            boolean requireCompletedTurn) {
         if (messages == null || messages.size() <= 1) return null;
         int split = findSafeSplitIndex(messages, forceProgress);
         if (split <= 0) return null;
 
         List<Message> older = messages.subList(0, split);
+        if (requireCompletedTurn && messages.getLast() instanceof Message.ToolResult && !hasAssistantMessage(older)) {
+            return null;
+        }
         String prompt = buildPrompt(older, customInstructions);
         CancellationToken tok = cancel == null ? CancellationToken.none() : cancel;
         Message.Assistant reply = summarizer.chat(
@@ -393,6 +405,13 @@ public final class Compactor implements AgentInterceptor {
                 estimateTokens(messages),
                 reply.usage(),
                 JsonCodec.obj("provider", reply.provider(), "modelId", reply.model()));
+    }
+
+    private static boolean hasAssistantMessage(List<Message> messages) {
+        for (Message m : messages) {
+            if (m instanceof Message.Assistant) return true;
+        }
+        return false;
     }
 
     private static final Pattern OVERFLOW_PATTERN =
