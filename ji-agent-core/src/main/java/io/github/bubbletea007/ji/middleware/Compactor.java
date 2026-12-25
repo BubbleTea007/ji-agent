@@ -27,8 +27,9 @@ import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.Compaction;
 
 /**
- * Summarizes older conversation turns when context approaches the model's window limit or when
- * a provider reports context-length overflow (automatic compact-and-retry recovery).
+ * Real-{@code Usage}-calibrated, two-stage context compactor that prunes oversized older tool
+ * outputs ephemerally (Stage 1) before falling back to structured non-destructive summarization
+ * (Stage 2) as prompts approach the model's context window or report context-length overflow.
  */
 public final class Compactor implements AgentInterceptor {
     public static final int DEFAULT_RESERVE_TOKENS = 16_384;

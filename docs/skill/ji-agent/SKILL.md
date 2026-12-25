@@ -114,10 +114,9 @@ if (r1.isSuspended()) {
 
 // Later, on any pod handling POST /approve:
 AgentSession resumed = sessions.open(sessionId);
-AgentResponse r2 = resumed.resume(new AgentSession.ResumeInput(
-                List.of(),
-                Map.of(toolCallId, Approval.Decision.approved())))
+AgentResponse r2 = resumed.resume(AgentSession.ResumeInput.approve(toolCallId))
         .complete();
+// Or: .deny(toolCallId, reason) / .denyAndTerminate(toolCallId, reason) / .decisions(map) / .toolResults(list)
 ```
 
 ## 3. Common Mistakes to Avoid

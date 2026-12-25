@@ -8,7 +8,7 @@
 - **Compiler `-parameters`**: Classes declaring `@Tool` methods with parameters MUST be compiled with `-parameters` (`<parameters>true</parameters>` in `maven-compiler-plugin`; automatic in Spring Boot), or use programmatic `AgentTool.of(name, desc, InputRecord.class, (in, ctx) -> ...)`.
 - **Spring Boot 3.x vs 4.x**: Use `ji-spring-boot-starter` ONLY on Spring Boot 4.2+. On Spring Boot 3.x / Quarkus / Micronaut, depend on `ji-agent-core` directly and declare `@Bean ChatModel` + `@Bean Agent` manually.
 - **Trusted identity (`RunContext`)**: Never pass `userId` or `tenantId` as `@Tool` parameters or via `ThreadLocal`. Define `static final RunContext.Key<String> USER_ID = RunContext.Key.of("userId")`, seed `agent.stream(msg).context(USER_ID, uid)`, and declare `RunContext ctx` directly in `@Tool` method parameters (`ctx.get(USER_ID)` returns nullable `String`, NOT `Optional`).
-- **Durable approvals & DB persistence**: Use `Approval.durable().forDestructive().build()` with `SessionManager` + custom JDBC/Redis `SessionStore` (serialize records via `SessionHeader.toJson()` / `fromJson()` and `SessionEntry.toJson()` / `fromJson()` plus atomic `appendIfLeaf`). Resume via `session.resume(new AgentSession.ResumeInput(List.of(), Map.of(toolCallId, Approval.Decision.approved()))).complete()`.
+- **Durable approvals & DB persistence**: Use `Approval.durable().forDestructive().build()` with `SessionManager` + custom JDBC/Redis `SessionStore` (serialize records via `SessionHeader.toJson()` / `fromJson()` and `SessionEntry.toJson()` / `fromJson()` plus atomic `appendIfLeaf`). Resume via `session.resume(AgentSession.ResumeInput.approve(toolCallId)).complete()` (or `.deny(...)` / `.denyAndTerminate(...)` / `.decisions(...)` / `.toolResults(...)`).
 
 ## Getting Started
 
@@ -18,7 +18,7 @@
 
 ## Core Concepts & Selection Matrices
 
-- [Architecture, Modules & Lifecycle](docs/concepts/architecture-and-modules.md): 9-module star topology + `ji-agent` umbrella and `Run -> Turn -> Model -> Tool` execution loop.
+- [Architecture, Modules & Lifecycle](docs/concepts/architecture-and-modules.md): 8-implementation-module star topology + zero-source `ji-agent` umbrella and `Run -> Turn -> Model -> Tool` execution loop.
 - [Sessions & Trusted RunContext](docs/concepts/sessions-and-context.md): Stateless `Agent.run` vs `AgentSession` vs `SessionManager` vs `RunContext`.
 - [Tools & Progressive Discovery](docs/concepts/tools-and-discovery.md): Choosing `@Tool`, `AgentTool`, `ToolSearch` (BM25), `Skills` (`SKILL.md`), and `CodeMode` (GraalJS `Promise.all`).
 - [Multi-Agent Collaboration Patterns](docs/concepts/multi-agent-patterns.md): Choosing sync `agent.asTool`, sticky `Handoff.to`, and async Virtual-Thread `Subagents`.

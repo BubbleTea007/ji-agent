@@ -2,7 +2,7 @@
 
 **English** | [简体中文](exceptions-and-events.zh-CN.md) | [Docs Home](../README.md)
 
-All runtime failures in `ji-agent` surface as `JiException` (`RuntimeException`) carrying a typed `JiException.Code`, optional HTTP status, `retryable()` flag, and optional `retryAfter()` duration.
+All runtime failures in `ji-agent` surface as `JiException` (`RuntimeException`) carrying a typed `JiException.Code`, `retryable()` flag, and optional `retryAfter()` duration.
 
 ---
 

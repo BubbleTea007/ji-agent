@@ -62,7 +62,7 @@ Agent agent = Agent.builder(model)
 
 在几十轮的长会话中，`Compactor` 能在**绝不删改 `SessionStore` 底层原始历史流水**的前提下，将投影给大模型的上下文维持在窗口安全水位内：
 
-1. **预防性阈值触发**：内置精准的中文/CJK Token 估算，当历史逼近 `contextWindow - reserveTokens` 时自动调用轻量模型摘要旧消息，原样保留最近 `keepRecentTokens` 的对话（并在摘要中显式保留 `TOOL_ERROR` 失败记录，防止模型重蹈覆辙）。
+1. **基于真实 `Usage` 校准的两阶段预防性压缩**：优先使用最近一次正常模型回复的真实 `Usage` 锚点校准中文/CJK Token 估算。逼近 `contextWindow - reserveTokens` 时，**Stage 1** 先零 LLM 成本临时剪裁 `keepRecentTokens` 之外的超大旧 `ToolResult` 文本块（默认阈值 `DEFAULT_PRUNE_MIN_CHARS = 1_000`，可用 `withToolResultPruning(int)` 调整或设为 `0` 关闭）；仍超阈值才进入 **Stage 2** 调用轻量模型生成保留精确标识与 `TOOL_ERROR` 失败记录的结构化摘要，原样保留最近对话。
 2. **超长报错自愈重试**：万一估算偏差触发了模型服务端的上下文超长错误，`Compactor` 会自动强制推进压缩（含超大工具结果尾部）并无感重试当前轮次。
 
 ```java

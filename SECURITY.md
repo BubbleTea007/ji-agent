@@ -23,6 +23,6 @@ Instead, use **[GitHub Private Vulnerability Reporting](https://github.com/Bubbl
 
 When reporting, please include:
 
-1. Affected module(s) and version (e.g., `ji-agent 0.5.0`).
+1. Affected module(s) and version (e.g., `ji-agent 0.6.0`).
 2. Minimal reproduction steps or proof-of-concept test case.
 3. Expected trust boundary vs. observed behavior (referencing [docs/reference/security-model.md](docs/reference/security-model.md)).

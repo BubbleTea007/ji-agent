@@ -9,8 +9,9 @@
  *       bound under {@code ji.models}, {@code ji.agent}, {@code ji.session}, {@code ji.skills},
  *       {@code ji.workspace}, and {@code ji.mcp}.</li>
  *   <li>{@link io.github.bubbletea007.ji.spring.ModelsBuilderCustomizer},
- *       {@link io.github.bubbletea007.ji.spring.AgentBuilderCustomizer}, and
- *       {@link io.github.bubbletea007.ji.spring.SessionManagerBuilderCustomizer} — Programmatic
+ *       {@link io.github.bubbletea007.ji.spring.AgentBuilderCustomizer},
+ *       {@link io.github.bubbletea007.ji.spring.SessionManagerBuilderCustomizer}, and
+ *       {@link io.github.bubbletea007.ji.spring.McpPluginBuilderCustomizer} — Programmatic
  *       customization hooks for auto-configured beans.</li>
  * </ul>
  */

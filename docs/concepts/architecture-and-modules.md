@@ -8,7 +8,7 @@ This page explains how `ji-agent` is packaged, which Maven artifacts your applic
 
 ## 1. Which Maven Modules Do I Need?
 
-`ji-agent` uses a **9-module pure star topology** around `ji-agent-core` (plus the zero-source `ji-agent` umbrella) so a microservice never pulls in GraalJS, MCP SDK, YAML parsing, or filesystem tools unless it explicitly opts in.
+`ji-agent` uses an **8-implementation-module pure star topology** around `ji-agent-core` (plus the zero-source `ji-agent` umbrella) so a microservice never pulls in GraalJS, MCP SDK, YAML parsing, or filesystem tools unless it explicitly opts in.
 
 | Your Scenario | Maven Artifact(s) | Extra Third-Party Runtime Deps |
 |---|---|---|

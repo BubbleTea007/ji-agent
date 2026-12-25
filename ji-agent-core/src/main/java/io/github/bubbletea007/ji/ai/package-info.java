@@ -7,7 +7,7 @@
  *   <li>{@link io.github.bubbletea007.ji.ai.Models} — Fluent builders for OpenAI, OpenAI-compatible
  *       vendors (DeepSeek, Qwen, Ollama, vLLM), Anthropic, and Google Gemini.</li>
  *   <li>{@link io.github.bubbletea007.ji.ai.ChatModel} — Stateless streaming/completion contract
- *       with stream-safe {@code withRetry}, {@code withFallback}, and dynamic routing.</li>
+ *       with stream-safe {@code withRetry} and {@code withFallback}.</li>
  *   <li>{@link io.github.bubbletea007.ji.ai.Message} and {@link io.github.bubbletea007.ji.ai.Content}
  *       — Immutable conversation messages supporting text, reasoning, tool calls, images, and PDFs.</li>
  *   <li>{@link io.github.bubbletea007.ji.ai.CancellationToken} and

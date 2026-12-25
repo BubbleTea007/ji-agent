@@ -55,7 +55,7 @@ Workspace ws = Workspace.allTools(workspaceRoot)
 ```
 
 Invariants enforced by `ji-agent`:
-1. **Truthful capability declaration**: `CommandRunner.capabilities()` declares four booleans (`filesystem`, `network`, `environment`, `resource`). Returning `false` means "cannot enforce".
+1. **Truthful capability declaration**: `CommandRunner.capabilities()` declares two booleans (`filesystemIsolation`, `networkIsolation`). Returning `false` means "cannot enforce".
 2. **Fail-closed validation**: Both at assembly time and before execution, `SandboxPolicy.validate(...)` verifies the runner's capabilities. If the policy demands `NetworkAccess.DENY` or restricted filesystem roots that the runner cannot enforce, `ji-agent` throws `JiException(INVALID_CONFIG)` immediately (and never swallows `INVALID_CONFIG` into a model-visible `ToolResult.error`).
 3. **Default host runner reports all capabilities `false`**: `CommandRunner.host()` never pretends to be an OS sandbox.
 

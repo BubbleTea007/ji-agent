@@ -191,7 +191,7 @@ Import `ji-bom` to manage versions across all modules, and pull in only what you
 ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.QuickstartOfflineExample
 ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.CodeModeEvalBenchmarkExample
 
-# Run full test suite + 14 ArchUnit architecture rules + Spotless check:
+# Run full test suite + 15 ArchUnit architecture rules + Spotless check:
 ./mvnw clean verify
 ```
 

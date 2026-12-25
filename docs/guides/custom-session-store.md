@@ -14,8 +14,8 @@ For **stateless multi-pod microservices**, you should persist sessions in your d
 
 | Method | Required? | Purpose |
 |---|---|---|
-| `loadSession(sessionId)` (or `loadHeader` + `load`) | **Yes** | Load `SessionHeader` + ordered `List<SessionEntry>` in one logical read |
-| `append(sessionId, entry)` / `appendAll(sessionId, entries)` | **Yes** | Append new journal entries in order |
+| `loadSession(sessionId)` | **Yes** | Load `SessionHeader` + ordered `List<SessionEntry>` in one logical read (`load`/`loadHeader` delegate to it by default) |
+| `appendAll(sessionId, entries)` | **Yes** | Append new journal entries in order (`append` delegates to it by default) |
 | `writeHeader` / `updateHeader` | Recommended | Persist session metadata (`title`, `cwd`, `parentSession`, `metadata`) |
 | `delete(sessionId)` / `listIds()` | **Yes** | Delete a session or list known session IDs |
 | `supportsConditionalAppend()` + `appendIfLeaf(id, expectedLeafId, entries)` | **Required for `Approval.durable()`** | Atomic CAS append: succeed **only** if the current last entry ID equals `expectedLeafId` (`null` when empty) |
@@ -131,16 +131,6 @@ public final class JdbcSessionStore implements SessionStore {
             throw new IllegalStateException("Failed to load session " + sessionId, e);
         }
         return new SessionData(header, entries);
-    }
-
-    @Override
-    public List<SessionEntry> load(String sessionId) {
-        return loadSession(sessionId).entries();
-    }
-
-    @Override
-    public void append(String sessionId, SessionEntry entry) {
-        appendAll(sessionId, List.of(entry));
     }
 
     @Override

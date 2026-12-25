@@ -14,8 +14,8 @@
 
 | 方法 | 是否必选 | 职责说明 |
 |---|---|---|
-| `loadSession(sessionId)`（或 `loadHeader` + `load`） | **必选** | 一次逻辑读取返回 `SessionHeader` 与按写入顺序排列的 `List<SessionEntry>` |
-| `append` / `appendAll` | **必选** | 按顺序追加一条或多条会话日志记录 |
+| `loadSession(sessionId)` | **必选** | 一次逻辑读取返回 `SessionHeader` 与按写入顺序排列的 `List<SessionEntry>`（`load` / `loadHeader` 默认委托此方法） |
+| `appendAll(sessionId, entries)` | **必选** | 按顺序追加一条或多条会话日志记录（`append` 默认委托此方法） |
 | `writeHeader` / `updateHeader` | 推荐实现 | 保存或更新会话标题（`title`）、分叉父节点、自定义 `metadata` |
 | `delete(sessionId)` / `listIds()` | **必选** | 删除会话或列出会话 ID |
 | `supportsConditionalAppend()` + `appendIfLeaf(id, expectedLeafId, entries)` | **使用 `Approval.durable()` 时必选** | 原子乐观锁追加：**仅当**当前最后一条记录 ID 等于 `expectedLeafId`（空会话时为 `null`）时才写入并返回 `true`，防止两个 Pod 重复认领同一个审批恢复请求 |
@@ -131,16 +131,6 @@ public final class JdbcSessionStore implements SessionStore {
             throw new IllegalStateException("读取会话失败: " + sessionId, e);
         }
         return new SessionData(header, entries);
-    }
-
-    @Override
-    public List<SessionEntry> load(String sessionId) {
-        return loadSession(sessionId).entries();
-    }
-
-    @Override
-    public void append(String sessionId, SessionEntry entry) {
-        appendAll(sessionId, List.of(entry));
     }
 
     @Override
@@ -262,7 +252,7 @@ public final class JdbcSessionStore implements SessionStore {
 
 ### 在 Spring Boot 中一键接管
 
-只要在容器中注册 `@Bean SessionStore`（同时去掉 `application.yml` 中的 `ji.session.dir`），`ji-spring-boot-starter` 就会自动基于你的 `JdbcSessionStore` 装配全局 `SessionManager`，无需引入 `ji-agent` 模块！
+只要在容器中注册 `@Bean SessionStore`（同时去掉 `application.yml` 中的 `ji.session.dir`），`ji-spring-boot-starter` 就会自动基于你的 `JdbcSessionStore` 装配全局 `SessionManager`，无需引入 `ji-workspace` 或 `ji-agent` 模块！
 
 ```java
 @Bean

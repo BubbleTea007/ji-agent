@@ -128,7 +128,7 @@ public class SupportChatController {
     }
 
     public record ChatRequest(String message) {}
-    public record ChatReply(String reply, int turns, int totalTokens) {}
+    public record ChatReply(String reply, int turns, long totalTokens) {}
 
     /** 1. 同步 JSON 对话接口 */
     @PostMapping

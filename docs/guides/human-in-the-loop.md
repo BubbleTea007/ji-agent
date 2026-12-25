@@ -80,10 +80,9 @@ public ApiReply submitDecision(
                 ? Approval.Decision.approved() // Or Approval.Decision.approved(editedArgs)
                 : Approval.Decision.denied(denyReason); // Or Approval.Decision.deniedAndTerminate(denyReason)
 
-        AgentResponse res = session.resume(new AgentSession.ResumeInput(
-                        List.of(), // Optional externally executed client-side ToolResults
-                        Map.of(toolCallId, decision)))
+        AgentResponse res = session.resume(AgentSession.ResumeInput.decisions(Map.of(toolCallId, decision)))
                 .complete();
+        // Convenience factories: ResumeInput.approve(id), deny(id, reason), denyAndTerminate(id, reason), toolResults(list)
 
         if (res.isSuspended()) {
             return ApiReply.suspended(session.pendingExecution().orElseThrow().toolCalls());

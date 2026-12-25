@@ -7,8 +7,9 @@
  *   <li>{@link io.github.bubbletea007.ji.middleware.Interceptors} — Composable guardrails
  *       ({@code dynamicContext}, {@code parallelGuard}, {@code loopGuard}, {@code softLanding},
  *       {@code offloadToolOutput}, {@code cacheReadOnlyTools}, {@code limitToolConcurrency}).</li>
- *   <li>{@link io.github.bubbletea007.ji.middleware.Compactor} — CJK-aware non-destructive context
- *       summarization and overflow auto-recovery.</li>
+ *   <li>{@link io.github.bubbletea007.ji.middleware.Compactor} — CJK-aware, real-{@code Usage}-calibrated
+ *       two-stage compaction (ephemeral tool-result pruning plus non-destructive summarization) and
+ *       overflow auto-recovery.</li>
  *   <li>{@link io.github.bubbletea007.ji.middleware.ToolSearch} and
  *       {@link io.github.bubbletea007.ji.middleware.Bm25Index} — KV-cache-friendly BM25 tool lookup.</li>
  *   <li>{@link io.github.bubbletea007.ji.middleware.Subagents} — Structured async background

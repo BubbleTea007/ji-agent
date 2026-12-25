@@ -55,7 +55,7 @@ Workspace ws = Workspace.allTools(workspaceRoot)
 ```
 
 强制执行规则：
-1. **能力必须如实声明**：`capabilities()` 的四个维度（filesystem / network / environment / resource）为 `false` 表示“无法保证”，不得虚报。
+1. **能力必须如实声明**：`capabilities()` 声明两个布尔维度（`filesystemIsolation` / `networkIsolation`），为 `false` 表示“无法保证”，不得虚报。
 2. **不满足即 fail-closed**：构造期与执行期均调用 `SandboxPolicy.validate(...)`；策略要求 `network=DENY` 或文件系统根限制而 runner 不具备对应能力时，立即抛 `JiException(INVALID_CONFIG)`（运行期亦直接透传，绝不吞成模型可见的 `ToolResult.error`）。
 3. **默认 host runner 能力全为 `false`**：`CommandRunner.host()` 从不伪装成沙箱。
 

@@ -2,7 +2,7 @@
 
 [English](exceptions-and-events.md) | **简体中文** | [返回文档中心](../README.zh-CN.md)
 
-`ji-agent` 所有运行时异常统一收敛为非受检异常 `JiException`，携带强类型枚举 `JiException.Code`、HTTP 状态码（若有）、`retryable()` 可重试标识及 `retryAfter()` 退避建议时长。
+`ji-agent` 所有运行时异常统一收敛为非受检异常 `JiException`，携带强类型枚举 `JiException.Code`、`retryable()` 可重试标识及 `retryAfter()` 退避建议时长。
 
 ---
 

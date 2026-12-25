@@ -217,7 +217,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
 
     <rect x="1002" y="26" width="130" height="25" rx="12.5" fill="{t["pill_bg"]}" stroke="{t["pill_stroke"]}" stroke-width="1"/>
     <circle cx="1016" cy="38.5" r="3" fill="{t["accent_violet"]}"/>
-    <text x="1026" y="42.5" font-family="{MONO}" font-size="10.5" font-weight="600" fill="{t["text_secondary"]}">ArchUnit 14/14</text>
+    <text x="1026" y="42.5" font-family="{MONO}" font-size="10.5" font-weight="600" fill="{t["text_secondary"]}">ArchUnit 15/15</text>
   </g>
 
   <!-- Subtle Header Divider -->
@@ -245,7 +245,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
     <rect x="52" y="259" width="24" height="24" rx="7" fill="{t["accent_emerald_bg"]}" stroke="{t["accent_emerald_stroke"]}" stroke-width="1"/>
     <path d="M64 265c4.5 0 6.5 3 6.5 6.5 0 3.2-2.6 5.5-6.5 5.5-2.8 0-5-1.6-5.5-4.2 1.8.8 4.4.4 6.2-1.4 1.2-1.2 1.8-2.6 1.8-4.2-2 .7-4.5 2-6.5 4.2-.6-3.7 1.3-6.4 4-6.4z" fill="none" stroke="{t["accent_emerald"]}" stroke-width="1.4" stroke-linejoin="round"/>
     <text x="85" y="275.5" font-family="{SANS}" font-size="13.5" font-weight="700" fill="{t["text_primary"]}">Spring Boot 4</text>
-    <text x="52" y="307" font-family="{MONO}" font-size="10.8" fill="{t["text_secondary"]}">ji.* config · @Tool · OTel</text>
+    <text x="52" y="307" font-family="{MONO}" font-size="10.8" fill="{t["text_secondary"]}">ji.* config · @Tool · VThreads</text>
     <rect x="52" y="323" width="152" height="21" rx="6" fill="{t["chip_bg"]}" stroke="{t["chip_stroke"]}" stroke-width="1"/>
     <text x="128" y="337" text-anchor="middle" font-family="{MONO}" font-size="9.5" font-weight="600" fill="{t["text_muted"]}">ji-spring-boot-starter</text>
   </g>
@@ -458,7 +458,7 @@ def render(theme_name: str, t: dict[str, str]) -> str:
   <text x="100" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_primary"]}">ji.ai  -&gt;  ji.core  -&gt;  &#123; ji.session, ji.middleware &#125;</text>
 
   <line x1="476" y1="527" x2="476" y2="545" stroke="{t["frame_stroke"]}" stroke-width="1"/>
-  <text x="496" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">9+1 Modules · Zero Split Packages</text>
+  <text x="496" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">8+1 Modules · Zero Split Packages</text>
 
   <line x1="744" y1="527" x2="744" y2="545" stroke="{t["frame_stroke"]}" stroke-width="1"/>
   <text x="764" y="540" font-family="{MONO}" font-size="10.5" fill="{t["text_secondary"]}">Zero 3rd-Party API Leakage</text>

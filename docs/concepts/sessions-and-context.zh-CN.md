@@ -27,7 +27,7 @@ try (AgentSession session = agent.newSession("chat-42")) {
     session.run("帮我排查结算接口的 Top 3 性能瓶颈。");
 
     // 2. 当长任务正在另一线程执行时，支持实时注入转向指令或排队追问：
-    session.steer("先只看 PostgreSQL 锁等待问题。"); // 当前工具批一结束立即打断并按新方向执行
+    session.steer("先只看 PostgreSQL 锁等待问题。"); // 批内（串行调用间或并发屏障段间）立即打断并按新方向执行
     session.followUp("最后给出索引变更 SQL。");      // 等当前任务自然结束后自动作为下一轮输入
 
     // 3. 动态切换模型、思考深度与可见工具集（若由 SessionManager 打开，状态自动落盘）

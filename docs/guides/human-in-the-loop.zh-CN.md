@@ -80,10 +80,9 @@ public ApiReply submitDecision(
                 ? Approval.Decision.approved() // 也支持修改参数后放行：Approval.Decision.approved(editedArgs)
                 : Approval.Decision.denied(denyReason); // 若希望驳回后立刻终止整轮对话，用 deniedAndTerminate(denyReason)
 
-        AgentResponse res = session.resume(new AgentSession.ResumeInput(
-                        List.of(), // 可选：回填由前端/客户端代为执行完毕的外部 ToolResult
-                        Map.of(toolCallId, decision)))
+        AgentResponse res = session.resume(AgentSession.ResumeInput.decisions(Map.of(toolCallId, decision)))
                 .complete();
+        // 便捷工厂：ResumeInput.approve(id)、deny(id, reason)、denyAndTerminate(id, reason)、toolResults(list)
 
         if (res.isSuspended()) {
             // 若模型下一步又触发了另一个需审批工具，继续返回新的审批卡片

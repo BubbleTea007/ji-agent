@@ -20,7 +20,7 @@
 
 通过架构图与对比表，快速看懂各个核心原语的边界与选型依据：
 
-* **[架构分层、模块选型与执行生命周期](concepts/architecture-and-modules.zh-CN.md)** — 9 个实现模块 + `ji-agent` 全家桶按需选型表，以及一次请求经过 `Run → Turn → Model → Tool` 的完整流转图。
+* **[架构分层、模块选型与执行生命周期](concepts/architecture-and-modules.zh-CN.md)** — 8 个实现模块 + 零源码 `ji-agent` 聚合包按需选型表，以及一次请求经过 `Run → Turn → Model → Tool` 的完整流转图。
 * **[会话模型与可信上下文 (`RunContext`)](concepts/sessions-and-context.zh-CN.md)** — 何时用无状态 `Agent.run(...)`、内存 `AgentSession` 或持久化 `SessionManager`？如何在虚拟线程并发工具中安全传递 `userId`/`tenantId`（告别 `ThreadLocal`）？
 * **[工具开发与渐进式发现选型](concepts/tools-and-discovery.zh-CN.md)** — 一张表选对 `@Tool`、`AgentTool`、`ToolSearch`（百级工具按需检索）、`Skills`（`SKILL.md` 规范）与沙箱 `CodeMode`（GraalJS 脚本编排）。
 * **[多 Agent 协作模式选型](concepts/multi-agent-patterns.zh-CN.md)** — 同步子代理 `agent.asTool(...)`、共享历史平级交接 `Handoff.to(...)` 与异步虚拟线程 `Subagents` 的适用场景对比。

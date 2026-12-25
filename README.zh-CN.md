@@ -192,7 +192,7 @@ Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
 ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.QuickstartOfflineExample
 ./mvnw -pl examples -am test-compile exec:java -Dexec.mainClass=io.github.bubbletea007.ji.examples.CodeModeEvalBenchmarkExample
 
-# 运行全量单测 + 14 条 ArchUnit 架构守卫 + Spotless 格式检查：
+# 运行全量单测 + 15 条 ArchUnit 架构守卫 + Spotless 格式检查：
 ./mvnw clean verify
 ```
 

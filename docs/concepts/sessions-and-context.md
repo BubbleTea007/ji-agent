@@ -27,7 +27,7 @@ try (AgentSession session = agent.newSession("chat-42")) {
     session.run("List the top 3 performance bottlenecks in our checkout flow.");
 
     // 2. While a long run is executing on another thread, you can steer or queue follow-ups:
-    session.steer("Focus only on PostgreSQL lock contention."); // Interrupts right after current tool batch
+    session.steer("Focus only on PostgreSQL lock contention."); // Interrupts mid-batch between sequential calls / barrier segments
     session.followUp("Now propose index migrations.");          // Queued as the next user turn upon idle
 
     // 3. Mutate session settings dynamically (automatically persisted when backed by SessionManager)

@@ -62,7 +62,7 @@ Agent agent = Agent.builder(model)
 
 In long multi-turn sessions, `Compactor` keeps prompts within the model's context window **without deleting raw entries from your `SessionStore` journal**:
 
-1. **Proactive threshold compaction**: Triggers automatically when estimated tokens (CJK-aware) approach `contextWindow - reserveTokens`, summarizing older turns while preserving the most recent `keepRecentTokens` verbatim (including `TOOL_ERROR` markers so the agent doesn't repeat failed actions).
+1. **Two-stage proactive compaction with `Usage` calibration**: Calibrates token estimates (CJK-aware) against the last non-error assistant turn's real `Usage`. As prompts approach `contextWindow - reserveTokens`, **Stage 1** applies zero-LLM ephemeral pruning to oversized older `ToolResult` text blocks outside `keepRecentTokens` (`DEFAULT_PRUNE_MIN_CHARS = 1_000`, tunable via `withToolResultPruning(int)`). Only if still over budget does **Stage 2** invoke the summarizer model with a structured identifier-preserving prompt (preserving `TOOL_ERROR` markers so the agent doesn't repeat failed actions) while keeping recent turns verbatim.
 2. **Reactive overflow recovery**: If the provider returns a context-length-exceeded HTTP error, `Compactor` forces progressive compaction (including oversized `ToolResult` tails) and transparently retries the turn.
 
 ```java
