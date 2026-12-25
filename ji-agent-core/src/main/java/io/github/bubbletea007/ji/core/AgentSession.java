@@ -684,6 +684,10 @@ public final class AgentSession implements AgentRunner, AutoCloseable {
         if (transition != null) notifyStateListeners(transition[0], transition[1]);
     }
 
+    boolean hasPendingSteering() {
+        return !steering.isEmpty();
+    }
+
     List<Message> drainSteering() {
         return steering.drain();
     }

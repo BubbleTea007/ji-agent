@@ -4,6 +4,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 import tools.jackson.databind.JsonNode;
 
@@ -51,6 +52,12 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
         if (opts.thinkingLevel() != null) {
             body.put("reasoning", Map.of("effort", mapThinkingEffort(opts.thinkingLevel())));
         }
+        boolean includeEncryptedReasoning =
+                (opts.thinkingLevel() != null && opts.thinkingLevel().isEnabled())
+                        || (info.reasoning() && opts.thinkingLevel() != ThinkingLevel.OFF);
+        if (includeEncryptedReasoning) {
+            body.put("include", List.of("reasoning.encrypted_content"));
+        }
         if (!ctx.tools().isEmpty()) {
             body.put(
                     "tools",
@@ -69,7 +76,7 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
                     });
         }
         applyResponseFormat(body, opts.responseFormat());
-        body.put("input", mapInput(ctx));
+        body.put("input", mapInput(ctx, info.provider()));
         return body;
     }
 
@@ -97,8 +104,25 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
             case "response.function_call_arguments.done" ->
                 stream.closeTool(
                         ev.path("output_index").asInt(0), ev.path("arguments").asString(null));
-            case "response.output_item.done" ->
-                stream.closeTool(ev.path("output_index").asInt(0), null);
+            case "response.output_item.done" -> {
+                int outputIndex = ev.path("output_index").asInt(0);
+                JsonNode item = ev.path("item");
+                if ("reasoning".equals(item.path("type").asString(""))) {
+                    String encrypted = item.path("encrypted_content").asString("");
+                    if (!encrypted.isBlank()) {
+                        String sig = JsonCodec.write(encodeReasoningItem(item, encrypted));
+                        if (stream.setThinkingSignature(sig)) {
+                            stream.closeBlock(outputIndex);
+                        } else {
+                            stream.redactedThinking(sig);
+                        }
+                    } else {
+                        stream.closeBlock(outputIndex);
+                    }
+                } else {
+                    stream.closeTool(outputIndex, null);
+                }
+            }
             case "response.completed" -> {
                 captureResp(stream, ev.path("response"));
                 stream.stopStatus("completed");
@@ -170,7 +194,7 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
         body.put("text", Map.of("format", spec));
     }
 
-    private static List<Map<String, Object>> mapInput(Prompt ctx) {
+    private static List<Map<String, Object>> mapInput(Prompt ctx, String provider) {
         List<Map<String, Object>> out = new ArrayList<>();
         // Leading developer message preserves prefix KV-cache locality.
         String sys = ctx.effectiveSystemPrompt();
@@ -182,14 +206,35 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
                 case Message.System ignored -> {}
                 case Message.User u -> out.add(ProtocolSupport.mapOpenAiUser(u, OpenAiResponsesProtocol::mapParts));
                 case Message.Assistant a -> {
-                    if (!a.text().isEmpty()) out.add(Map.of("role", "assistant", "content", sanitize(a.text())));
-                    for (var tc : a.toolCalls()) {
-                        out.add(Map.of(
-                                "type", "function_call",
-                                "call_id", tc.id(),
-                                "name", tc.name(),
-                                "arguments", JsonCodec.write(tc.arguments())));
+                    boolean includeReasoning = Objects.equals(provider, a.provider());
+                    StringBuilder pendingText = new StringBuilder();
+                    for (Content block : a.content()) {
+                        switch (block) {
+                            case Content.Text t -> pendingText.append(t.text());
+                            case Content.Thinking th -> {
+                                if (!includeReasoning
+                                        || th.signature() == null
+                                        || !th.signature().startsWith("{")) {
+                                    break;
+                                }
+                                Map<String, Object> reasoningItem = decodeReasoningItem(th.signature());
+                                if (reasoningItem != null) {
+                                    flushAssistantText(out, pendingText);
+                                    out.add(reasoningItem);
+                                }
+                            }
+                            case Content.ToolCall tc -> {
+                                flushAssistantText(out, pendingText);
+                                out.add(Map.of(
+                                        "type", "function_call",
+                                        "call_id", tc.id(),
+                                        "name", tc.name(),
+                                        "arguments", JsonCodec.write(tc.arguments())));
+                            }
+                            default -> {}
+                        }
                     }
+                    flushAssistantText(out, pendingText);
                 }
                 case Message.ToolResult tr -> {
                     boolean textOnly = tr.content().stream().allMatch(Content.Text.class::isInstance);
@@ -199,6 +244,49 @@ final class OpenAiResponsesProtocol implements HttpChatModel.Protocol {
             }
         }
         return out;
+    }
+
+    private static void flushAssistantText(List<Map<String, Object>> out, StringBuilder pendingText) {
+        if (!pendingText.isEmpty()) {
+            out.add(Map.of("role", "assistant", "content", sanitize(pendingText.toString())));
+            pendingText.setLength(0);
+        }
+    }
+
+    private static Map<String, Object> encodeReasoningItem(JsonNode item, String encrypted) {
+        String id = item.path("id").asString("");
+        List<Map<String, Object>> summaryOut = new ArrayList<>();
+        JsonNode summary = item.path("summary");
+        if (summary.isArray()) {
+            for (JsonNode entry : summary) {
+                if (!entry.isObject()) continue;
+                String type = entry.path("type").asString("");
+                String text = entry.hasNonNull("text") ? entry.get("text").asString("") : null;
+                summaryOut.add(obj("type", type.isBlank() ? null : type, "text", text));
+            }
+        }
+        return obj(
+                "type",
+                "reasoning",
+                "id",
+                id.isBlank() ? null : id,
+                "summary",
+                summaryOut,
+                "encrypted_content",
+                encrypted);
+    }
+
+    private static Map<String, Object> decodeReasoningItem(String signature) {
+        Map<String, Object> parsed = JsonCodec.tryParseObject(signature);
+        if (parsed == null || !"reasoning".equals(parsed.get("type"))) return null;
+        if (!(parsed.get("encrypted_content") instanceof String enc) || enc.isBlank()) return null;
+        String id = parsed.get("id") instanceof String s && !s.isBlank() ? s : null;
+        List<?> summary = parsed.get("summary") instanceof List<?> list ? list : List.of();
+        return obj(
+                "type", "reasoning",
+                "id", id,
+                "summary", summary,
+                "encrypted_content", enc);
     }
 
     private static List<Map<String, Object>> mapParts(List<Content> content) {

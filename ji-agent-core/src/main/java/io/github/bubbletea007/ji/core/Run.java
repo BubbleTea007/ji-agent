@@ -657,7 +657,8 @@ final class Run {
                             errorHandler,
                             emit,
                             executor,
-                            resumedDecisions)
+                            resumedDecisions,
+                            resumedDecisions.isEmpty() ? session::hasPendingSteering : () -> false)
                     .run(policy.toolExecutionMode(), calls, config.parentToolCallId(), entry -> {
                         collector.onEntry(entry, outResults);
                     });

@@ -18,7 +18,7 @@ In this guide you will set up `ji-agent-core` in a standard Maven or Gradle proj
     <dependency>
       <groupId>io.github.bubbletea007</groupId>
       <artifactId>ji-bom</artifactId>
-      <version>0.5.1</version>
+      <version>0.6.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -59,7 +59,7 @@ In this guide you will set up `ji-agent-core` in a standard Maven or Gradle proj
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.bubbletea007:ji-bom:0.5.1"))
+    implementation(platform("io.github.bubbletea007:ji-bom:0.6.0"))
     implementation("io.github.bubbletea007:ji-agent-core")
     testImplementation("io.github.bubbletea007:ji-eval")
 }

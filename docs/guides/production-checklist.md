@@ -67,7 +67,7 @@ AgentInterceptor telemetry = new AgentInterceptor() {
 
 ---
 
-## 4. Known Operational Boundaries (`0.5.1`)
+## 4. Known Operational Boundaries (`0.6.0`)
 
 * **At-least-once crash recovery**: Resuming an `INTERRUPTED` session replays unpaired top-level tool calls; make side-effecting tools idempotent. Nested `ctx.callTool(...)` does not suspend (returns `ToolResult.error` if a nested tool tries to return `ToolResult.suspended`).
 * **Single-host `JsonlSessionStore` locking**: `JsonlSessionStore` uses JVM stripe locks + OS `FileChannel.lock()`. For multi-pod deployments, implement a transactional **[Database / Redis `SessionStore`](custom-session-store.md)**.

@@ -4,6 +4,13 @@ All notable changes to `ji-agent` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-25
+
+### Added
+- **OpenAI Responses stateless reasoning round-trip (`ji.ai`)**: `OpenAiResponsesProtocol` now requests `include: ["reasoning.encrypted_content"]` when reasoning is enabled, captures `encrypted_content` (plus `id` and `summary`) from `response.output_item.done` into `Content.Thinking`, and replays same-provider reasoning items chronologically in `mapInput` (ignoring Chat Completions `reasoning_content` and foreign-provider thinking blocks).
+- **Mid-batch steering interruption (`ji.core`)**: `ToolBatch` now checks `AgentSession.hasPendingSteering()` between sequential calls and between parallel-barrier segments (`i > 0`), skipping remaining unstarted calls with balanced `ToolExecutionStart`/`ToolExecutionEnd` events and `"Skipped due to queued user message."` tool results so queued steering takes effect immediately on the next turn without starving `QueueMode.ONE_AT_A_TIME` or interrupting explicitly approved durable resumes.
+- **Two-stage `Compactor` with real `Usage` anchor calibration (`ji.middleware`)**: `Compactor` now calibrates `estimateTokens(Prompt)` / `shouldCompact(Prompt, int)` using the last non-error `Message.Assistant` real `Usage` (with stale pre-compaction anchor guards), and adds Stage 1 ephemeral old `ToolResult` text pruning (`DEFAULT_PRUNE_MIN_CHARS = 1_000`, configurable via `withToolResultPruning(int)`) before escalating to Stage 2 LLM summarization or overflow recovery.
+
 ## [0.5.1] - 2026-12-24
 
 ### Fixed

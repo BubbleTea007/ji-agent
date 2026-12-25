@@ -926,6 +926,141 @@ class ProvidersTest {
         assertThat(antXHighBody).extracting("output_config").isEqualTo(Map.of("effort", "max"));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void openAiResponsesRoundTripsEncryptedReasoningAndFiltersForeignThinking() {
+        ModelInfo reasoningModel = new ModelInfo("openai", "o4-mini", 200_000, true);
+        ModelInfo plainModel = new ModelInfo("openai", "gpt-4o-mini", 128_000, false);
+        OpenAiResponsesProtocol protocol = new OpenAiResponsesProtocol(reasoningModel);
+
+        // 1. include=["reasoning.encrypted_content"] added only when reasoning is enabled or model is reasoning & not
+        // OFF
+        Map<String, Object> defaultBody =
+                protocol.buildBody(new ChatModel.Request(reasoningModel, Prompt.of("hi"), ChatOptions.defaults()));
+        assertThat(defaultBody).containsEntry("include", List.of("reasoning.encrypted_content"));
+        Map<String, Object> offBody = protocol.buildBody(new ChatModel.Request(
+                reasoningModel,
+                Prompt.of("hi"),
+                ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build()));
+        assertThat(offBody).doesNotContainKey("include");
+        Map<String, Object> plainBody = new OpenAiResponsesProtocol(plainModel)
+                .buildBody(new ChatModel.Request(plainModel, Prompt.of("hi"), ChatOptions.defaults()));
+        assertThat(plainBody).doesNotContainKey("include");
+        Map<String, Object> plainEnabledBody = new OpenAiResponsesProtocol(plainModel)
+                .buildBody(new ChatModel.Request(
+                        plainModel,
+                        Prompt.of("hi"),
+                        ChatOptions.builder().thinkingLevel(ThinkingLevel.LOW).build()));
+        assertThat(plainEnabledBody).containsEntry("include", List.of("reasoning.encrypted_content"));
+
+        // 2. Capture encrypted_content WITH streamed summary deltas (redacted=false)
+        AssistantStream withSummary = new AssistantStream("o4-mini", null);
+        protocol.onSseEvent(
+                withSummary,
+                "response.output_item.added",
+                "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}");
+        protocol.onSseEvent(
+                withSummary,
+                "response.reasoning_summary_text.delta",
+                "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"plan step\"}");
+        protocol.onSseEvent(
+                withSummary,
+                "response.output_item.done",
+                "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan step\"}],\"encrypted_content\":\"enc_blob_1\"}}");
+        protocol.onSseEvent(
+                withSummary,
+                "response.output_item.added",
+                "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\"}}");
+        protocol.onSseEvent(
+                withSummary,
+                "response.function_call_arguments.done",
+                "{\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\"arguments\":\"{\\\"k\\\":1}\"}");
+        protocol.onSseEvent(withSummary, "response.completed", "{\"type\":\"response.completed\",\"response\":{}}");
+        Message.Assistant summaryReply = withSummary.finish("openai");
+        assertThat(summaryReply.content().getFirst()).isInstanceOfSatisfying(Content.Thinking.class, th -> {
+            assertThat(th.thinking()).isEqualTo("plan step");
+            assertThat(th.redacted()).isFalse();
+            assertThat(th.signature()).contains("\"encrypted_content\":\"enc_blob_1\"");
+        });
+
+        // 3. Capture encrypted_content WITHOUT summary deltas (redacted=true)
+        AssistantStream noSummary = new AssistantStream("o4-mini", null);
+        protocol.onSseEvent(
+                noSummary,
+                "response.output_item.added",
+                "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[]}}");
+        protocol.onSseEvent(
+                noSummary,
+                "response.output_item.done",
+                "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"enc_blob_2\"}}");
+        noSummary.text("Final answer");
+        noSummary.stopStatus("completed");
+        Message.Assistant redactedReply = noSummary.finish("openai");
+        assertThat(redactedReply.content().getFirst()).isInstanceOfSatisfying(Content.Thinking.class, th -> {
+            assertThat(th.redacted()).isTrue();
+            assertThat(th.signature()).contains("\"encrypted_content\":\"enc_blob_2\"");
+        });
+
+        // 4. JsonCodec round-trip + chronological replay + ignores Chat Completions & foreign providers
+        Message.Assistant decodedSummary =
+                (Message.Assistant) JsonCodec.decodeMessage(JsonCodec.encodeMessage(summaryReply));
+        Message.Assistant chatProtocolThinking = new Message.Assistant(
+                List.of(new Content.Thinking("chat thought", "reasoning_content", false), Content.text("chat ok")),
+                "openai",
+                "o4-mini",
+                Usage.ZERO,
+                StopReason.STOP,
+                null);
+        Message.Assistant foreignThinking = new Message.Assistant(
+                List.of(
+                        new Content.Thinking(
+                                "other",
+                                "{\"type\":\"reasoning\",\"id\":\"rs_x\",\"summary\":[],\"encrypted_content\":\"enc_x\"}",
+                                true),
+                        Content.text("foreign ok")),
+                "anthropic",
+                "claude-sonnet-5-5",
+                Usage.ZERO,
+                StopReason.STOP,
+                null);
+
+        Map<String, Object> replayBody = protocol.buildBody(new ChatModel.Request(
+                reasoningModel,
+                Prompt.of(
+                        "sys",
+                        List.of(
+                                Message.user("q1"),
+                                decodedSummary,
+                                Message.toolResult("call_1", "lookup", "res", false),
+                                redactedReply,
+                                chatProtocolThinking,
+                                foreignThinking)),
+                ChatOptions.defaults()));
+        List<Map<String, Object>> input = (List<Map<String, Object>>) replayBody.get("input");
+        assertThat(input)
+                .extracting(m -> m.get("type") != null ? m.get("type") : m.get("role"))
+                .containsExactly(
+                        "developer",
+                        "user",
+                        "reasoning",
+                        "function_call",
+                        "function_call_output",
+                        "reasoning",
+                        "assistant",
+                        "assistant",
+                        "assistant");
+        assertThat(input.get(2))
+                .containsEntry("type", "reasoning")
+                .containsEntry("id", "rs_1")
+                .containsEntry("encrypted_content", "enc_blob_1")
+                .containsEntry("summary", List.of(Map.of("type", "summary_text", "text", "plan step")));
+        assertThat(input.get(5))
+                .containsEntry("type", "reasoning")
+                .containsEntry("id", "rs_2")
+                .containsEntry("encrypted_content", "enc_blob_2")
+                .containsEntry("summary", List.of());
+    }
+
     private record StalledServer(HttpServer server, ExecutorService executor) implements AutoCloseable {
         String baseUrl() {
             return "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";

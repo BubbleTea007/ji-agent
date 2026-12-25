@@ -1,9 +1,13 @@
 package io.github.bubbletea007.ji.middleware;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.regex.Pattern;
 
@@ -29,7 +33,11 @@ import io.github.bubbletea007.ji.core.Compaction;
 public final class Compactor implements AgentInterceptor {
     public static final int DEFAULT_RESERVE_TOKENS = 16_384;
     public static final int DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+    public static final int DEFAULT_PRUNE_MIN_CHARS = 1_000;
     private static final int MAX_SUMMARY_INPUT_CHARS = 120_000;
+    private static final int MAX_ANCHOR_CACHE_ENTRIES = 256;
+    private static final String SUMMARY_PREFIX = "[Conversation summary]\n";
+    private static final String PRUNED_PREFIX = "[Pruned ";
     private static final ChatOptions DEFAULT_SUMMARIZER_OPTIONS =
             ChatOptions.builder().thinkingLevel(ThinkingLevel.OFF).build();
     private static final String SUMMARY_SYSTEM =
@@ -37,42 +45,78 @@ public final class Compactor implements AgentInterceptor {
                     + "decisions, file paths, tool results, unresolved errors, failed attempts "
                     + "(so the agent does not repeat them), and pending tasks concisely.";
 
+    private record UsageAnchor(int index, Message.Assistant assistant, int anchoredTokens) {}
+
     private final ChatModel summarizer;
     private final int reserveTokens;
     private final int keepRecentTokens;
     private final int contextWindowOverride;
     private final ChatOptions summarizerOptions;
+    private final int pruneToolResultMinChars;
     private final Map<ToolDefinition, Integer> toolTokenCache = new WeakHashMap<>();
+    private final Set<Message.Assistant> prunedReplies = boundedAnchorSet();
+    private final Set<Message.Assistant> preCompactionAnchors = boundedAnchorSet();
 
     private Compactor(
             ChatModel summarizer,
             int reserveTokens,
             int keepRecentTokens,
             int contextWindowOverride,
-            ChatOptions summarizerOptions) {
+            ChatOptions summarizerOptions,
+            int pruneToolResultMinChars) {
         this.summarizer = Objects.requireNonNull(summarizer, "summarizer");
         this.reserveTokens = Math.max(0, reserveTokens);
         this.keepRecentTokens = Math.max(0, keepRecentTokens);
         this.contextWindowOverride = contextWindowOverride;
         this.summarizerOptions = summarizerOptions == null ? DEFAULT_SUMMARIZER_OPTIONS : summarizerOptions;
+        this.pruneToolResultMinChars = pruneToolResultMinChars;
+    }
+
+    private static Set<Message.Assistant> boundedAnchorSet() {
+        return Collections.synchronizedSet(Collections.newSetFromMap(new LinkedHashMap<>(16, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Message.Assistant, Boolean> eldest) {
+                return size() > MAX_ANCHOR_CACHE_ENTRIES;
+            }
+        }));
     }
 
     public static Compactor of(ChatModel summarizer) {
         return new Compactor(
-                summarizer, DEFAULT_RESERVE_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, 0, DEFAULT_SUMMARIZER_OPTIONS);
+                summarizer,
+                DEFAULT_RESERVE_TOKENS,
+                DEFAULT_KEEP_RECENT_TOKENS,
+                0,
+                DEFAULT_SUMMARIZER_OPTIONS,
+                DEFAULT_PRUNE_MIN_CHARS);
     }
 
     public static Compactor of(ChatModel summarizer, int reserveTokens, int keepRecentTokens) {
-        return new Compactor(summarizer, reserveTokens, keepRecentTokens, 0, DEFAULT_SUMMARIZER_OPTIONS);
+        return new Compactor(
+                summarizer, reserveTokens, keepRecentTokens, 0, DEFAULT_SUMMARIZER_OPTIONS, DEFAULT_PRUNE_MIN_CHARS);
     }
 
     public Compactor withContextWindow(int contextWindow) {
         if (contextWindow < 0) throw new IllegalArgumentException("contextWindow must be >= 0");
-        return new Compactor(summarizer, reserveTokens, keepRecentTokens, contextWindow, summarizerOptions);
+        return new Compactor(
+                summarizer, reserveTokens, keepRecentTokens, contextWindow, summarizerOptions, pruneToolResultMinChars);
     }
 
     public Compactor withSummarizerOptions(ChatOptions options) {
-        return new Compactor(summarizer, reserveTokens, keepRecentTokens, contextWindowOverride, options);
+        return new Compactor(
+                summarizer, reserveTokens, keepRecentTokens, contextWindowOverride, options, pruneToolResultMinChars);
+    }
+
+    /**
+     * Configures Stage 1 ephemeral pruning of oversized {@link Message.ToolResult} text blocks
+     * outside {@code keepRecentTokens} before escalating to LLM summarization ({@code 0} disables).
+     */
+    public Compactor withToolResultPruning(int minChars) {
+        if (minChars < 0) throw new IllegalArgumentException("minChars must be >= 0");
+        return new Compactor(
+                summarizer, reserveTokens, keepRecentTokens, contextWindowOverride, summarizerOptions, minChars);
     }
 
     public int estimateTokens(List<Message> messages) {
@@ -83,7 +127,17 @@ public final class Compactor implements AgentInterceptor {
 
     public int estimateTokens(Prompt prompt) {
         if (prompt == null) return 0;
-        int total = estimateTokens(prompt.messages());
+        int heuristicPrompt = heuristicPromptTokens(prompt);
+        UsageAnchor anchor = findValidUsageAnchor(prompt.messages(), heuristicPrompt);
+        return anchor == null ? heuristicPrompt : Math.max(heuristicPrompt, anchor.anchoredTokens());
+    }
+
+    private int heuristicPromptTokens(Prompt prompt) {
+        return estimateTokens(prompt.messages()) + estimatePromptOverhead(prompt);
+    }
+
+    private int estimatePromptOverhead(Prompt prompt) {
+        int total = 0;
         String sys = prompt.effectiveSystemPrompt();
         if (!sys.isEmpty()) total += estimateTextTokens(sys) + 4;
         for (ToolDefinition td : prompt.tools()) {
@@ -116,9 +170,11 @@ public final class Compactor implements AgentInterceptor {
     public boolean shouldCompact(Prompt prompt, int contextWindow) {
         if (contextWindow <= 0 || prompt == null || prompt.messages().size() <= 1) return false;
         int threshold = Math.max(1, contextWindow - reserveTokens);
-        int msgTokens = estimateTokens(prompt.messages());
-        if (msgTokens <= 0) return false;
-        return estimateTokens(prompt) >= threshold && msgTokens > keepRecentTokens;
+        int overheadTokens = estimatePromptOverhead(prompt);
+        int promptTokens = estimateTokens(prompt);
+        int calibratedMsgTokens =
+                Math.max(estimateTokens(prompt.messages()), Math.max(0, promptTokens - overheadTokens));
+        return calibratedMsgTokens > 0 && promptTokens >= threshold && calibratedMsgTokens > keepRecentTokens;
     }
 
     public List<Message> compact(List<Message> messages) {
@@ -146,24 +202,168 @@ public final class Compactor implements AgentInterceptor {
                 : call.model().info().contextWindow();
         Prompt ctx = call.request().prompt();
         CancellationToken cancel = call.cancellation();
+        boolean usedPrunedView = false;
         if (ctx.messages().size() > 1 && shouldCompact(ctx, window)) {
-            call = call.compact(
-                    new Compaction.Request(Compaction.Reason.THRESHOLD, false, cancel),
-                    persisted -> buildCompaction(persisted, null, cancel, false));
+            boolean resolvedByPruning = false;
+            if (pruneToolResultMinChars > 0) {
+                Prompt pruned = pruneOldToolResults(ctx);
+                if (pruned != null) {
+                    int threshold = Math.max(1, window - reserveTokens);
+                    int ctxHeuristic = heuristicPromptTokens(ctx);
+                    int prunedHeuristic = heuristicPromptTokens(pruned);
+                    int savedHeuristic = Math.max(0, ctxHeuristic - prunedHeuristic);
+                    UsageAnchor anchor = findValidUsageAnchor(ctx.messages(), ctxHeuristic);
+                    int afterPruneTokens;
+                    if (anchor != null && containsAnchor(prunedReplies, anchor.assistant())) {
+                        afterPruneTokens = Math.max(prunedHeuristic, anchor.anchoredTokens());
+                    } else if (anchor != null) {
+                        afterPruneTokens =
+                                Math.max(prunedHeuristic, Math.max(0, anchor.anchoredTokens() - savedHeuristic));
+                    } else {
+                        afterPruneTokens = prunedHeuristic;
+                    }
+                    if (afterPruneTokens < threshold) {
+                        call = call.withRequest(call.request().withPrompt(pruned));
+                        usedPrunedView = true;
+                        resolvedByPruning = true;
+                    }
+                }
+            }
+            if (!resolvedByPruning) {
+                call = call.compact(new Compaction.Request(Compaction.Reason.THRESHOLD, false, cancel), persisted -> {
+                    Compaction c = buildCompaction(persisted, null, cancel, false);
+                    if (c != null) recordPreCompactionAnchor(persisted);
+                    return c;
+                });
+            }
         }
         try {
-            return next.proceed(call);
+            Message.Assistant reply = next.proceed(call);
+            if (usedPrunedView && reply != null && !reply.isError()) {
+                recordAnchor(prunedReplies, reply);
+            }
+            return reply;
         } catch (JiException error) {
             if (isContextOverflow(error) && call.request().prompt().messages().size() > 1) {
-                ModelCall recovered = call.compact(
-                        new Compaction.Request(Compaction.Reason.OVERFLOW, true, cancel),
-                        persisted -> buildCompaction(persisted, null, cancel, true));
+                ModelCall recovered =
+                        call.compact(new Compaction.Request(Compaction.Reason.OVERFLOW, true, cancel), persisted -> {
+                            Compaction c = buildCompaction(persisted, null, cancel, true);
+                            if (c != null) recordPreCompactionAnchor(persisted);
+                            return c;
+                        });
                 if (recovered != call) {
                     return next.proceed(recovered);
                 }
             }
             throw error;
         }
+    }
+
+    private Prompt pruneOldToolResults(Prompt prompt) {
+        List<Message> messages = prompt.messages();
+        int keepFrom = findSafeSplitIndex(messages, false);
+        if (keepFrom <= 0) return null;
+        boolean changed = false;
+        List<Message> rewritten = new ArrayList<>(messages.size());
+        for (int i = 0; i < messages.size(); i++) {
+            Message m = messages.get(i);
+            if (i < keepFrom && m instanceof Message.ToolResult tr) {
+                boolean trChanged = false;
+                List<Content> blocks = new ArrayList<>(tr.content().size());
+                for (Content block : tr.content()) {
+                    if (block instanceof Content.Text(String text)
+                            && text.length() > pruneToolResultMinChars
+                            && !text.startsWith(PRUNED_PREFIX)) {
+                        blocks.add(Content.text(
+                                PRUNED_PREFIX + tr.toolName() + " tool output (" + text.length() + " chars)]"));
+                        trChanged = true;
+                    } else {
+                        blocks.add(block);
+                    }
+                }
+                if (trChanged) {
+                    rewritten.add(tr.withContent(blocks));
+                    changed = true;
+                } else {
+                    rewritten.add(tr);
+                }
+            } else {
+                rewritten.add(m);
+            }
+        }
+        return changed ? prompt.withMessages(rewritten) : null;
+    }
+
+    private UsageAnchor findValidUsageAnchor(List<Message> messages, int heuristicPromptTokens) {
+        if (messages == null || messages.isEmpty()) return null;
+        UsageAnchor anchor = findUsageAnchor(messages);
+        if (anchor == null) return null;
+        if (isCompactionSummary(messages.getFirst())) {
+            if (containsAnchor(preCompactionAnchors, anchor.assistant())) return null;
+            if (!hasNonTextMedia(messages) && (long) anchor.anchoredTokens() > (long) heuristicPromptTokens * 3L) {
+                return null;
+            }
+        }
+        return anchor;
+    }
+
+    private UsageAnchor findUsageAnchor(List<Message> messages) {
+        if (messages == null || messages.isEmpty()) return null;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof Message.Assistant a && !a.isError()) {
+                int anchorTokens = reportedAnchorTokens(a);
+                if (anchorTokens > 0) {
+                    long total = anchorTokens;
+                    for (int j = i + 1; j < messages.size(); j++) {
+                        total += estimateTokens(messages.get(j));
+                    }
+                    int anchored = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
+                    return new UsageAnchor(i, a, anchored);
+                }
+            }
+        }
+        return null;
+    }
+
+    private void recordPreCompactionAnchor(List<Message> messages) {
+        UsageAnchor anchor = findUsageAnchor(messages);
+        if (anchor != null) recordAnchor(preCompactionAnchors, anchor.assistant());
+    }
+
+    private static void recordAnchor(Set<Message.Assistant> cache, Message.Assistant assistant) {
+        if (assistant != null) cache.add(assistant);
+    }
+
+    private static boolean containsAnchor(Set<Message.Assistant> cache, Message.Assistant assistant) {
+        return assistant != null && cache.contains(assistant);
+    }
+
+    private static int reportedAnchorTokens(Message.Assistant a) {
+        if (a == null || a.isError() || a.usage() == null) return 0;
+        long promptTokens =
+                a.usage().input() + a.usage().cacheRead() + a.usage().cacheWrite();
+        long total =
+                promptTokens > 0 ? promptTokens + a.usage().output() : a.usage().totalTokens();
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, total));
+    }
+
+    private static boolean isCompactionSummary(Message message) {
+        return message instanceof Message.User u && u.text().startsWith(SUMMARY_PREFIX);
+    }
+
+    private static boolean hasNonTextMedia(List<Message> messages) {
+        for (Message m : messages) {
+            List<Content> blocks = switch (m) {
+                case Message.User u -> u.content();
+                case Message.Assistant a -> a.content();
+                case Message.ToolResult tr -> tr.content();
+                case Message.System ignored -> List.of();
+            };
+            for (Content b : blocks) {
+                if (b instanceof Content.Image || b instanceof Content.Document) return true;
+            }
+        }
+        return false;
     }
 
     private Compaction buildCompaction(

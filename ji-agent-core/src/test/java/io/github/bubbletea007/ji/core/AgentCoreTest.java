@@ -1291,4 +1291,205 @@ class AgentCoreTest {
             assertThat(waiterReturned.get()).isTrue();
         }
     }
+
+    @Test
+    void midBatchSteeringSkipsRemainingSequentialToolsAndReportsNextTurn() {
+        List<String> executed = new ArrayList<>();
+        AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+        AgentTool<Empty> t1 = AgentTool.of("t1", "First", Empty.class, (in, ctx) -> {
+                    executed.add("t1");
+                    sessionRef.get().steer("switch plan");
+                    return ToolResult.text("ok1");
+                })
+                .sequential();
+        AgentTool<Empty> t2 = AgentTool.of("t2", "Second", Empty.class, (in, ctx) -> {
+                    executed.add("t2");
+                    return ToolResult.text("ok2");
+                })
+                .sequential();
+        AgentTool<Empty> t3 = AgentTool.of("t3", "Third", Empty.class, (in, ctx) -> {
+                    executed.add("t3");
+                    return ToolResult.text("ok3");
+                })
+                .sequential();
+
+        FauxChatModel model = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(
+                                Content.toolCall("c1", "t1", Map.of()),
+                                Content.toolCall("c2", "t2", Map.of()),
+                                Content.toolCall("c3", "t3", Map.of())),
+                        "faux",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("switched");
+
+        Agent agent = Agent.builder(model).tool(t1).tool(t2).tool(t3).build();
+        List<AgentEvent> events = new ArrayList<>();
+        try (AgentSession session = agent.newSession("mid-batch-seq")) {
+            sessionRef.set(session);
+            AgentResponse res = session.stream("go").onEvent(events::add).complete();
+            assertThat(res.text()).isEqualTo("switched");
+            assertThat(executed).containsExactly("t1");
+
+            List<Message.ToolResult> results = session.messages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .toList();
+            assertThat(results).hasSize(3);
+            assertThat(results.get(0).isError()).isFalse();
+            assertThat(results.get(1).isError()).isTrue();
+            assertThat(results.get(1).text()).contains("Skipped due to queued user message.");
+            assertThat(results.get(2).isError()).isTrue();
+            assertThat(results.get(2).text()).contains("Skipped due to queued user message.");
+
+            assertThat(events.stream()
+                            .filter(AgentEvent.ToolExecutionStart.class::isInstance)
+                            .count())
+                    .isEqualTo(3);
+            assertThat(events.stream()
+                            .filter(AgentEvent.ToolExecutionEnd.class::isInstance)
+                            .count())
+                    .isEqualTo(3);
+
+            assertThat(model.requests().get(1).prompt().messages())
+                    .anyMatch(m -> m instanceof Message.User u && "switch plan".equals(u.text()));
+        }
+    }
+
+    @Test
+    void midBatchSteeringSkipsSubsequentParallelBarrierSegments() {
+        List<String> executed = java.util.Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+        AgentTool<Empty> read1 = AgentTool.of("read1", "Read 1", Empty.class, (in, ctx) -> {
+                    executed.add("read1");
+                    sessionRef.get().steer("stop before writes");
+                    return ToolResult.text("r1");
+                })
+                .readOnly();
+        AgentTool<Empty> read2 = AgentTool.of("read2", "Read 2", Empty.class, (in, ctx) -> {
+                    executed.add("read2");
+                    return ToolResult.text("r2");
+                })
+                .readOnly();
+        AgentTool<Empty> write1 = AgentTool.of("write1", "Write 1", Empty.class, (in, ctx) -> {
+                    executed.add("write1");
+                    return ToolResult.text("w1");
+                })
+                .sequential();
+        AgentTool<Empty> write2 = AgentTool.of("write2", "Write 2", Empty.class, (in, ctx) -> {
+                    executed.add("write2");
+                    return ToolResult.text("w2");
+                })
+                .sequential();
+
+        FauxChatModel model = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(
+                                Content.toolCall("r1", "read1", Map.of()),
+                                Content.toolCall("r2", "read2", Map.of()),
+                                Content.toolCall("w1", "write1", Map.of()),
+                                Content.toolCall("w2", "write2", Map.of())),
+                        "faux",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("stopped");
+
+        Agent agent = Agent.builder(model)
+                .tool(read1)
+                .tool(read2)
+                .tool(write1)
+                .tool(write2)
+                .build();
+        try (AgentSession session = agent.newSession("mid-batch-par")) {
+            sessionRef.set(session);
+            AgentResponse res = session.run("go");
+            assertThat(res.text()).isEqualTo("stopped");
+            assertThat(executed).containsExactlyInAnyOrder("read1", "read2");
+
+            List<Message.ToolResult> results = session.messages().stream()
+                    .filter(Message.ToolResult.class::isInstance)
+                    .map(Message.ToolResult.class::cast)
+                    .toList();
+            assertThat(results).hasSize(4);
+            assertThat(results.get(2).isError()).isTrue();
+            assertThat(results.get(2).text()).contains("Skipped due to queued user message.");
+            assertThat(results.get(3).isError()).isTrue();
+            assertThat(results.get(3).text()).contains("Skipped due to queued user message.");
+
+            assertThat(model.requests().get(1).prompt().messages())
+                    .anyMatch(m -> m instanceof Message.User u && "stop before writes".equals(u.text()));
+        }
+    }
+
+    @Test
+    void oneAtATimeSteeringDoesNotStarveFirstToolAndDurableResumeRunsApprovedCall() {
+        // 1. ONE_AT_A_TIME with 2 queued steering messages still executes tool #0 of turn 1
+        List<String> executed = new ArrayList<>();
+        AgentTool<Empty> single = AgentTool.of("single", "Single", Empty.class, (in, ctx) -> {
+            executed.add("single");
+            return ToolResult.text("done");
+        });
+        FauxChatModel steerModel = new FauxChatModel()
+                .enqueueText("init")
+                .enqueueToolCall("c1", "single", Map.of())
+                .enqueueText("after-s1-and-s2");
+        try (AgentSession session =
+                Agent.builder(steerModel).tool(single).build().newSession("no-starve")) {
+            session.steeringMode(AgentSession.QueueMode.ONE_AT_A_TIME);
+            session.run("start");
+            session.steer("S1");
+            session.steer("S2");
+            assertThat(session.resume().complete().text()).isEqualTo("after-s1-and-s2");
+            assertThat(executed).containsExactly("single");
+            assertThat(session.hasQueuedMessages()).isFalse();
+            assertThat(steerModel.requests().get(2).prompt().messages())
+                    .anyMatch(m -> m instanceof Message.User u && "S2".equals(u.text()));
+        }
+
+        // 2. Durable resume with queued steering executes approved calls before draining steering next turn
+        List<String> approvedRuns = new ArrayList<>();
+        AgentTool<Empty> d1 = AgentTool.of("d1", "Danger 1", Empty.class, (in, ctx) -> {
+                    approvedRuns.add("d1");
+                    return ToolResult.text("d1-ok");
+                })
+                .destructive();
+        AgentTool<Empty> d2 = AgentTool.of("d2", "Danger 2", Empty.class, (in, ctx) -> {
+                    approvedRuns.add("d2");
+                    return ToolResult.text("d2-ok");
+                })
+                .destructive();
+        FauxChatModel durableModel = new FauxChatModel()
+                .enqueue(new Message.Assistant(
+                        List.of(Content.toolCall("a1", "d1", Map.of()), Content.toolCall("a2", "d2", Map.of())),
+                        "faux",
+                        "m",
+                        Usage.ZERO,
+                        StopReason.TOOL_USE,
+                        null))
+                .enqueueText("resumed-and-steered");
+        Agent durableAgent = Agent.builder(durableModel)
+                .tool(d1)
+                .tool(d2)
+                .interceptor(Approval.durable().forDestructive().build())
+                .build();
+        try (io.github.bubbletea007.ji.session.SessionManager mgr = io.github.bubbletea007.ji.session.SessionManager.of(
+                        durableAgent, io.github.bubbletea007.ji.session.SessionStore.inMemory());
+                AgentSession session = mgr.open("durable-steer")) {
+            AgentResponse suspended = session.run("run dangerous");
+            assertThat(suspended.suspended()).isTrue();
+            session.steer("follow up note");
+            AgentResponse resumed = session.resume(AgentSession.ResumeInput.decisions(
+                            Map.of("a1", Approval.Decision.approved(), "a2", Approval.Decision.approved())))
+                    .complete();
+            assertThat(resumed.text()).isEqualTo("resumed-and-steered");
+            assertThat(approvedRuns).containsExactly("d1", "d2");
+            assertThat(durableModel.requests().get(1).prompt().messages())
+                    .anyMatch(m -> m instanceof Message.User u && "follow up note".equals(u.text()));
+        }
+    }
 }

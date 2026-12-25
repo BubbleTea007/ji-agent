@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
@@ -42,13 +43,16 @@ record ToolBatch(
         Consumer<Throwable> errorHandler,
         Consumer<AgentEvent> emit,
         Executor executor,
-        Map<String, Approval.Decision> resumedDecisions) {
+        Map<String, Approval.Decision> resumedDecisions,
+        BooleanSupplier steeringPending) {
 
     ToolBatch {
         resumedDecisions = resumedDecisions == null ? Map.of() : Map.copyOf(resumedDecisions);
+        steeringPending = steeringPending == null ? () -> false : steeringPending;
     }
 
     private static final int MAX_NESTING_DEPTH = 16;
+    private static final String STEERING_SKIP_REASON = "Skipped due to queued user message.";
 
     record BatchResult(Usage usage, BatchOutcome outcome) {
         BatchResult {
@@ -97,6 +101,10 @@ record ToolBatch(
         Usage usage = Usage.ZERO;
         int i = 0;
         while (i < calls.size()) {
+            if (i > 0 && steeringPending.getAsBoolean()) {
+                skipRemaining(calls, i, STEERING_SKIP_REASON, parentId, onResult);
+                return new BatchResult(usage, new BatchOutcome.Completed());
+            }
             boolean isBarrier = isSequentialTool(calls.get(i));
             int end = i + 1;
             if (!isBarrier) {
@@ -212,6 +220,10 @@ record ToolBatch(
     private BatchResult runSequential(List<Content.ToolCall> calls, String parentId, Consumer<Entry> onResult) {
         Settlement settlement = new Settlement(!calls.isEmpty());
         for (int i = 0; i < calls.size(); i++) {
+            if (i > 0 && steeringPending.getAsBoolean()) {
+                skipRemaining(calls, i, STEERING_SKIP_REASON, parentId, onResult);
+                return new BatchResult(settlement.usage, new BatchOutcome.Completed());
+            }
             Content.ToolCall c = calls.get(i);
             emit.accept(new AgentEvent.ToolExecutionStart(c, parentId));
             Entry e = executeTimed(c, declaredTools, parentId, emit, 0, cancel);
