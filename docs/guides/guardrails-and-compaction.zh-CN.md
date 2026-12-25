@@ -21,7 +21,7 @@ Agent agent = Agent.builder(model)
 
 ---
 
-## 2. 开箱即用的十种生产拦截器（`Interceptors`）
+## 2. 开箱即用的生产拦截器（`Interceptors`）
 
 所有拦截器均可通过 `.andThen(...)` 链式自由组合：
 
@@ -30,12 +30,9 @@ Agent agent = Agent.builder(model)
 | `Interceptors.dynamicContext(call -> ...)` | **动静分离保缓存**：把当前时间、轮次余量等易变信息挂在当轮请求尾部，不改 `systemPrompt`（100% 保住前缀 KV-Cache）且不污染持久化历史 |
 | `Interceptors.parallelGuard(call -> ...)` | **零延迟并行输入审核**：与大模型流式请求并发跑安全风控检查；合规请求零额外耗时，违规瞬间掐断流并抛 `Code.GUARDRAIL` |
 | `Interceptors.loopGuard(maxRepeats)` | **死循环熔断**：检测模型用完全相同的参数重复调用同一工具，超过阈值直接返回纠偏提示 |
-| `Interceptors.requireBefore("refund", "lookup")` | **时序前置守卫**：强制模型必须先调查询核实工具，才允许调写操作工具（复杂状态机可用 `toolPolicy`） |
 | `Interceptors.offloadToolOutput(maxChars, store)` | **超大返回卸载**：工具返回超过如 32KB 时自动转存外部存储/工作区文件，上下文中仅留摘要与引用指针（纯内存截断可用 `truncateToolOutput`） |
 | `Interceptors.cacheReadOnlyTools(ttl, maxEntries)` | **只读工具结果缓存**：拦截短时间内重复的只读查询（注意：多租户环境下严禁跨租户共享同一个缓存实例！） |
 | `Interceptors.softLanding(turnThreshold, timeThreshold)` | **预算软着陆**：在即将撞上 `maxTurns` 或 `runTimeout` 硬墙前自动提醒模型停止调工具并汇总当前已知结论 |
-| `Interceptors.verifyBeforeFinish(maxRetries, check)` | **完成前强制验收**：在模型准备结束回复前运行确定性校验（如语法/单测检查），不通过则打回重修 |
-| `Interceptors.escalateModel(strongModel, errorStreak)` | **动态升级强模型**：平时用高性价比轻量模型，连续发生工具错误时自动无感升级为旗舰推理模型 |
 | `Interceptors.limitToolConcurrency(maxPermits)` | **工具并发信号量限流**：限制单次并发工具数，保护下游数据库连接池不被瞬间打满 |
 
 ```java
@@ -50,10 +47,9 @@ AgentInterceptor productionStack = Interceptors.dynamicContext(
                 call -> call.inputMessages().toString().contains("DROP TABLE") ? "拦截高危 SQL 输入" : null))
         .andThen(Interceptors.truncateToolOutput(32_000))
         .andThen(Interceptors.loopGuard(3))
-        .andThen(Interceptors.softLanding(18, Duration.ofSeconds(45)))
-        .andThen(Interceptors.escalateModel(strongModel, 2));
+        .andThen(Interceptors.softLanding(18, Duration.ofSeconds(45)));
 
-Agent agent = Agent.builder(fastModel)
+Agent agent = Agent.builder(model)
         .interceptor(productionStack)
         .maxTurns(20)
         .runTimeout(Duration.ofSeconds(60))

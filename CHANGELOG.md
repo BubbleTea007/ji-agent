@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Removed
 - **`CLAUDE.md` discovery (`ji-workspace`)**: `WorkspaceResources` now loads only the standard AAIF `AGENTS.md` context file.
+- **Built-in Micrometer `Observation` auto-configuration (`ji-spring-boot-starter`)**: Removed `ObservationConfiguration` (`jiObservationInterceptor`) and `ji.agent.observation.*` (`JiProperties.ObservationProps`). Register a custom `@Bean AgentInterceptor` to emit Micrometer, OpenTelemetry, or custom metrics matching your own naming and cardinality rules.
+- **`SignalBus`, thin policy helpers, and redundant `Approval` factories (`ji.core`, `ji.middleware`)**: Removed `SignalBus`, `Interceptors.toolPolicy`, `requireBefore`, `verifyBeforeFinish`, and `escalateModel`, deduplicated `Approval.Decision.approvedWithArguments(...)` into `Approval.Decision.approved(Map<String, ?>)`, and removed `Approval.Builder.durable()` (use `Approval.durable()` or `Approval.builder(nonNullHandler)`). Compose domain-specific rules directly with `AgentInterceptor.guardTool`, `afterTurn`, and `beforeModel` / `aroundModel`.
+- **Legacy `Workspace` env getters (`ji-workspace`)**: Removed `Workspace.inheritFullBashEnv()` and `Workspace.bashEnvAllowlist()`; read these settings via `Workspace.sandboxPolicy()` (`inheritEnvironment()` / `environmentAllowlist()`).
+- **`ChatModel.dynamic(...)` (`ji.ai`)**: Removed the static routing helper (whose fixed `defaultInfo` could diverge from the routed model). Use `AgentInterceptor.beforeModel(call -> call.withModel(...))` inside `Agent`, or implement the 2-method `ChatModel` interface directly for standalone hot-swapping/routing.
 
 ## [0.5.1] - 2026-12-24
 

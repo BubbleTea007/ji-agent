@@ -33,7 +33,7 @@ Copy-pasteable recipes for real backend engineering tasks.
 
 * **[Model Providers, Gateways & Failover](guides/model-providers.md)** — OpenAI, Anthropic, Gemini, DeepSeek, Qwen (DashScope), GLM, Ollama/vLLM, custom mTLS `HttpClient`, `HttpInterceptor`, retries, and fallback chains.
 * **[Custom Database / Redis `SessionStore`](guides/custom-session-store.md)** — Persist multi-turn conversations and durable checkpoints in PostgreSQL, MySQL, or Redis in ~50 lines using `SessionEntry.toJson()` / `fromJson()`.
-* **[Human-in-the-Loop Approvals](guides/human-in-the-loop.md)** — In-memory live approvals (`SignalBus`) vs. stateless multi-pod suspend/resume (`Approval.durable()` + HTTP `/approve` endpoint).
+* **[Human-in-the-Loop Approvals](guides/human-in-the-loop.md)** — Synchronous in-process `Approval.Handler` vs. stateless multi-pod suspend/resume (`Approval.durable()` + HTTP `/approve` endpoint).
 * **[Guardrails, Budgets & Context Compaction](guides/guardrails-and-compaction.md)** — Token/turn budgets, parallel input guardrails, loop breakers, large tool output offloading, and lossless `Compactor`.
 * **[Workspace, MCP & IDE ACP Server](guides/workspace-mcp-acp.md)** — Path-confined file tools, pluggable `CommandRunner` + `SandboxPolicy`, remote MCP servers (`ji-mcp`), and JetBrains/Zed IDE integration (`ji-acp`).
 * **[Testing, VCR Replay & CI Evaluation](guides/testing-and-eval.md)** — Unit testing with `MockChatModel`, freezing HTTP/tool calls with VCR cassettes, and turning production JSONL logs into CI regression gates (`SessionReplay`).

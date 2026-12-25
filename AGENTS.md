@@ -71,7 +71,7 @@
    - **线性 Append-Only 日志 + 前缀 `fork()`**：`SessionEntry` 精简为 6 个核心变体（`Message` / `Compaction` / `State` / `Checkpoint` / `UsageRecord` / `Unknown`），`SessionHeader` 承载 `parentSessionId` / `title` / `metadata`；不再保留原地 DAG 跳转或 `SessionInterceptor`；
    - **唯一控制条目 `SessionEntry.Checkpoint`**：彻底禁止 `Custom("ji.*")` 魔法控制字符串与 `details instanceof` 控制流；恢复三态为 `IDLE / SUSPENDED / INTERRUPTED`，由 `SessionLog` raw scanner 产出 `SessionCheckpoint.View`，`ji.core.RunRecovery` 做纯分类/续跑计划。持久化是 best-effort 前缀，工具执行恢复语义是 **at-least-once**（可能重跑未配对调用），绝不承诺 exactly-once 或跨主机 fencing。
 4. **基础设施归属**：
-   - `Interceptors`、`Compactor`、`ToolSearch`、`Bm25Index`、`Subagents`、`SignalBus` 归属 `ji-agent-core` 的 `ji.middleware` 包（零新增依赖、零核心后门）；
+   - `Interceptors`、`Compactor`、`ToolSearch`、`Bm25Index`、`Subagents` 归属 `ji-agent-core` 的 `ji.middleware` 包（零新增依赖、零核心后门）；
    - `Workspace`（文件工具/命令沙箱/`AGENTS.md`）与 `JsonlSessionStore` 归属 `ji-workspace`；`Skill`/`Skills`/`SkillSources`（基于 `snakeyaml-engine`）归属 `ji-skills`；
    - `BoundedRegex` 留在 `ji.ai`（超时统一抛出 `JiException(Code.TIMEOUT)`，被 `Schema`、`StandardTools`、`Grader` 跨模块复用）；
    - `AssistantStream.closeCompletedToolsBefore` 与 `AgentStream.onToolCall` 保持现有语义；
@@ -81,7 +81,7 @@
    - MCP 工具注解默认使用 `AgentTool.Annotations.UNTRUSTED`（`readOnly=false, destructive=true, idempotent=false, openWorld=true`），仅当调用方显式 `withTrustAnnotations(true)` 或提供 `withAnnotationsMapper(...)` 时才覆盖。
 6. **Spring Boot 4 五顶层 `@AutoConfiguration` 拓扑**：
    - `JiModelsAutoConfiguration`、`JiWorkspaceAutoConfiguration`、`JiSkillsAutoConfiguration`、`JiMcpAutoConfiguration` 均声明 `before = JiAutoConfiguration.class`；
-   - `JiAutoConfiguration` 声明 `after = TaskExecutionAutoConfiguration.class` 与 `afterName = "org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration"`，直接暴露线程安全不可变单例 `Agent` Bean（按请求派生使用 `agent.toBuilder()`）、支持 `TaskDecorator` 透传的虚拟线程执行器以及 `@Order(Ordered.HIGHEST_PRECEDENCE)` 的 Micrometer `Observation` 拦截器；其嵌套 `Missing*DependencyConfiguration` 必须保持常驻 fail-fast；
+   - `JiAutoConfiguration` 声明 `after = TaskExecutionAutoConfiguration.class`，直接暴露线程安全不可变单例 `Agent` Bean（按请求派生使用 `agent.toBuilder()`）与支持 `TaskDecorator` 透传的虚拟线程执行器；其嵌套 `Missing*DependencyConfiguration` 必须保持常驻 fail-fast（指标与链路采集交由用户自定义 `AgentInterceptor` Bean）；
    - **`JiAutoConfiguration` 与 `JiProperties` 严禁 `import` 任何可选扩展模块类型**，缺依赖检查只能使用 `@ConditionalOnClass(name = "...")` 字符串，`JiProperties` 对可选模块枚举使用自有防腐枚举。
 
 ---

@@ -162,7 +162,7 @@ Agent agent = Agent.builder(model).toolsFrom(new OrderTools()).build();
 | **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | 需要连接外部 MCP Server（支持 `Stdio` / `Streamable HTTP`，`Session` + `Stateless`） |
 | **ACP** | `ji-acp` | `ji-agent-core` | 需要将你的 Java `Agent` 通过 ACP v1 接入 JetBrains IDE 或 Zed |
 | **Eval** | `ji-eval` | `ji-agent-core` | 单元测试 `MockChatModel`、VCR 录制回放、线上日志 `SessionReplay` 与 `Eval` 评测门禁 |
-| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Spring Boot 4 声明式 `ji.*` 自动装配、代理安全 `@Tool` 扫描、Fat-JAR `Skills`、Micrometer 观测 |
+| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Spring Boot 4 声明式 `ji.*` 自动装配、代理安全 `@Tool` 扫描、Fat-JAR `Skills` |
 
 <details>
 <summary>Maven BOM 版本管理片段（<code>ji-bom</code>）</summary>

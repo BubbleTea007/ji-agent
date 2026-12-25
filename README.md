@@ -161,7 +161,7 @@ Import `ji-bom` to manage versions across all modules, and pull in only what you
 | **MCP** | `ji-mcp` | `ji-agent-core` + MCP SDK 2.2+ | Connecting external MCP tool servers (`Stdio` / `Streamable HTTP`, `Session` + `Stateless`) |
 | **ACP** | `ji-acp` | `ji-agent-core` | Exposing your Java `Agent` to JetBrains IDEs & Zed over ACP v1 stdio |
 | **Eval** | `ji-eval` | `ji-agent-core` | `MockChatModel`, VCR cassette replay, production `SessionReplay`, and CI `Eval` + `Grader` suites |
-| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Declarative `ji.*` YAML auto-configuration, proxy-safe `@Tool` scanning, Fat-JAR `Skills`, Micrometer observations |
+| **Spring Boot 4** | `ji-spring-boot-starter` | `ji-agent-core` + Spring Boot 4.2+ | Declarative `ji.*` YAML auto-configuration, proxy-safe `@Tool` scanning, Fat-JAR `Skills` |
 
 <details>
 <summary>Maven BOM snippet (<code>ji-bom</code>)</summary>

@@ -97,8 +97,7 @@ public record JiProperties(
                         0,
                         null,
                         null,
-                        true,
-                        null)
+                        true)
                 : agent;
         session = session == null ? new SessionProps(null, null, false, 0, null) : session;
         workspace = workspace == null
@@ -394,13 +393,6 @@ public record JiProperties(
     }
 
     /**
-     * Micrometer Observation instrumentation settings ({@code ji.agent.observation.*}).
-     *
-     * @param enabled Enables auto-configuration of the Micrometer Observation interceptor (default true).
-     */
-    public record ObservationProps(@DefaultValue("true") boolean enabled) {}
-
-    /**
      * Agent blueprint defaults.
      *
      * @param model Target ChatModel bean name or canonical provider/modelId key.
@@ -415,7 +407,6 @@ public record JiProperties(
      * @param maxTokens Optional per-turn max output tokens.
      * @param temperature Optional sampling temperature.
      * @param scanToolBeans Auto-discovers singleton Spring beans declaring Tool methods.
-     * @param observation Micrometer Observation instrumentation settings.
      */
     public record AgentProps(
             String model,
@@ -429,13 +420,11 @@ public record JiProperties(
             @DefaultValue("0") long maxTotalTokens,
             Integer maxTokens,
             Double temperature,
-            @DefaultValue("true") boolean scanToolBeans,
-            @DefaultValue ObservationProps observation) {
+            @DefaultValue("true") boolean scanToolBeans) {
         public AgentProps {
             systemPrompt = systemPrompt == null ? "" : systemPrompt;
             toolExecutionMode = toolExecutionMode == null ? ToolExecutionMode.PARALLEL : toolExecutionMode;
             executorMode = executorMode == null ? ExecutorMode.AUTO : executorMode;
-            observation = observation == null ? new ObservationProps(true) : observation;
             if (maxTurns < 0) {
                 throw new JiConfigurationException(
                         "ji.agent.max-turns must be >= 0 (was " + maxTurns + ").",

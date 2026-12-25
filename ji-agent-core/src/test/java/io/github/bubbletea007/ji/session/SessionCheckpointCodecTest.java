@@ -25,7 +25,7 @@ class SessionCheckpointCodecTest {
                 Map.of(new UsageKey("tool:worker", "test", "worker"), new Usage(4, 2, 0, 0, 0, 6)),
                 Map.of(
                         "call-1",
-                        Approval.Decision.approvedWithArguments(Map.of("path", "a.txt")),
+                        Approval.Decision.approved(Map.of("path", "a.txt")),
                         "call-2",
                         Approval.Decision.deniedAndTerminate("not allowed")),
                 Map.of("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));

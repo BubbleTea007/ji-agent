@@ -597,7 +597,7 @@ class JiAutoConfigurationTest {
     }
 
     @Test
-    void springBoot4UpgradesPrototypeBuilderJdkProxyToolsObservationBlankPathGuardAndOverrides(@TempDir Path dir)
+    void springBoot4UpgradesPrototypeBuilderJdkProxyToolsBlankPathGuardAndOverrides(@TempDir Path dir)
             throws Exception {
         // 1. Blank ji.workspace.path / ji.session.dir with ji-agent ON classpath must NEVER mount CWD!
         runner.withBean(ChatModel.class, () -> stubModel(textReply("safe")))
@@ -618,7 +618,7 @@ class JiAutoConfigurationTest {
                     assertThat(ctx).hasSingleBean(SessionManager.class);
                 });
 
-        // 3. Prototype Agent.Builder + JDK dynamic proxy @Tool on impl class + Micrometer Observation
+        // 3. Prototype Agent.Builder + JDK dynamic proxy @Tool on impl class
         AtomicInteger proxyInvocations = new AtomicInteger();
         ProxyFactory jdkPf = new ProxyFactory(new OrderServiceImpl());
         jdkPf.setInterfaces(OrderApi.class);
@@ -627,21 +627,6 @@ class JiAutoConfigurationTest {
             return inv.proceed();
         });
         OrderApi jdkProxy = (OrderApi) jdkPf.getProxy();
-
-        List<String> observedNames = new ArrayList<>();
-        io.micrometer.observation.ObservationRegistry obsRegistry =
-                io.micrometer.observation.ObservationRegistry.create();
-        obsRegistry.observationConfig().observationHandler(new io.micrometer.observation.ObservationHandler<>() {
-            @Override
-            public boolean supportsContext(io.micrometer.observation.Observation.Context context) {
-                return true;
-            }
-
-            @Override
-            public void onStart(io.micrometer.observation.Observation.Context context) {
-                observedNames.add(context.getName());
-            }
-        });
 
         runner.withBean(
                         ChatModel.class,
@@ -659,14 +644,12 @@ class JiAutoConfigurationTest {
                     pf.setProxyTargetClass(true);
                     return (OrderServiceImpl) pf.getProxy();
                 })
-                .withBean(io.micrometer.observation.ObservationRegistry.class, () -> obsRegistry)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx).doesNotHaveBean(Agent.Builder.class);
                     Agent agent = ctx.getBean(Agent.class);
                     assertThat(agent.toBuilder().build()).isNotSameAs(agent);
                     assertThat(agent.run("status?").text()).isEqualTo("Order A-1 shipped");
-                    assertThat(observedNames).contains("ji.agent.run", "ji.agent.model", "ji.agent.tool");
                 });
 
         // Direct JDK dynamic proxy discovery via AgentTools.discover(proxy, AopUtils.getTargetClass(proxy))
@@ -723,7 +706,7 @@ class JiAutoConfigurationTest {
     }
 
     @Test
-    void virtualExecutorAutoWrapsTaskDecoratorAndObservationPropertyDisablesInterceptor() {
+    void virtualExecutorAutoWrapsTaskDecoratorAndDoesNotRegisterObservationInterceptor() {
         ThreadLocal<String> mdc = new ThreadLocal<>();
         List<String> seenContexts = new java.util.concurrent.CopyOnWriteArrayList<>();
         org.springframework.core.task.TaskDecorator decorator = runnable -> {
@@ -761,7 +744,6 @@ class JiAutoConfigurationTest {
                 .withBean(
                         io.micrometer.observation.ObservationRegistry.class,
                         io.micrometer.observation.ObservationRegistry::create)
-                .withPropertyValues("ji.agent.observation.enabled=false")
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx).doesNotHaveBean("jiObservationInterceptor");

@@ -30,12 +30,9 @@ Compose interceptors cleanly with `.andThen(...)`:
 | `Interceptors.dynamicContext(call -> ...)` | Appends volatile per-turn state (current timestamp, turn budget) to the tail of the prompt **without mutating `systemPrompt` or polluting KV-cache** |
 | `Interceptors.parallelGuard(call -> ...)` | Runs an async input/safety check concurrently with the LLM stream; zero added latency on safe requests, immediate stream cancellation + `Code.GUARDRAIL` on violation |
 | `Interceptors.loopGuard(maxRepeats)` | Detects identical repeated `(toolName, canonicalArgs)` calls and returns a corrective error before burning turns |
-| `Interceptors.requireBefore("refund", "lookup")` | Enforces temporal tool prerequisites (or custom FSM rules via `Interceptors.toolPolicy(...)`) |
 | `Interceptors.offloadToolOutput(maxChars, store)` | Offloads huge tool payloads (e.g. >32 KB logs) to external storage/files and leaves a compact summary + pointer in context (or use `truncateToolOutput(maxChars)`) |
 | `Interceptors.cacheReadOnlyTools(ttl, maxEntries)` | Caches `readOnly` tool results per session/instance (never share a single cache instance across tenants!) |
 | `Interceptors.softLanding(turnThreshold, timeThreshold)` | Injects a wrap-up hint before hitting hard `maxTurns`/`runTimeout` so the agent summarizes gracefully instead of throwing `BUDGET_EXCEEDED` |
-| `Interceptors.verifyBeforeFinish(maxRetries, check)` | Prevents premature completion until a deterministic verifier (e.g. tests or schema check) passes |
-| `Interceptors.escalateModel(strongModel, errorStreak)` | Automatically upgrades from a fast model to a frontier model after consecutive tool errors |
 | `Interceptors.limitToolConcurrency(maxPermits)` | Caps concurrent Virtual-Thread tool executions to protect downstream DB connection pools |
 
 ```java
@@ -50,10 +47,9 @@ AgentInterceptor productionStack = Interceptors.dynamicContext(
                 call -> call.inputMessages().toString().contains("DROP TABLE") ? "Blocked destructive SQL" : null))
         .andThen(Interceptors.truncateToolOutput(32_000))
         .andThen(Interceptors.loopGuard(3))
-        .andThen(Interceptors.softLanding(18, Duration.ofSeconds(45)))
-        .andThen(Interceptors.escalateModel(strongModel, 2));
+        .andThen(Interceptors.softLanding(18, Duration.ofSeconds(45)));
 
-Agent agent = Agent.builder(fastModel)
+Agent agent = Agent.builder(model)
         .interceptor(productionStack)
         .maxTurns(20)
         .runTimeout(Duration.ofSeconds(60))

@@ -3,7 +3,6 @@ package io.github.bubbletea007.ji.workspace;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 import io.github.bubbletea007.ji.ai.JiException;
@@ -86,14 +85,6 @@ public final class Workspace implements AgentPlugin {
 
     public boolean loadResources() {
         return config.loadResources();
-    }
-
-    public boolean inheritFullBashEnv() {
-        return config.sandboxPolicy().inheritEnvironment();
-    }
-
-    public Set<String> bashEnvAllowlist() {
-        return config.sandboxPolicy().environmentAllowlist();
     }
 
     public CommandRunner commandRunner() {

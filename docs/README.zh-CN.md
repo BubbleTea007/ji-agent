@@ -33,7 +33,7 @@
 
 * **[大模型厂商接入、企业网关与容错路由](guides/model-providers.zh-CN.md)** — OpenAI、Anthropic、Gemini，以及 **DeepSeek、阿里云百炼（通义千问）、智谱 GLM、Kimi、本地 Ollama/vLLM**、内网 mTLS `HttpClient`、动态 Token 注入与重试降级链。
 * **[自定义数据库 / Redis 会话存储 (`SessionStore`)](guides/custom-session-store.zh-CN.md)** — 不落本地文件！利用零反射 `SessionEntry.toJson()` / `fromJson()`，用 ~50 行代码将会话与检查点存入 PostgreSQL / MySQL / Redis。
-* **[人机协同审批实战 (`Approval`)](guides/human-in-the-loop.zh-CN.md)** — 单机实时审批（`SignalBus`）vs 无状态多实例微服务跨重启挂起与 HTTP `/approve` 恢复接口（`Approval.durable()`）。
+* **[人机协同审批实战 (`Approval`)](guides/human-in-the-loop.zh-CN.md)** — 进程内同步审批（`Approval.Handler`）vs 无状态多实例微服务跨重启挂起与 HTTP `/approve` 恢复接口（`Approval.durable()`）。
 * **[运行护栏、预算控制与无损上下文压缩](guides/guardrails-and-compaction.zh-CN.md)** — Token/轮次硬预算、并行输入护栏、死循环熔断、超大工具输出卸载与 `Compactor` 自动摘要压缩。
 * **[工作区文件沙箱、MCP 客户端与 IDE ACP 接入](guides/workspace-mcp-acp.zh-CN.md)** — 受限文件工具、插拔容器级 `CommandRunner` + `SandboxPolicy`、连接外部 MCP Server（`ji-mcp`）以及接入 JetBrains / Zed IDE（`ji-acp`）。
 * **[单元测试、VCR 录制回放与 CI 评估门禁](guides/testing-and-eval.zh-CN.md)** — 用 `MockChatModel` 写零网络单测、用 VCR 冻结模型与工具 I/O、用 `SessionReplay` 把线上故障 JSONL 5 行代码变成 CI 回归用例。

@@ -1,6 +1,6 @@
 /**
  * Declarative Spring Boot 4 auto-configuration ({@code ji.*}), AOP-proxy-safe {@code @Tool} bean
- * scanning, Fat-JAR {@code Skills} discovery, Micrometer observations, and actionable startup
+ * scanning, Fat-JAR {@code Skills} discovery, and actionable startup
  * failure diagnostics.
  *
  * <h2>Primary Entry Points</h2>

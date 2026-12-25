@@ -108,15 +108,17 @@ ChatModel traced = Models.compatible("corp-gw", "https://llm-gw.internal.example
 ```java
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.RetryPolicy;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
 
 // 1. 指数退避重试 + 跨厂商有序主备降级：
 ChatModel resilient = primaryDeepSeek
         .withRetry(RetryPolicy.of(2))
         .withFallback(backupQwen, backupOpenAi);
 
-// 2. 按对话长度或复杂度动态路由物理模型：
-ChatModel router = ChatModel.dynamic(primaryDeepSeek.info(), req ->
-        req.prompt().messages().size() > 12 ? strongModel : fastModel);
+// 2. 在 Agent 内按对话长度、复杂度或 RunContext 动态路由物理模型：
+AgentInterceptor router = AgentInterceptor.beforeModel(call ->
+        call.request().prompt().messages().size() > 12 ? call.withModel(strongModel) : call);
+// 脱离 Agent 直接调用 ji.ai 时，在调用点选模型或直接实现仅 2 个方法的 ChatModel 接口。
 
 // 3. 注册到 ModelRegistry 供持久化 SessionManager 跨重启恢复模型状态：
 ModelRegistry registry = ModelRegistry.of(primaryDeepSeek, backupQwen, fastModel);

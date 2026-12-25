@@ -19,8 +19,7 @@
 
 ## 2. 可观测性接入（Micrometer 与 OpenTelemetry）
 
-* **Spring Boot 4 自动埋点**：当类路径存在 `ObservationRegistry`（如引入 `spring-boot-starter-actuator`）时，`ji-spring-boot-starter` 会以 `@Order(Ordered.HIGHEST_PRECEDENCE)` 自动注册 **`ji.agent.run`**、**`ji.agent.model`** 与 **`ji.agent.tool`** 三层观测指标与 Trace Span（可通过 `ji.agent.observation.enabled: false` 关闭）。
-* **通用 OpenTelemetry / 自定义监控桥接**：在任意框架中注册一个 `AgentInterceptor`，即可直接采集内核零依赖统计的 TTFT 首字延迟、分项 Token 账单与 KV-Cache 命中率：
+* **自定义监控 / 链路桥接（全框架通用）**：`ji-agent` 不内置指标与 Trace 自动埋点，由应用按自家规范完全掌控 Span 命名、标签基数与脱敏规则。注册一个 `AgentInterceptor`（在 Spring Boot 中声明为 `@Bean AgentInterceptor`），即可直接采集内核零依赖统计的 TTFT 首字延迟、分项 Token 账单与 KV-Cache 命中率：
 
 ```java
 import io.github.bubbletea007.ji.ai.Chain;

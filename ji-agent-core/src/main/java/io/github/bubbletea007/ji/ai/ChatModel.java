@@ -201,26 +201,4 @@ public interface ChatModel {
             }
         };
     }
-
-    /** Dynamically resolves a {@link ChatModel} per request (for multi-tenant or hot-swapped routing). */
-    static ChatModel dynamic(ModelInfo defaultInfo, java.util.function.Function<Request, ChatModel> router) {
-        Objects.requireNonNull(defaultInfo, "defaultInfo");
-        Objects.requireNonNull(router, "router");
-        return new ChatModel() {
-            @Override
-            public ModelInfo info() {
-                return defaultInfo;
-            }
-
-            @Override
-            public Message.Assistant chat(
-                    Request request, CancellationToken cancellation, Consumer<AssistantEvent> onEvent) {
-                ChatModel target = Objects.requireNonNull(router.apply(request), "router returned null ChatModel");
-                return target.chat(
-                        new Request(target.info(), request.prompt(), request.options(), request.sessionId()),
-                        cancellation,
-                        onEvent);
-            }
-        };
-    }
 }

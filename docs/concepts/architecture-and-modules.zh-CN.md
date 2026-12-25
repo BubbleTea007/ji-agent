@@ -46,7 +46,7 @@ flowchart TD
     Caller["调用入口: agent.stream(prompt).complete()"]
     IRun["1. interceptRun (总预算控制、分布式追踪根 Span、并行输入安全护栏)"]
     ITurn["2. interceptTurn (轮次递增、Compactor 上下文压缩检查、softLanding 软着陆)"]
-    IModel["3. interceptModel (挂载动态尾部上下文、连续报错升级强模型、HTTP/2 SSE 流式请求)"]
+    IModel["3. interceptModel (挂载动态尾部上下文、HTTP/2 SSE 流式请求)"]
     CheckTools{"模型回复是否包含<br/>工具调用?"}
     Batch["ToolBatch 虚拟线程并发调度器<br/>只读/非破坏性工具分段并发执行;<br/>destructive 破坏性工具自动形成写后读串行屏障"]
     ITool["4. interceptTool (Approval 人工审批、死循环拦截、只读缓存、超大输出卸载)"]

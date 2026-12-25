@@ -110,15 +110,17 @@ ChatModel traced = Models.compatible("corp-gw", "https://llm-gw.internal.example
 ```java
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.ai.RetryPolicy;
+import io.github.bubbletea007.ji.core.AgentInterceptor;
 
 // 1. Exponential backoff (honoring server Retry-After headers) + ordered multi-vendor failover:
 ChatModel resilient = primaryModel
         .withRetry(RetryPolicy.of(2))
         .withFallback(backupClaude, backupGemini);
 
-// 2. Dynamic per-turn routing (e.g. route long conversations to a larger model):
-ChatModel router = ChatModel.dynamic(primaryModel.info(), req ->
-        req.prompt().messages().size() > 12 ? strongModel : fastModel);
+// 2. Dynamic per-turn or multi-tenant routing inside Agent (with full RunContext access):
+AgentInterceptor router = AgentInterceptor.beforeModel(call ->
+        call.request().prompt().messages().size() > 12 ? call.withModel(strongModel) : call);
+// Outside Agent, pick the ChatModel directly at the call site or wrap the 2-method ChatModel interface.
 
 // 3. Register models so durable SessionManager can restore model selection across restarts:
 ModelRegistry registry = ModelRegistry.of(primaryModel, backupClaude, fastModel);

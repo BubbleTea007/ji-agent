@@ -44,8 +44,6 @@ ji:
     max-tokens: 4096
     temperature: 0.2
     scan-tool-beans: true                  # Auto-scan singleton @Tool beans (default true)
-    observation:
-      enabled: true                        # Auto-register Micrometer Observation interceptor (default true)
   session:
     dir: ./sessions                        # Requires ji-workspace (or ji-agent); omit when providing a custom @Bean SessionStore
     cwd: ./workspace                       # Defaults to ji.workspace.path
@@ -101,7 +99,6 @@ ji:
 | `SessionManager` | Registered when a unique `Agent` and `SessionStore` exist (`JsonlSessionStore` from `ji.session.dir` or your custom `@Bean SessionStore`); customized via `SessionManagerBuilderCustomizer` |
 | `Workspace` / `JsonlSessionStore` / `Skills` | Independent optional auto-configurations (`ji-workspace` and `ji-skills`, or bundled via `ji-agent`); `Workspace` consumes custom `CommandRunner` & `SandboxPolicy` beans |
 | `McpPlugin` | Active when `ji.mcp.servers.*` is non-empty (`ji-mcp` required); customized via `McpPluginBuilderCustomizer` |
-| Micrometer `AgentInterceptor` | Active at `@Order(Ordered.HIGHEST_PRECEDENCE)` when `ObservationRegistry` is present and `ji.agent.observation.enabled=true` |
 
 > **Fail-Fast Diagnostics**: If you configure `ji.workspace.path`, `ji.session.dir`, `ji.skills.locations`, or `ji.mcp.servers.*` without adding the corresponding optional module (`ji-workspace`, `ji-skills`, `ji-mcp`, or the `ji-agent` umbrella) to `pom.xml`, startup fails immediately via `JiFailureAnalyzer` with the exact Maven `<dependency>` snippet to paste.
 

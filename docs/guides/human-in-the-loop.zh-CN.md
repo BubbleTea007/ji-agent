@@ -1,4 +1,4 @@
-# 人机协同审批实战（`Approval`、`SignalBus` 与跨实例 `ResumeInput`）
+# 人机协同审批实战（`Approval.durable()` 与 `Approval.Handler`）
 
 [English](human-in-the-loop.md) | **简体中文** | [返回文档中心](../README.zh-CN.md)
 
@@ -8,12 +8,12 @@
 
 ## 1. 两种审批模式怎么选？
 
-| 对比维度 | 模式 A：单机实时审批（`SignalBus`） | 模式 B：持久化挂起恢复（`Approval.durable()`） |
+| 对比维度 | 模式 A：进程内同步审批（`Approval.Handler`） | 模式 B：持久化挂起恢复（`Approval.durable()`） |
 |---|---|---|
-| **等待期间资源占用** | 虚拟线程在内存挂起等待（有超时上限） | **立即结束本次调用返回**（`res.isSuspended() == true`），**零挂起线程** |
-| **支持审批耗时几小时 / 服务重启不丢？** | 否（仅限单 JVM 内存） | **是** —— 挂起现场作为 `SessionEntry.Checkpoint` 落盘到 `SessionStore` |
+| **等待期间资源占用** | 在当前虚拟线程直接调用 `handler.review(req, cancel)` | **立即结束本次调用返回**（`res.isSuspended() == true`），**零挂起线程** |
+| **支持审批耗时几小时 / 服务重启不丢？** | 否（仅限当前 JVM 栈帧） | **是** —— 挂起现场作为 `SessionEntry.Checkpoint` 落盘到 `SessionStore` |
 | **支持 Kubernetes 多 Pod 无状态负载均衡？** | 需要网关把审批回调路由回原 JVM | **原生支持** —— 任意共享同一数据库 `SessionStore` 的 Pod 都能通过乐观锁恢复执行 |
-| **适用场景** | CLI 终端确认、桌面客户端、IDE 插件 | Web HTTP 接口、飞书/钉钉/企微审批卡片回调、工单流转系统 |
+| **适用场景** | CLI 终端确认、桌面客户端、IDE ACP 插件、`CodeMode` 嵌套调用 | Web HTTP 接口、飞书/钉钉/企微审批卡片回调、工单流转系统 |
 
 ---
 
@@ -77,7 +77,7 @@ public ApiReply submitDecision(
     AgentSession session = sessions.open(sessionId);
     try {
         Approval.Decision decision = approved
-                ? Approval.Decision.approved() // 也支持修改参数后放行：Approval.Decision.approvedWithArguments(editedArgs)
+                ? Approval.Decision.approved() // 也支持修改参数后放行：Approval.Decision.approved(editedArgs)
                 : Approval.Decision.denied(denyReason); // 若希望驳回后立刻终止整轮对话，用 deniedAndTerminate(denyReason)
 
         AgentResponse res = session.resume(new AgentSession.ResumeInput(
@@ -106,25 +106,22 @@ public ApiReply submitDecision(
 
 ---
 
-## 3. 模式 A：单进程实时审批（`SignalBus`）
+## 3. 模式 A：进程内同步审批（`Approval.Handler`）
 
-对于桌面应用、CLI 或单节点 WebSocket 实时弹窗（几秒内用户在页面点确认）：
+对于 CLI 终端、桌面应用、IDE ACP 插件或 `CodeMode` 嵌套脚本（调用栈保留在内存中）：
 
 ```java
-import java.time.Duration;
-import io.github.bubbletea007.ji.middleware.SignalBus;
+import io.github.bubbletea007.ji.core.Approval;
 
-SignalBus bus = new SignalBus();
-
-Approval liveApproval = Approval.builder(
-                bus.approvalHandler(
-                        req -> pushToWebSocket(req.requestId(), req.toolName(), req.arguments()),
-                        Duration.ofMinutes(3)))
+Approval liveApproval = Approval.builder((req, cancel) -> {
+            // CLI/桌面可直接同步询问；若对接异步 UI 回调，只需在通知前端前先注册
+            // Map<String, CompletableFuture<Approval.Decision>>，再用 cancel.await(future) 等待。
+            return promptUser(req.toolName(), req.arguments())
+                    ? Approval.Decision.approved()
+                    : Approval.Decision.denied("用户拒绝执行");
+        })
         .forDestructive()
         .build();
-
-// WebSocket 收到前端传回的确认消息后唤醒等待中的虚拟线程：
-bus.decideApproval(requestId, Approval.Decision.approved());
 ```
 
 ---

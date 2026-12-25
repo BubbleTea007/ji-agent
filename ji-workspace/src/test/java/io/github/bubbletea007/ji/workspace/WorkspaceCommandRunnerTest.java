@@ -68,12 +68,11 @@ class WorkspaceCommandRunnerTest {
         SandboxPolicy policy = SandboxPolicy.host().withEnvironment(true, List.of("CUSTOM_SECRET"));
         Workspace bundle = Workspace.allTools(workspace).withSandboxPolicy(policy);
 
-        assertThat(bundle.inheritFullBashEnv()).isTrue();
-        assertThat(bundle.bashEnvAllowlist()).contains("CUSTOM_SECRET");
         assertThat(bundle.sandboxPolicy().inheritEnvironment()).isTrue();
         assertThat(bundle.sandboxPolicy().environmentAllowlist()).contains("CUSTOM_SECRET");
-        assertThat(bundle.resolve("child").inheritFullBashEnv()).isTrue();
-        assertThat(bundle.resolve("child").bashEnvAllowlist()).contains("CUSTOM_SECRET");
+        assertThat(bundle.resolve("child").sandboxPolicy().inheritEnvironment()).isTrue();
+        assertThat(bundle.resolve("child").sandboxPolicy().environmentAllowlist())
+                .contains("CUSTOM_SECRET");
     }
 
     private static ChatModel stubModel() {

@@ -246,31 +246,9 @@ class JiBatteriesTest {
             assertThat(readExecutions.get()).isEqualTo(3);
         }
 
-        // 2. requireBefore rejects out-of-order calls, then allows once prerequisite succeeds.
-        AtomicInteger refundExecutions = new AtomicInteger();
+        // 2. softLanding strips tools on budget turn and injects wrap-up prompt.
         AgentTool<Empty> lookupTool =
                 AgentTool.of("lookup_order", "Lookup", Empty.class, (in, ctx) -> ToolResult.text("ok"));
-        AgentTool<Empty> refundTool = AgentTool.of("refund", "Refund", Empty.class, (in, ctx) -> {
-            refundExecutions.incrementAndGet();
-            return ToolResult.text("refunded");
-        });
-        Agent policyAgent = Agent.builder(new ScriptedModel()
-                        .toolCall("p1", "refund", Map.of())
-                        .toolCall("p2", "lookup_order", Map.of())
-                        .toolCall("p3", "refund", Map.of())
-                        .text("policy-ok"))
-                .tools(lookupTool, refundTool)
-                .interceptor(Interceptors.requireBefore("refund", "lookup_order"))
-                .build();
-        AgentResponse policyRes = policyAgent.run("refund now");
-        assertThat(policyRes.text()).isEqualTo("policy-ok");
-        assertThat(refundExecutions.get()).isEqualTo(1);
-        assertThat(policyRes.newMessages())
-                .anyMatch(m -> m instanceof Message.ToolResult tr
-                        && tr.isError()
-                        && tr.text().contains("Prerequisite not satisfied"));
-
-        // 3. softLanding strips tools on budget turn and injects wrap-up prompt.
         ScriptedModel softModel =
                 new ScriptedModel().toolCall("s1", "lookup_order", Map.of()).text("Final summary");
         Agent softAgent = Agent.builder(softModel)
@@ -282,35 +260,6 @@ class JiBatteriesTest {
         assertThat(softModel.requests.get(1).prompt().tools()).isEmpty();
         assertThat(((Message.User) softModel.requests.get(1).prompt().messages().getLast()).text())
                 .contains("Budget limit reached");
-
-        // 4. escalateModel escalates after N consecutive error turns and resets counter on clean non-tool turns.
-        AgentTool<Empty> flaky = AgentTool.of("flaky", "Flaky", Empty.class, (in, ctx) -> ToolResult.error("bad"));
-        ScriptedModel fastModel = new ScriptedModel(ModelInfo.of("test", "fast")).toolCall("e1", "flaky", Map.of());
-        ScriptedModel strongModel = new ScriptedModel(ModelInfo.of("test", "strong")).text("Strong recovered");
-        Agent escalating = Agent.builder(fastModel)
-                .tool(flaky)
-                .interceptor(Interceptors.escalateModel(strongModel, 1))
-                .build();
-        AgentResponse escRes = escalating.run("fix it");
-        assertThat(escRes.text()).isEqualTo("Strong recovered");
-        assertThat(escRes.finalMessage().model()).isEqualTo("strong");
-
-        // Clean non-tool turn resets consecutive error counter (verifyBeforeFinish + escalateModel(2)).
-        ScriptedModel fastNoEsc = new ScriptedModel(ModelInfo.of("test", "fast"))
-                .toolCall("e1", "flaky", Map.of())
-                .text("draft")
-                .toolCall("e2", "flaky", Map.of())
-                .text("verified-final");
-        ScriptedModel unusedStrong = new ScriptedModel(ModelInfo.of("test", "strong")).text("should-not-run");
-        Agent nonEsc = Agent.builder(fastNoEsc)
-                .tool(flaky)
-                .interceptor(Interceptors.escalateModel(unusedStrong, 2))
-                .interceptor(Interceptors.verifyBeforeFinish(
-                        2, out -> out.assistant().text().contains("final") ? null : "Must include 'final'"))
-                .build();
-        AgentResponse nonEscRes = nonEsc.run("go");
-        assertThat(nonEscRes.text()).isEqualTo("verified-final");
-        assertThat(unusedStrong.requests).isEmpty();
     }
 
     static class DescriptionAliasService {

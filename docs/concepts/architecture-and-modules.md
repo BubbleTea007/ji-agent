@@ -48,7 +48,7 @@ flowchart TD
     Caller["Caller: agent.stream(prompt).complete()"]
     IRun["1. interceptRun (Run budget, tracing span, parallel input guardrail)"]
     ITurn["2. interceptTurn (Turn counter, Compactor check, softLanding)"]
-    IModel["3. interceptModel (Dynamic tail context, escalateModel, HTTP/2 SSE stream)"]
+    IModel["3. interceptModel (Dynamic tail context, HTTP/2 SSE stream)"]
     CheckTools{"Assistant emitted<br/>tool calls?"}
     Batch["ToolBatch Scheduler (Virtual Threads)<br/>Read-only / non-destructive tools run in parallel;<br/>destructive tools form read-after-write barriers"]
     ITool["4. interceptTool (Approval, loopGuard, read-only cache, output offload)"]

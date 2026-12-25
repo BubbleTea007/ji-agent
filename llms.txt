@@ -27,7 +27,7 @@
 
 - [Model Providers, Gateways & Failover](docs/guides/model-providers.md): OpenAI, Anthropic, Gemini, DeepSeek, Qwen, GLM, Ollama, mTLS `HttpClient` (`Redirect.NEVER`), retries & fallbacks.
 - [Custom Database / Redis SessionStore](docs/guides/custom-session-store.md): Full PostgreSQL/MySQL DDL and 60-line `JdbcSessionStore` with `appendIfLeaf` CAS.
-- [Human-in-the-Loop Approvals](docs/guides/human-in-the-loop.md): In-memory `SignalBus` vs stateless multi-pod `Approval.durable()` + HTTP `/approve`.
+- [Human-in-the-Loop Approvals](docs/guides/human-in-the-loop.md): Synchronous in-process `Approval.Handler` vs stateless multi-pod `Approval.durable()` + HTTP `/approve`.
 - [Guardrails, Budgets & Compaction](docs/guides/guardrails-and-compaction.md): `Interceptors` guardrails and CJK-aware non-destructive `Compactor`.
 - [Workspace, MCP & IDE ACP Server](docs/guides/workspace-mcp-acp.md): `Workspace` + `CommandRunner`/`SandboxPolicy`, `ji-mcp`, and JetBrains/Zed `ji-acp`.
 - [Testing, VCR Replay & CI Evaluation](docs/guides/testing-and-eval.md): `MockChatModel`, `Vcr`, `SessionReplay`, `Eval`, and `Grader`.

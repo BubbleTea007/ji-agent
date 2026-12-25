@@ -7,27 +7,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 import io.github.bubbletea007.ji.ai.CancellationToken;
 import io.github.bubbletea007.ji.ai.Chain;
-import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.Content;
 import io.github.bubbletea007.ji.ai.JiException;
 import io.github.bubbletea007.ji.ai.JsonCodec;
 import io.github.bubbletea007.ji.ai.Message;
-import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.core.AgentInterceptor;
 import io.github.bubbletea007.ji.core.AgentResponse;
 import io.github.bubbletea007.ji.core.AgentTool;
@@ -36,7 +31,7 @@ import io.github.bubbletea007.ji.core.ToolResult;
 
 /**
  * Composable, zero-dependency runtime {@link AgentInterceptor} middleware for context engineering,
- * safety guardrails, caching, budget soft-landing, verification, and model routing.
+ * safety guardrails, caching, budget soft-landing, and concurrency control.
  *
  * <p>Built strictly on {@code ji.core}'s public API (zero package-private backdoors) and stores all
  * per-run state inside {@link RunContext} rather than {@link ThreadLocal}.
@@ -340,42 +335,6 @@ public final class Interceptors {
         });
     }
 
-    /**
-     * Enforces a custom tool execution policy evaluated against the set of tool names that have
-     * already succeeded in the current run.
-     */
-    public static AgentInterceptor toolPolicy(
-            BiPredicate<AgentInterceptor.ToolCall, Set<String>> allow, String rejectionMessage) {
-        Objects.requireNonNull(allow, "allow");
-        String fallback = (rejectionMessage == null || rejectionMessage.isBlank())
-                ? "Tool policy rejected call"
-                : rejectionMessage;
-        RunContext.Key<Set<String>> key = RunContext.Key.local("ji.toolPolicy");
-        return AgentInterceptor.aroundTool((call, next) -> {
-            if (call.tool() != null && call.tool().isSynthetic()) {
-                return next.proceed(call);
-            }
-            Set<String> completed = call.context().computeIfAbsent(key, ConcurrentHashMap::newKeySet);
-            if (!allow.test(call, Set.copyOf(completed))) {
-                return ToolResult.error(fallback);
-            }
-            ToolResult result = next.proceed(call);
-            if (result != null && !result.isError() && result.effect() instanceof ToolResult.Effect.None) {
-                completed.add(call.toolCall().name());
-            }
-            return result;
-        });
-    }
-
-    /** Requires all {@code requiredPriorTools} to succeed in the current run before {@code toolName} may run. */
-    public static AgentInterceptor requireBefore(String toolName, String... requiredPriorTools) {
-        Objects.requireNonNull(toolName, "toolName");
-        List<String> reqs = requiredPriorTools == null ? List.of() : List.of(requiredPriorTools);
-        return toolPolicy(
-                (call, completed) -> !toolName.equals(call.toolCall().name()) || completed.containsAll(reqs),
-                "Prerequisite not satisfied: call " + reqs + " successfully before invoking \"" + toolName + "\".");
-    }
-
     /** Gracefully strips tools on the budget turn and asks the model to synthesize a final answer. */
     public static AgentInterceptor softLanding(int turnBudget) {
         return softLanding(turnBudget, null, DEFAULT_SOFT_LANDING_PROMPT);
@@ -416,63 +375,6 @@ public final class Interceptors {
                 return next.proceed(landed);
             }
         };
-    }
-
-    /**
-     * Automatically escalates to {@code strongerModel} for the remainder of the run once
-     * {@code consecutiveErrorTurns} consecutive turns produce tool errors.
-     */
-    public static AgentInterceptor escalateModel(ChatModel strongerModel, int consecutiveErrorTurns) {
-        Objects.requireNonNull(strongerModel, "strongerModel");
-        if (consecutiveErrorTurns < 1) throw new IllegalArgumentException("consecutiveErrorTurns must be >= 1");
-        record State(AtomicInteger consecutiveErrors, AtomicBoolean escalated) {}
-        RunContext.Key<State> key = RunContext.Key.local("ji.escalateModel");
-        return new AgentInterceptor() {
-            @Override
-            public Message.Assistant interceptModel(ModelCall call, Chain<ModelCall, Message.Assistant> next) {
-                State state =
-                        call.context().computeIfAbsent(key, () -> new State(new AtomicInteger(), new AtomicBoolean()));
-                return next.proceed(state.escalated().get() ? call.withModel(strongerModel) : call);
-            }
-
-            @Override
-            public TurnOutcome interceptTurn(TurnCall call, Chain<TurnCall, TurnOutcome> next) {
-                TurnOutcome outcome = next.proceed(call);
-                State state =
-                        call.context().computeIfAbsent(key, () -> new State(new AtomicInteger(), new AtomicBoolean()));
-                boolean hadError = outcome.toolResults().stream().anyMatch(Message.ToolResult::isError);
-                if (hadError) {
-                    if (state.consecutiveErrors().incrementAndGet() >= consecutiveErrorTurns) {
-                        state.escalated().set(true);
-                    }
-                } else {
-                    state.consecutiveErrors().set(0);
-                }
-                return outcome;
-            }
-        };
-    }
-
-    /**
-     * Runs a verification callback before accepting a terminal assistant reply; when {@code verifier}
-     * returns non-blank feedback (up to {@code maxRetries} times), forces another turn with that feedback.
-     */
-    public static AgentInterceptor verifyBeforeFinish(
-            int maxRetries, Function<AgentInterceptor.TurnOutcome, String> verifier) {
-        if (maxRetries < 1) throw new IllegalArgumentException("maxRetries must be >= 1");
-        Objects.requireNonNull(verifier, "verifier");
-        RunContext.Key<AtomicInteger> key = RunContext.Key.local("ji.verifyBeforeFinish");
-        return AgentInterceptor.afterTurn((call, outcome) -> {
-            if (outcome.action() == AgentInterceptor.TurnOutcome.Action.CONTINUE) return outcome;
-            if (!outcome.toolResults().isEmpty()) return outcome;
-            if (outcome.assistant() == null || outcome.assistant().stopReason() != StopReason.STOP) return outcome;
-            AtomicInteger attempts = call.context().computeIfAbsent(key, AtomicInteger::new);
-            if (attempts.get() >= maxRetries) return outcome;
-            String feedback = verifier.apply(outcome);
-            if (feedback == null || feedback.isBlank()) return outcome;
-            attempts.incrementAndGet();
-            return outcome.continueWith(feedback);
-        });
     }
 
     /**

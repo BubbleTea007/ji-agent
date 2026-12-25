@@ -27,7 +27,6 @@ import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.AnyNestedCondition;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -40,13 +39,11 @@ import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.core.Ordered;
-import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.core.task.TaskDecorator;
 
 import io.github.bubbletea007.ji.ai.ChatModel;
 import io.github.bubbletea007.ji.ai.ChatOptions;
-import io.github.bubbletea007.ji.ai.ModelInfo;
 import io.github.bubbletea007.ji.ai.ModelRegistry;
 import io.github.bubbletea007.ji.core.Agent;
 import io.github.bubbletea007.ji.core.AgentEvent;
@@ -59,9 +56,6 @@ import io.github.bubbletea007.ji.session.SessionEvent;
 import io.github.bubbletea007.ji.session.SessionManager;
 import io.github.bubbletea007.ji.session.SessionStore;
 
-import io.micrometer.observation.Observation;
-import io.micrometer.observation.ObservationRegistry;
-
 /**
  * Core lifecycle-safe Spring Boot 4 auto-configuration for {@code ji-agent}.
  *
@@ -69,13 +63,10 @@ import io.micrometer.observation.ObservationRegistry;
  * {@code JiWorkspaceAutoConfiguration}, {@code JiSkillsAutoConfiguration}, and
  * {@code JiMcpAutoConfiguration}, then exposes an immutable thread-safe singleton {@link Agent}
  * (derivable per request via {@link Agent#toBuilder()}), {@link ModelRegistry},
- * {@link SessionManager}, optional Micrometer {@link Observation} instrumentation, and the
- * proxy-safe annotated {@code @Tool} registrar. Intentionally does not import optional addon types
- * so core-only services can start with zero optional modules.
+ * {@link SessionManager}, and the proxy-safe annotated {@code @Tool} registrar. Intentionally does
+ * not import optional addon types so core-only services can start with zero optional modules.
  */
-@AutoConfiguration(
-        after = TaskExecutionAutoConfiguration.class,
-        afterName = "org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration")
+@AutoConfiguration(after = TaskExecutionAutoConfiguration.class)
 @EnableConfigurationProperties(JiProperties.class)
 public class JiAutoConfiguration {
 
@@ -105,45 +96,6 @@ public class JiAutoConfiguration {
         ChatModel summarizer = resolvePrimaryModel(targetModel, property, primaryModel, models);
         Compactor compactor = Compactor.of(summarizer, cfg.reserveTokens(), cfg.keepRecentTokens());
         return cfg.contextWindow() != null ? compactor.withContextWindow(cfg.contextWindow()) : compactor;
-    }
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(ObservationRegistry.class)
-    @ConditionalOnProperty(
-            prefix = "ji.agent.observation",
-            name = "enabled",
-            havingValue = "true",
-            matchIfMissing = true)
-    static class ObservationConfiguration {
-
-        @Bean
-        @Order(Ordered.HIGHEST_PRECEDENCE)
-        @ConditionalOnSingleCandidate(ObservationRegistry.class)
-        @ConditionalOnMissingBean(name = "jiObservationInterceptor")
-        AgentInterceptor jiObservationInterceptor(ObservationRegistry registry) {
-            return AgentInterceptor.aroundRun((call, next) -> Observation.createNotStarted("ji.agent.run", registry)
-                            .contextualName("ji.agent.run")
-                            .lowCardinalityKeyValue("gen_ai.operation.name", "invoke_agent")
-                            .observe(() -> next.proceed(call)))
-                    .andThen(AgentInterceptor.aroundModel((call, next) -> {
-                        ModelInfo info = call.model().info();
-                        return Observation.createNotStarted("ji.agent.model", registry)
-                                .contextualName("ji.agent.model " + info.id())
-                                .lowCardinalityKeyValue("gen_ai.operation.name", "chat")
-                                .lowCardinalityKeyValue("gen_ai.system", info.provider())
-                                .lowCardinalityKeyValue("gen_ai.request.model", info.id())
-                                .observe(() -> next.proceed(call));
-                    }))
-                    .andThen(AgentInterceptor.aroundTool((call, next) -> Observation.createNotStarted(
-                                    "ji.agent.tool", registry)
-                            .contextualName("ji.agent.tool " + call.toolCall().name())
-                            .lowCardinalityKeyValue("gen_ai.operation.name", "execute_tool")
-                            .lowCardinalityKeyValue(
-                                    "gen_ai.tool.name", call.toolCall().name())
-                            .lowCardinalityKeyValue(
-                                    "ji.tool.name", call.toolCall().name())
-                            .observe(() -> next.proceed(call))));
-        }
     }
 
     @Bean

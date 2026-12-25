@@ -46,7 +46,6 @@ import io.github.bubbletea007.ji.ai.StopReason;
 import io.github.bubbletea007.ji.ai.TypeToken;
 import io.github.bubbletea007.ji.ai.Usage;
 import io.github.bubbletea007.ji.middleware.Interceptors;
-import io.github.bubbletea007.ji.middleware.SignalBus;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -259,7 +258,7 @@ class AgentCoreTest {
     }
 
     @Test
-    void approvalSignalBusPredicateCompositionAndDeniedAndTerminateInMixedBatch() {
+    void approvalPredicateCompositionAndDeniedAndTerminateInMixedBatch() {
         AtomicBoolean wiped = new AtomicBoolean();
         AgentTool<Empty> read = AgentTool.of("read", "Read", Empty.class, (in, ctx) -> ToolResult.text("ok"))
                 .readOnly();
@@ -269,16 +268,11 @@ class AgentCoreTest {
                 })
                 .destructive();
 
-        SignalBus bus = new SignalBus();
         AtomicReference<Approval.Request> seen = new AtomicReference<>();
-        Approval approval = Approval.builder(bus.approvalHandler(
-                        req -> {
-                            seen.set(req);
-                            Thread.ofVirtual()
-                                    .start(() -> bus.decideApproval(
-                                            req.requestId(), Approval.Decision.deniedAndTerminate("Blocked")));
-                        },
-                        Duration.ofSeconds(5)))
+        Approval approval = Approval.builder((req, cancel) -> {
+                    seen.set(req);
+                    return Approval.Decision.deniedAndTerminate("Blocked");
+                })
                 .skipReadOnly()
                 .forDestructive()
                 .build();
@@ -305,7 +299,6 @@ class AgentCoreTest {
             assertThat(seen.get().annotations().destructive()).isTrue();
             assertThat(res.turns()).isEqualTo(1);
         }
-        bus.close();
     }
 
     @Test
@@ -812,7 +805,7 @@ class AgentCoreTest {
     void composedNonToolInterceptorsPreserveConcurrencyLimitAndCancellation() throws Exception {
         AgentInterceptor nonTool = AgentInterceptor.beforeRun(call -> call)
                 .andThen(Interceptors.softLanding(5, null))
-                .andThen(Interceptors.escalateModel(new FauxChatModel(), 2));
+                .andThen(AgentInterceptor.afterTurn((call, outcome) -> outcome));
         AgentInterceptor limiter = Interceptors.limitToolConcurrency(1);
         CountDownLatch firstEntered = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
@@ -1236,7 +1229,7 @@ class AgentCoreTest {
     }
 
     @Test
-    void structuredOutputToolExemptsInternalToolFromApprovalAndToolPolicy() {
+    void structuredOutputToolExemptsInternalToolFromApprovalAndSyntheticGuard() {
         AtomicInteger approvalsPrompted = new AtomicInteger();
         FauxChatModel model =
                 new FauxChatModel().enqueueToolCall("s1", "ji_structured_output", Map.of("title", "Clean"));
@@ -1248,7 +1241,8 @@ class AgentCoreTest {
                         })
                         .forAllTools()
                         .build())
-                .interceptor(Interceptors.toolPolicy((call, done) -> false, "blocked"))
+                .interceptor(AgentInterceptor.guardTool(
+                        call -> call.tool() != null && call.tool().isSynthetic() ? null : ToolResult.error("blocked")))
                 .build();
 
         AgentResponse.Structured<ExtractedItem> res = agent.stream("extract").complete(ExtractedItem.class);

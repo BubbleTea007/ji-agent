@@ -1,4 +1,4 @@
-# Human-in-the-Loop Approvals (`Approval`, `SignalBus`, Durable `ResumeInput`)
+# Human-in-the-Loop Approvals (`Approval.durable()` & `Approval.Handler`)
 
 **English** | [简体中文](human-in-the-loop.zh-CN.md) | [Docs Home](../README.md)
 
@@ -6,14 +6,14 @@ High-stakes actions (issuing refunds, running SQL migrations, writing files, or 
 
 ---
 
-## 1. Choosing Between Live (`SignalBus`) and Durable (`Approval.durable()`)
+## 1. Choosing Between `Approval.durable()` and Synchronous `Approval.Handler`
 
-| Dimension | Mode A: Live In-Memory (`SignalBus`) | Mode B: Durable Suspend/Resume (`Approval.durable()`) |
+| Dimension | Mode A: Synchronous In-Process (`Approval.Handler`) | Mode B: Durable Suspend/Resume (`Approval.durable()`) |
 |---|---|---|
-| **How it waits** | Virtual thread parks in memory up to a timeout | Run exits immediately with `res.isSuspended() == true`; **zero parked threads** |
-| **Survives pod restarts / minutes-to-days delay?** | No (in-process memory only) | **Yes** — persisted as `SessionEntry.Checkpoint(SUSPENDED)` in `SessionStore` |
+| **How it waits** | Runs `handler.review(req, cancel)` directly on the current Virtual Thread | Run exits immediately with `res.isSuspended() == true`; **zero parked threads** |
+| **Survives pod restarts / minutes-to-days delay?** | No (in-process stack only) | **Yes** — persisted as `SessionEntry.Checkpoint(SUSPENDED)` in `SessionStore` |
 | **Multi-pod load balancer friendly?** | Requires sticky routing to the waiting JVM | **Yes** — any pod sharing the `SessionStore` can resume via `appendIfLeaf` CAS |
-| **Best for** | CLI prompts, desktop apps, ACP IDEs, single-node WebSockets | Stateless HTTP APIs, Slack/DingTalk/Feishu approval cards, async enterprise workflows |
+| **Best for** | CLI prompts, desktop apps, ACP IDEs, nested `CodeMode` scripts | Stateless HTTP APIs, Slack/DingTalk/Feishu approval cards, async enterprise workflows |
 
 ---
 
@@ -77,7 +77,7 @@ public ApiReply submitDecision(
     AgentSession session = sessions.open(sessionId);
     try {
         Approval.Decision decision = approved
-                ? Approval.Decision.approved() // Or Approval.Decision.approvedWithArguments(editedArgs)
+                ? Approval.Decision.approved() // Or Approval.Decision.approved(editedArgs)
                 : Approval.Decision.denied(denyReason); // Or Approval.Decision.deniedAndTerminate(denyReason)
 
         AgentResponse res = session.resume(new AgentSession.ResumeInput(
@@ -105,25 +105,23 @@ What if a pod crashes mid-run (for example, right after persisting a user messag
 
 ---
 
-## 3. Mode A: Live In-Process Approval with `SignalBus`
+## 3. Mode A: Synchronous In-Process `Approval.Handler`
 
-For single-process apps or WebSocket connections where a prompt pops up and answers within seconds:
+For CLI tools, desktop apps, ACP IDE integrations, or nested `CodeMode` scripts where the stack frame stays in memory:
 
 ```java
-import java.time.Duration;
-import io.github.bubbletea007.ji.middleware.SignalBus;
+import io.github.bubbletea007.ji.core.Approval;
 
-SignalBus bus = new SignalBus();
-
-Approval liveApproval = Approval.builder(
-                bus.approvalHandler(
-                        req -> pushToWebSocket(req.requestId(), req.toolName(), req.arguments()),
-                        Duration.ofMinutes(3)))
+Approval liveApproval = Approval.builder((req, cancel) -> {
+            // For CLI/desktop, prompt synchronously; for async UI callbacks,
+            // register a CompletableFuture<Approval.Decision> keyed by req.requestId()
+            // BEFORE notifying the UI, then wait with cancel.await(future).
+            return promptUser(req.toolName(), req.arguments())
+                    ? Approval.Decision.approved()
+                    : Approval.Decision.denied("Rejected by user");
+        })
         .forDestructive()
         .build();
-
-// When the WebSocket client replies with requestId:
-bus.decideApproval(requestId, Approval.Decision.approved());
 ```
 
 ---

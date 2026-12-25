@@ -19,8 +19,7 @@ Use this checklist before shipping a `ji-agent` workload to production.
 
 ## 2. OpenTelemetry & Micrometer Observability
 
-* **Spring Boot 4 (`ji-spring-boot-starter`)**: When `ObservationRegistry` (`spring-boot-starter-actuator` / Micrometer) is on the classpath, `JiAutoConfiguration` automatically registers an `@Order(Ordered.HIGHEST_PRECEDENCE)` observation interceptor for **`ji.agent.run`**, **`ji.agent.model`**, and **`ji.agent.tool`** (disable via `ji.agent.observation.enabled: false`).
-* **Custom OpenTelemetry / Metrics Bridge (Any Framework)**: Wrap `Run`, `Model`, and `Tool` in a single `AgentInterceptor` and export `AgentResponse.Metrics` + `usageBreakdown`:
+* **Custom Observability Bridge (Any Framework)**: `ji-agent` keeps tracing and metrics out of auto-configuration so you can follow your own span names, tag cardinality, and PII rules. Wrap `Run`, `Model`, and `Tool` in a single `AgentInterceptor` (register it as a `@Bean AgentInterceptor` in Spring Boot) and export `AgentResponse.Metrics` + `usageBreakdown`:
 
 ```java
 import io.github.bubbletea007.ji.ai.Chain;

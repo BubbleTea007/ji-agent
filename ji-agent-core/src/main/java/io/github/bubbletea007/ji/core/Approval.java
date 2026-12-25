@@ -13,9 +13,6 @@ import io.github.bubbletea007.ji.ai.JsonCodec;
 /**
  * Human-in-the-loop tool approval {@link AgentInterceptor} supporting synchronous blocking
  * {@link Handler}s and durable suspend/resume ({@link #durable()}).
- *
- * <p>For in-process async signal-bus rendezvous, use
- * {@code io.github.bubbletea007.ji.middleware.SignalBus#approvalHandler}.
  */
 public final class Approval implements AgentInterceptor {
 
@@ -50,11 +47,7 @@ public final class Approval implements AgentInterceptor {
             return new Approved(null);
         }
 
-        static Decision approved(Map<String, Object> modifiedArguments) {
-            return new Approved(modifiedArguments);
-        }
-
-        static Decision approvedWithArguments(Map<String, ?> modifiedArguments) {
+        static Decision approved(Map<String, ?> modifiedArguments) {
             if (modifiedArguments == null) return new Approved(null);
             Map<String, Object> copy = new java.util.LinkedHashMap<>(modifiedArguments.size());
             copy.putAll(modifiedArguments);
@@ -86,12 +79,12 @@ public final class Approval implements AgentInterceptor {
     }
 
     public static Builder builder(Handler handler) {
-        return new Builder(handler);
+        return new Builder(Objects.requireNonNull(handler, "handler"), false);
     }
 
     /** Durable approval gate: matching tools return {@link ToolResult#suspended} instead of blocking. */
     public static Builder durable() {
-        return new Builder(null).durable();
+        return new Builder(null, true);
     }
 
     @Override
@@ -143,21 +136,16 @@ public final class Approval implements AgentInterceptor {
 
     public static final class Builder {
         private final Handler handler;
+        private final boolean durable;
         private Predicate<ToolCall> predicate;
-        private boolean durable;
 
-        private Builder(Handler handler) {
+        private Builder(Handler handler, boolean durable) {
             this.handler = handler;
+            this.durable = durable;
         }
 
         private Builder combine(Predicate<ToolCall> next) {
             this.predicate = this.predicate == null ? next : this.predicate.and(next);
-            return this;
-        }
-
-        /** Switches this gate to durable suspend mode; {@code handler} is then unused. */
-        public Builder durable() {
-            this.durable = true;
             return this;
         }
 
@@ -190,9 +178,6 @@ public final class Approval implements AgentInterceptor {
         }
 
         public Approval build() {
-            if (!durable && handler == null) {
-                throw new IllegalStateException("Non-durable Approval requires a Handler");
-            }
             return new Approval(predicate == null ? c -> true : predicate, handler, durable);
         }
     }
