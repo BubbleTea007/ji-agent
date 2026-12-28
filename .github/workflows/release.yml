@@ -9,13 +9,76 @@ on:
 permissions:
   contents: read
 
-jobs:
-  publish-central:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
-      - uses: actions/setup-java@v5
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag and Maven module versions
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          NS = {"m": "http://maven.apache.org/POM/4.0.0"}
+
+          def find_text(elem, path):
+              val = elem.findtext(path, namespaces=NS)
+              return val.strip() if val else ""
+
+          root_tree = ET.parse("pom.xml").getroot()
+          root_version = find_text(root_tree, "m:version")
+          if not root_version:
+              sys.exit("ERROR: root pom.xml is missing <version>")
+          if root_version.endswith("-SNAPSHOT"):
+              sys.exit(f"ERROR: release version must not be a SNAPSHOT: {root_version}")
+
+          modules = [m.text.strip() for m in root_tree.findall("m:modules/m:module", NS) if m.text and m.text.strip()]
+          for module in modules:
+              pom_path = os.path.join(module, "pom.xml")
+              mod_root = ET.parse(pom_path).getroot()
+              if module == "ji-bom":
+                  ver = find_text(mod_root, "m:version")
+                  if ver != root_version:
+                      sys.exit(f"ERROR: {pom_path} <version> '{ver}' != root '{root_version}'")
+              else:
+                  parent_ver = find_text(mod_root, "m:parent/m:version")
+                  if parent_ver != root_version:
+                      sys.exit(f"ERROR: {pom_path} <parent><version> '{parent_ver}' != root '{root_version}'")
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{root_version}"
+              if ref_name != expected_tag:
+                  sys.exit(f"ERROR: tag '{ref_name}' does not match pom.xml version '{root_version}' (expected '{expected_tag}')")
+
+          print(f"OK: verified version {root_version} across {len(modules)} modules (ref_type={ref_type}, ref_name={ref_name})")
+          EOF
+
+  publish-central:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -27,21 +90,26 @@ jobs:
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
 
       - name: Verify, sign and publish to Maven Central Portal
-        run: ./mvnw -B -ntp -Prelease deploy
+        run: ./mvnw -B -ntp -Prelease clean deploy
         env:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 
   publish-github-packages:
+    needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -51,7 +119,7 @@ jobs:
           server-password: GITHUB_TOKEN
 
       - name: Verify and publish to GitHub Packages
-        run: ./mvnw -B -ntp -Pgithub-packages deploy
+        run: ./mvnw -B -ntp -Pgithub-packages clean deploy
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
